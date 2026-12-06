@@ -1,6 +1,6 @@
 import { describe, test, expect } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -219,9 +219,12 @@ describe('CLI', () => {
     })
 
     test('--version reads package.json version instead of falling back to 1.0.0', () => {
+      const pkg = JSON.parse(
+        readFileSync(join(process.cwd(), 'package.json'), 'utf8'),
+      ) as { version: string }
       const result = runCli(['--version'])
       expect(result.status).toBe(0)
-      expect(result.stdout.trim()).toBe('0.0.82')
+      expect(result.stdout.trim()).toBe(pkg.version)
     })
   })
 })
