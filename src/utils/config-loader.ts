@@ -27,23 +27,26 @@ export function loadConfigFromString(
   }
 }
 
+export type ConfigLoadResult =
+  | { status: 'ok'; config: SandboxRuntimeConfig }
+  | { status: 'missing' }
+  | { status: 'invalid' }
+
 /**
- * Load and validate sandbox configuration from a file
+ * Load and validate sandbox configuration from a file, distinguishing missing
+ * files from malformed/invalid ones so callers can fail closed on bad configs.
  */
-export function loadConfig(filePath: string): SandboxRuntimeConfig | null {
+export function loadConfigWithStatus(filePath: string): ConfigLoadResult {
   try {
     if (!fs.existsSync(filePath)) {
-      return null
+      return { status: 'missing' }
     }
     const content = fs.readFileSync(filePath, 'utf-8')
     if (content.trim() === '') {
-      return null
+      return { status: 'missing' }
     }
 
-    // Parse JSON
     const parsed = JSON.parse(content)
-
-    // Validate with zod schema
     const result = SandboxRuntimeConfigSchema.safeParse(parsed)
 
     if (!result.success) {
@@ -52,17 +55,24 @@ export function loadConfig(filePath: string): SandboxRuntimeConfig | null {
         const path = issue.path.join('.')
         console.error(`  - ${path}: ${issue.message}`)
       })
-      return null
+      return { status: 'invalid' }
     }
 
-    return result.data
+    return { status: 'ok', config: result.data }
   } catch (error) {
-    // Log parse errors to help users debug invalid config files
     if (error instanceof SyntaxError) {
       console.error(`Invalid JSON in config file ${filePath}: ${error.message}`)
     } else {
       console.error(`Failed to load config from ${filePath}: ${error}`)
     }
-    return null
+    return { status: 'invalid' }
   }
+}
+
+/**
+ * Load and validate sandbox configuration from a file
+ */
+export function loadConfig(filePath: string): SandboxRuntimeConfig | null {
+  const res = loadConfigWithStatus(filePath)
+  return res.status === 'ok' ? res.config : null
 }

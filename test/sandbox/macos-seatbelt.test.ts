@@ -1020,3 +1020,33 @@ describe.if(isMacOS)('macOS Seatbelt allowMachLookup', () => {
     expect(result.status).toBe(0)
   })
 })
+
+describe('macOS Seatbelt Profile Generation (cross-platform)', () => {
+  it('re-emits move-blocking rules after allowWrite and handles ** suffix globs', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      command: 'true',
+      needsNetworkRestriction: false,
+      readConfig: {
+        denyOnly: ['/Users/alice/project/.secret', '/Users/*/.ssh/**'],
+      },
+      writeConfig: {
+        allowOnly: ['/Users/alice/project'],
+        denyWithinAllow: [],
+      },
+    })
+
+    const allowIdx = wrapped.indexOf('(allow file-write-unlink')
+    const reEmitIdx = wrapped.indexOf(
+      '(deny file-write-unlink',
+      allowIdx === -1 ? 0 : allowIdx,
+    )
+    expect(allowIdx).toBeGreaterThan(-1)
+    expect(reEmitIdx).toBeGreaterThan(allowIdx)
+
+    // Extract regex generated for /Users/*/.ssh/** and verify it matches files underneath
+    const regexMatch = wrapped.match(/\(regex "([^"]*ssh[^"]*)"\)/)
+    expect(regexMatch).not.toBeNull()
+    const re = new RegExp(regexMatch![1]!.replace(/\\\\/g, '\\'))
+    expect(re.test('/Users/alice/.ssh/id_rsa')).toBe(true)
+  })
+})

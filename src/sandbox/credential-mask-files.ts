@@ -75,21 +75,19 @@ export class MaskedFileStore {
    */
   write(key: string, sentinel: string): string {
     if (this.dir === undefined) {
-      this.dir = fs.mkdtempSync(join(tmpdir(), 'srt-credmask-'))
+      this.dir = fs.mkdtempSync(join(tmpdir(), MASKED_FILE_STORE_PREFIX))
     }
     let fakePath = this.byKey.get(key)
     if (fakePath === undefined) {
       fakePath = join(this.dir, `${this.byKey.size}.fake`)
       this.byKey.set(key, fakePath)
     }
-    // Never follow a symlink at fakePath: a prior sandbox invocation may
-    // have planted one (the store dir is ro-bound now, but defence in
-    // depth). Unlink first so writeFileSync creates a fresh regular file.
-    fs.rmSync(fakePath, { force: true })
-    // 0600: owner rw so the idempotent rewrite above succeeds; the bind
-    // into the sandbox is --ro-bind so the sandboxed process sees it
-    // read-only regardless of the host mode. No group/other.
-    fs.writeFileSync(fakePath, sentinel, { mode: 0o600 })
+    // Atomic temp-write + rename so concurrent wrapWithSandbox() calls never
+    // observe ENOENT while another bwrap process opens fakePath, and symlinks
+    // are replaced without being followed.
+    const tmpPath = `${fakePath}.${randomUUID()}.tmp`
+    fs.writeFileSync(tmpPath, sentinel, { mode: 0o600 })
+    fs.renameSync(tmpPath, fakePath)
     return fakePath
   }
 
@@ -190,21 +188,20 @@ export function buildMaskedFileBinds(
     let content: string
     try {
       const stat = fs.statSync(realPath)
-      if (stat.isDirectory()) {
+      if (!stat.isFile()) {
         logForDebugging(
-          `[credential-mask] Skipping masked file entry that resolves to ` +
-            `a directory: ${f.path} — use mode "deny" for directories.`,
+          `[credential-mask] Skipping masked file entry that is not a regular file: ${f.path} — use mode "deny" for directories or special files.`,
           { level: 'warn' },
         )
         continue
       }
       // Read as bytes first: a utf8 read silently maps invalid sequences
       // to U+FFFD, so the sentinel would round-trip to corrupted bytes at
-      // the proxy. Masking (whole-file or extract) is for text credential
-      // files; reject binary.
+      // the proxy. Compare round-tripped bytes so equal-length corruptions
+      // (e.g. 3 invalid bytes -> 3-byte U+FFFD) are caught too.
       const raw = fs.readFileSync(realPath)
       content = raw.toString('utf8')
-      if (Buffer.byteLength(content, 'utf8') !== raw.length) {
+      if (!raw.equals(Buffer.from(content, 'utf8'))) {
         logForDebugging(
           `[credential-mask] Skipping masked file with non-UTF-8 content ` +
             `(binary credential files are not supported in mask mode): ` +
@@ -226,8 +223,17 @@ export function buildMaskedFileBinds(
 
     let fakeContent: string
     if (f.extract === undefined && f.decode === undefined) {
-      // Whole-file: one sentinel for the entire content.
-      fakeContent = registry.register(key, content, injectHosts)
+      // Whole-file: keep trailing line endings outside the sentinel so tools
+      // doing `$(cat file)` or HTTP header injection do not embed \r/\n into
+      // outgoing HTTP header values.
+      const trailingMatch = content.match(/(\r?\n)+$/)
+      const trailing = trailingMatch ? trailingMatch[0] : ''
+      const body = trailing ? content.slice(0, -trailing.length) : content
+      if (body.length > 0) {
+        fakeContent = registry.register(key, body, injectHosts) + trailing
+      } else {
+        fakeContent = registry.register(key, content, injectHosts)
+      }
     } else {
       // An explicit extract pattern wins; decode without one falls back to
       // the built-in JWT pattern so authors don't hand-write it.

@@ -129,6 +129,27 @@ export class SentinelRegistry {
     return this.bySentinel.size
   }
 
+  /** Drop entries whose credential name does not satisfy `keep`. */
+  prune(keep: (name: string) => boolean): void {
+    let changed = false
+    for (const [name, entry] of this.byName) {
+      if (!keep(name)) {
+        this.byName.delete(name)
+        this.bySentinel.delete(entry.sentinel)
+        changed = true
+      }
+    }
+    if (changed) {
+      this.allSentinelsPrefixed = true
+      for (const s of this.bySentinel.keys()) {
+        if (!s.startsWith(SENTINEL_PREFIX)) {
+          this.allSentinelsPrefixed = false
+          break
+        }
+      }
+    }
+  }
+
   /** Drop every mapping. Called on session teardown. */
   clear(): void {
     this.byName.clear()
@@ -180,6 +201,9 @@ export class SentinelRegistry {
     for (const e of this.bySentinel.values()) {
       if (!out.includes(e.sentinel)) continue
       if (!e.injectHosts.some(p => matches(destHost, p))) continue
+      // HTTP headers forbid CR/LF; refuse to inject a value containing them
+      // so a malformed secret cannot throw ERR_INVALID_CHAR or smuggle headers.
+      if (/[\r\n]/.test(e.realValue)) continue
       out = out.split(e.sentinel).join(e.realValue)
     }
     return out

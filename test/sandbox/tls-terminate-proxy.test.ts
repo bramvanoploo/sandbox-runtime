@@ -1,7 +1,7 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { createServer as createHttpsServer } from 'node:https'
-import type { Server, AddressInfo } from 'node:net'
-import type { TLSSocket } from 'node:tls'
+import { connect as netConnect, type Server, type AddressInfo } from 'node:net'
+import { connect as tlsConnect, type TLSSocket } from 'node:tls'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -676,3 +676,64 @@ async function curlViaProxy(
   }
   return { exit, status, headers, body, stderr }
 }
+
+describe('tls-terminate-proxy: SNI pinning regression', () => {
+  const ca = createMitmCA({ caCertPath: CA_CERT, caKeyPath: CA_KEY })
+
+  test('mints leaf for CONNECT target.hostname rather than client SNI', async () => {
+    const upCert = mintLeafCert(ca, '127.0.0.1')
+    const upLeafOnly = upCert.certPem.match(
+      /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----\r?\n?/,
+    )![0]
+    const upstream = createHttpsServer(
+      { cert: upLeafOnly, key: upCert.keyPem },
+      (_req, res) => {
+        res.writeHead(200)
+        res.end('ok')
+      },
+    )
+    await new Promise<void>(r => upstream.listen(0, '127.0.0.1', () => r()))
+    const upstreamPort = (upstream.address() as AddressInfo).port
+    const proxy = createHttpProxyServer({
+      filter: () => true,
+      mitmCA: ca,
+      tlsTerminateUpstreamCA: CA_PEM,
+    })
+    await new Promise<void>(r => proxy.listen(0, '127.0.0.1', () => r()))
+    const proxyPort = (proxy.address() as AddressInfo).port
+
+    try {
+      const san = await new Promise<string>((resolve, reject) => {
+        const sock = netConnect(proxyPort, '127.0.0.1', () => {
+          sock.write(
+            `CONNECT 127.0.0.1:${upstreamPort} HTTP/1.1\r\nHost: 127.0.0.1:${upstreamPort}\r\n\r\n`,
+          )
+        })
+        let hdr = ''
+        const onData = (chunk: Buffer) => {
+          hdr += chunk.toString()
+          if (!hdr.includes('\r\n\r\n')) return
+          sock.off('data', onData)
+          const tlsSock = tlsConnect({
+            socket: sock,
+            servername: 'evil.attacker.example',
+            rejectUnauthorized: false,
+          })
+          tlsSock.on('secureConnect', () => {
+            const cert = tlsSock.getPeerCertificate()
+            tlsSock.end()
+            resolve(cert.subjectaltname ?? '')
+          })
+          tlsSock.on('error', reject)
+        }
+        sock.on('data', onData)
+        sock.on('error', reject)
+      })
+      expect(san).toContain('127.0.0.1')
+      expect(san).not.toContain('evil.attacker.example')
+    } finally {
+      await new Promise<void>(r => proxy.close(() => r()))
+      await new Promise<void>(r => upstream.close(() => r()))
+    }
+  })
+})

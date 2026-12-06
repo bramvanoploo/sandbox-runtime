@@ -1,11 +1,10 @@
 import { createServer, connect, type Server, type Socket } from 'node:net'
 import type { Server as HttpServer } from 'node:http'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { unlink } from 'node:fs/promises'
 import { logForDebugging } from '../utils/debug.js'
 import { getPlatform } from '../utils/platform.js'
 import { listenInRange } from './listen-in-range.js'
+import { createPrivateUnixSocketPath } from './sandbox-temp-dir.js'
 
 /**
  * First-byte values that select the SOCKS handler. SOCKS5's greeting is
@@ -66,15 +65,6 @@ export interface MuxProxyServer {
 
 const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 10_000
 
-let backendSeq = 0
-function unixSocketPath(): string {
-  // Keep it short — macOS sun_path is 104 bytes.
-  return join(
-    tmpdir(),
-    `srt-mux-${process.pid}-${(backendSeq++).toString(36)}.sock`,
-  )
-}
-
 /**
  * Single-port proxy front-end that dispatches each connection to either the
  * SOCKS handler or the HTTP proxy based on the first byte the client sends.
@@ -113,21 +103,25 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
     const upstream = backendSocketPath
       ? connect(backendSocketPath)
       : connect(backendTcpPort!, '127.0.0.1')
+    let connected = false
+    upstream.once('connect', () => {
+      connected = true
+    })
     upstream.on('error', err => {
-      // Surface a 502 with the errno code so callers (and CI logs) can tell
-      // *why* the backend was unreachable instead of an opaque empty-reply.
-      // Full error (including path) goes to debug logging only — the client
-      // is our own sandboxed child, but there's no need to echo host paths.
       const code = (err as NodeJS.ErrnoException).code ?? 'ERR'
       logForDebugging(
         `mux: HTTP backend dial failed: ${(err as Error).message}`,
         { level: 'error' },
       )
       if (!client.destroyed) {
-        client.end(
-          `HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n` +
-            `mux backend dial failed (${code})\n`,
-        )
+        if (connected) {
+          client.destroy()
+        } else {
+          client.end(
+            `HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n` +
+              `mux backend dial failed (${code})\n`,
+          )
+        }
       }
     })
     client.on('error', () => upstream.destroy())
@@ -139,7 +133,6 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
 
   const server = createServer(client => {
     openSockets.add(client)
-    client.once('close', () => openSockets.delete(client))
     client.on('error', err =>
       logForDebugging(`mux: client socket error: ${err.message}`),
     )
@@ -150,6 +143,11 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
     }, firstByteTimeoutMs)
     // Don't let a pending sniff keep the process alive.
     if (typeof timer.unref === 'function') timer.unref()
+
+    client.once('close', () => {
+      clearTimeout(timer)
+      openSockets.delete(client)
+    })
 
     client.once('readable', () => {
       clearTimeout(timer)
@@ -176,7 +174,7 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
     },
     async listenHttpBackend(): Promise<number | undefined> {
       if (!isWindows) {
-        const path = unixSocketPath()
+        const path = createPrivateUnixSocketPath('mux')
         // A prior process with the same PID may have crashed without
         // unlinking; clear any stale file so listen() doesn't EADDRINUSE.
         await unlink(path).catch(() => {})

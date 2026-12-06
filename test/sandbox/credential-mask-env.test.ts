@@ -254,6 +254,67 @@ describe('buildMaskedEnvVars', () => {
       expect(warnSpy.mock.calls[0]![0] as string).toContain('OTHER')
       warnSpy.mockRestore()
     })
+
+    test('decode "jwt" works together with extract and honors onExtractNoMatch on invalid JWTs', () => {
+      const reg = new SentinelRegistry()
+      const header = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString(
+        'base64url',
+      )
+      const payload = Buffer.from(
+        JSON.stringify({ token: 'secret-claim' }),
+      ).toString('base64url')
+      const jwt = `${header}.${payload}.sig123`
+
+      const ok = buildMaskedEnvVars(
+        [
+          {
+            name: 'AUTH',
+            mode: 'mask',
+            extract: '^Bearer\\s+(\\S+)$',
+            decode: 'jwt',
+            maskClaims: ['token'],
+          },
+        ],
+        ['api.example.com'],
+        reg,
+        { AUTH: `Bearer ${jwt}` },
+      )
+      expect(ok.setEnvVars['AUTH']).toStartWith('Bearer ')
+      expect(ok.setEnvVars['AUTH']).not.toContain('secret-claim')
+      expect(ok.degradeToUnsetNames).toHaveLength(0)
+
+      const denied = buildMaskedEnvVars(
+        [
+          {
+            name: 'BAD_JWT',
+            mode: 'mask',
+            decode: 'jwt',
+            onExtractNoMatch: 'deny',
+          },
+        ],
+        ['api.example.com'],
+        reg,
+        { BAD_JWT: 'not-a-jwt' },
+      )
+      expect(denied.setEnvVars['BAD_JWT']).toBeUndefined()
+      expect(denied.degradeToUnsetNames).toEqual(['BAD_JWT'])
+
+      expect(() =>
+        buildMaskedEnvVars(
+          [
+            {
+              name: 'BAD_JWT',
+              mode: 'mask',
+              decode: 'jwt',
+              onExtractNoMatch: 'error',
+            },
+          ],
+          ['api.example.com'],
+          reg,
+          { BAD_JWT: 'not-a-jwt' },
+        ),
+      ).toThrow(/verify as a JWT/)
+    })
   })
 })
 

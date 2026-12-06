@@ -10,12 +10,7 @@ import {
   normalizePathForSandbox,
   containsGlobCharsWin,
   expandGlobPattern,
-} from './sandbox-utils.js'
-// Re-export so existing tests (glob-expand.test.ts) and any
-// out-of-tree caller keep their import path.
-export {
-  containsGlobCharsWin,
-  stripExtendedPathPrefix,
+  removeTrailingGlobSuffix,
 } from './sandbox-utils.js'
 import type { SandboxDependencyCheck } from './linux-sandbox-utils.js'
 import type { SrtWinConfig } from './sandbox-config.js'
@@ -219,7 +214,17 @@ export function parseWindowsBinShell(
       return { exe: raw, args: ['-c'] }
     case 'pwsh':
     case 'pwsh.exe':
-      return { exe: isAbs ? raw : 'pwsh.exe', args: PWSH_FLAGS }
+      return {
+        exe: isAbs
+          ? raw
+          : path.win32.join(
+              process.env.ProgramFiles || 'C:\\Program Files',
+              'PowerShell',
+              '7',
+              'pwsh.exe',
+            ),
+        args: PWSH_FLAGS,
+      }
     case 'powershell':
     case 'powershell.exe':
       return {
@@ -447,11 +452,22 @@ export type SrtWinSpawn = Readonly<{
  */
 export function resolveSrtWin(cfg?: SrtWinConfig): SrtWinSpawn {
   if (cfg?.path !== undefined) {
-    if (!fs.existsSync(cfg.path)) {
+    if (!path.isAbsolute(cfg.path) && !path.win32.isAbsolute(cfg.path)) {
+      throw new Error(
+        `windows.srtWin.path must be an absolute path (got ${JSON.stringify(cfg.path)})`,
+      )
+    }
+    const st = fs.statSync(cfg.path, { throwIfNoEntry: false })
+    if (!st) {
       throw new Error(
         `windows.srtWin.path is set to '${cfg.path}' but the file does ` +
           `not exist; remove srtWin.path to fall back to the packaged ` +
           `binary`,
+      )
+    }
+    if (!st.isFile()) {
+      throw new Error(
+        `windows.srtWin.path is set to '${cfg.path}' but is not a regular file`,
       )
     }
     return { exe: cfg.path, prependArgs: [SRT_WIN_DISPATCH_ARG1] }
@@ -917,7 +933,7 @@ export function uninstallWindowsSandbox(
   const args = ['uninstall']
   if (opts.sublayerGuid) args.push('--sublayer-guid', opts.sublayerGuid)
   if (opts.keepUser) args.push('--keep-user')
-  const r = runSrtWin(args, { srtWin: opts.srtWin })
+  const r = runSrtWin(args, { timeoutMs: 60_000, srtWin: opts.srtWin })
   logForDebugging(
     `[Sandbox Windows] uninstall exit=${r.status}: ${r.stderr || r.stdout}`,
   )
@@ -944,7 +960,7 @@ export function uninstallWindowsSandbox(
 export function expandWindowsFsPaths(patterns: readonly string[]): string[] {
   const out = new Set<string>()
   for (const raw of patterns) {
-    const norm = normalizePathForSandbox(raw)
+    const norm = removeTrailingGlobSuffix(normalizePathForSandbox(raw))
     const candidates = containsGlobCharsWin(norm)
       ? expandGlobPattern(norm, { caseInsensitive: true })
       : [norm]
@@ -1246,7 +1262,7 @@ export function buildGitConfigEnv(opts: {
     // at-or-under a granted dir is trusted.
     for (const d of dirs) {
       emit('safe.directory', d)
-      emit('safe.directory', `${d}/*`)
+      emit('safe.directory', `${d.endsWith('/') ? d : `${d}/`}*`)
     }
   }
   if (opts.schannelCa) {

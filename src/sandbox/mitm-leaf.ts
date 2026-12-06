@@ -21,6 +21,18 @@ import {
 
 const { pki } = forge
 
+const MAX_LEAF_CACHE = 256
+
+function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
+  if (map.has(key)) {
+    map.delete(key)
+  } else if (map.size >= MAX_LEAF_CACHE) {
+    const oldest = map.keys().next().value
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, value)
+}
+
 export type LeafCert = {
   /** Leaf cert PEM followed by the CA cert PEM (full chain). */
   certPem: string
@@ -33,8 +45,12 @@ export type LeafCert = {
  * The cache lives on `ca.leafCerts`.
  */
 export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
-  const cached = ca.leafCerts.get(hostname)
-  if (cached) return cached
+  const cacheKey = hostname.toLowerCase()
+  const cached = ca.leafCerts.get(cacheKey)
+  if (cached) {
+    setBounded(ca.leafCerts, cacheKey, cached)
+    return cached
+  }
 
   const keys = pki.rsa.generateKeyPair(2048)
   const cert = pki.createCertificate()
@@ -43,7 +59,7 @@ export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
   const notBefore = daysFromNow(-1)
   cert.validity.notBefore = notBefore
   cert.validity.notAfter = clampValidity(ca.cert, notBefore)
-  cert.setSubject([{ name: 'commonName', value: hostname }])
+  cert.setSubject([{ name: 'commonName', value: cacheKey }])
   cert.setIssuer(ca.cert.subject.attributes)
   cert.setExtensions([
     { name: 'basicConstraints', cA: false, critical: true },
@@ -54,7 +70,7 @@ export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
       keyEncipherment: true,
     },
     { name: 'extKeyUsage', serverAuth: true },
-    { name: 'subjectAltName', altNames: [sanFor(hostname)] },
+    { name: 'subjectAltName', altNames: [sanFor(cacheKey)] },
     { name: 'subjectKeyIdentifier' },
     // Python ≥3.13 enables ssl.VERIFY_X509_STRICT by default, which enforces
     // RFC 5280's "AKI MUST be present on non-self-signed certs". curl/Go/Node
@@ -86,8 +102,8 @@ export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
     certPem: pki.certificateToPem(cert) + ca.certPem,
     keyPem: pki.privateKeyToPem(keys.privateKey),
   }
-  ca.leafCerts.set(hostname, leaf)
-  logForDebugging(`[mitm-leaf] minted RSA leaf for ${hostname}`)
+  setBounded(ca.leafCerts, cacheKey, leaf)
+  logForDebugging(`[mitm-leaf] minted RSA leaf for ${cacheKey}`)
   return leaf
 }
 
@@ -97,11 +113,15 @@ export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
  * `ca.secureContexts`.
  */
 export function secureContextFor(ca: MitmCA, hostname: string): SecureContext {
-  const cached = ca.secureContexts.get(hostname)
-  if (cached) return cached
-  const { certPem, keyPem } = mintLeafCert(ca, hostname)
+  const cacheKey = hostname.toLowerCase()
+  const cached = ca.secureContexts.get(cacheKey)
+  if (cached) {
+    setBounded(ca.secureContexts, cacheKey, cached)
+    return cached
+  }
+  const { certPem, keyPem } = mintLeafCert(ca, cacheKey)
   const ctx = createSecureContext({ cert: certPem, key: keyPem })
-  ca.secureContexts.set(hostname, ctx)
+  setBounded(ca.secureContexts, cacheKey, ctx)
   return ctx
 }
 

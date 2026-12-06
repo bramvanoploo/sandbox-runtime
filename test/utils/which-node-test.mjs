@@ -62,4 +62,9 @@ assert.strictEqual(
 )
 console.log('✓ Output matches which command')
 
+// Test 5: Leading-dash names and empty strings are rejected before spawning `which`
+assert.strictEqual(whichSync('--version'), null)
+assert.strictEqual(whichSync(''), null)
+console.log('✓ Rejects empty and leading-dash binary names')
+
 console.log('\n✅ All Node.js fallback tests passed!')

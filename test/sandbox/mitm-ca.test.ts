@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -355,6 +356,18 @@ describe('mitm-ca: extraCaCertPaths', () => {
       const bundle = readFileSync(ca.trustBundlePath, 'utf8')
       expect(bundle).toContain(certPem.trim())
       expect(bundle).not.toContain('PRIVATE KEY')
+    } finally {
+      await disposeMitmCA(ca)
+    }
+  })
+
+  test('stores ephemeral ca.key in a separate 0o700 directory from trustBundlePath', async () => {
+    const ca = createMitmCA({})
+    try {
+      const keyDir = dirname(ca.keyPath)
+      const bundleDir = dirname(ca.trustBundlePath)
+      expect(keyDir).not.toBe(bundleDir)
+      expect(statSync(keyDir).mode & 0o777).toBe(0o700)
     } finally {
       await disposeMitmCA(ca)
     }

@@ -1,6 +1,6 @@
-import type { Socket } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import type { Duplex, Readable } from 'node:stream'
-import type { Server } from 'node:http'
+import type { IncomingMessage, Server } from 'node:http'
 import { Agent, createServer } from 'node:http'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
@@ -19,6 +19,7 @@ import {
 } from './tls-terminate-proxy.js'
 import type { ResolvedParentProxy } from './parent-proxy.js'
 import {
+  canonicalizeHost,
   connectViaParentProxy,
   dialDirect,
   openConnectTunnel,
@@ -76,6 +77,12 @@ export interface HttpProxyServerOptions {
   filterRequest?: FilterRequestCallback
 
   /**
+   * Dynamic lookup for `filterRequest`, allowing `updateConfig()` to swap
+   * the callback on a live proxy. Takes precedence over `filterRequest`.
+   */
+  getFilterRequest?: () => FilterRequestCallback | undefined
+
+  /**
    * Mutate forwarded headers on the TLS-terminated path, after the allow
    * decision and before the upstream request is built. The upstream leg is
    * always cert-verified (rejectUnauthorized defaults to true), so the TLS
@@ -83,6 +90,7 @@ export interface HttpProxyServerOptions {
    * server. See {@link MutateForwardedHeaders}.
    */
   mutateHeaders?: MutateForwardedHeaders
+  getMutateHeaders?: () => MutateForwardedHeaders | undefined
 
   /**
    * Mutate forwarded headers on the plain-HTTP path. Separate from
@@ -90,6 +98,7 @@ export interface HttpProxyServerOptions {
    * injection over plaintext is opt-in.
    */
   mutateHeadersPlaintext?: MutateForwardedHeaders
+  getMutateHeadersPlaintext?: () => MutateForwardedHeaders | undefined
 
   /**
    * Additional trusted CA(s) for the terminating proxy's outbound TLS leg.
@@ -115,6 +124,13 @@ export interface HttpProxyServerOptions {
 
 export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
   const server = createServer()
+  const mitmAgents = new Map<string, Agent>()
+  server.once('close', () => {
+    for (const agent of mitmAgents.values()) {
+      agent.destroy()
+    }
+    mitmAgents.clear()
+  })
 
   const checkAuth = (got: string | undefined): boolean => {
     if (!options.proxyAuthToken) return true
@@ -135,8 +151,11 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
 
     // Track client liveness so we can abort the upstream dial if they bail.
     let clientGone = false
+    let wrote200 = false
+    const dialAc = new AbortController()
     socket.once('close', () => {
       clientGone = true
+      dialAc.abort()
     })
 
     try {
@@ -155,9 +174,10 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         socket.end('HTTP/1.1 400 Bad Request\r\n\r\n')
         return
       }
-      const { hostname, port } = target
+      const { hostname: rawHostname, port } = target
+      const hostname = canonicalizeHost(rawHostname) ?? rawHostname
 
-      const allowed = await options.filter(port, hostname, socket)
+      const allowed = await options.filter(port, rawHostname, socket)
       if (!allowed) {
         logForDebugging(`Connection blocked to ${hostname}:${port}`, {
           level: 'error',
@@ -172,26 +192,21 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         return
       }
 
+      const activeFilterRequest =
+        options.getFilterRequest?.() ?? options.filterRequest
+      const activeMutateHeaders =
+        options.getMutateHeaders?.() ?? options.mutateHeaders
+
       // Decide upstream route:
       //   in-process TLS termination
       //   > external MITM unix socket
       //   > parent HTTP proxy
       //   > direct
-      // (tlsTerminate and mitmProxy are mutually exclusive at the config
-      // layer, so the first two never both apply.)
-      let wrote200 = false
       if (
         options.mitmCA &&
         (options.shouldTerminateTLS?.(hostname, port) ?? true)
       ) {
         if (clientGone) return
-        // We can only terminate TLS. CONNECT also carries non-TLS streams —
-        // notably SSH on Linux, where the sandbox's own GIT_SSH_COMMAND
-        // routes `ssh` through this proxy via `socat - PROXY:`. Send 200 so
-        // the client transmits its first bytes, sniff for a ClientHello, and
-        // only terminate if it is one. Non-TLS falls through to the opaque
-        // tunnel below — i.e. base-sandbox behaviour, hostname-allowlisted
-        // but not content-inspected (same as the SOCKS path).
         socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
         wrote200 = true
         const peeked = await peekForClientHello(socket, head)
@@ -199,12 +214,25 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         if (peeked.isTLS) {
           terminateAndForward(
             options.mitmCA,
-            options.filterRequest,
-            options.mutateHeaders,
+            activeFilterRequest,
+            activeMutateHeaders,
             socket,
             peeked.head,
-            { hostname, port, upstreamCA: options.tlsTerminateUpstreamCA },
+            {
+              hostname,
+              port,
+              upstreamCA: options.tlsTerminateUpstreamCA,
+              parentProxy: options.parentProxy,
+            },
           )
+          return
+        }
+        if (activeFilterRequest) {
+          logForDebugging(
+            `[tls-terminate] blocking non-TLS CONNECT to ${hostname}:${port} while filterRequest is active`,
+            { level: 'warn' },
+          )
+          socket.destroy()
           return
         }
         logForDebugging(
@@ -212,9 +240,6 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         )
         head = peeked.head
       } else if (options.mitmCA) {
-        // Per-host termination opt-out: the policy exempts this host (mTLS
-        // upstream, cert-pinning client), so skip the MITM entirely and
-        // take the opaque tunnel below, exactly as if mitmCA were unset.
         logForDebugging(
           `[tls-terminate] policy exempts ${hostname}:${port}; opaque-tunnelling`,
         )
@@ -239,11 +264,17 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             readyEvent: 'connect',
             destHost: hostname,
             destPort: port,
+            signal: dialAc.signal,
           })
         } else if (parentUrl) {
-          upstream = await connectViaParentProxy(parentUrl, hostname, port)
+          upstream = await connectViaParentProxy(
+            parentUrl,
+            hostname,
+            port,
+            dialAc.signal,
+          )
         } else {
-          upstream = await dialDirect(hostname, port)
+          upstream = await dialDirect(hostname, port, undefined, dialAc.signal)
         }
         upstream.setNoDelay(true)
       } catch (err) {
@@ -283,7 +314,8 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       upstream.on('close', () => socket.destroy())
     } catch (err) {
       logForDebugging(`Error handling CONNECT: ${err}`, { level: 'error' })
-      socket.end('HTTP/1.1 500 Internal Server Error\r\n\r\n')
+      if (wrote200) socket.destroy()
+      else socket.end('HTTP/1.1 500 Internal Server Error\r\n\r\n')
     }
   })
 
@@ -299,11 +331,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       // CryptoAPI sends) and absolute-form (`GET http://…/srt.crl`, what a
       // proxy-aware fetcher would send) resolve; the base is ignored for
       // the absolute case.
-      if (
-        options.mitmCA &&
-        req.method === 'GET' &&
-        new URL(req.url ?? '', 'http://x').pathname === CRL_PATH
-      ) {
+      if (options.mitmCA && req.method === 'GET' && isCrlRequest(req.url)) {
         res.writeHead(200, {
           'Content-Type': 'application/pkix-crl',
           'Content-Length': options.mitmCA.crlDer.length,
@@ -317,14 +345,24 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         return
       }
       const url = new URL(req.url!)
-      const hostname = stripBrackets(url.hostname)
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+        res.writeHead(400, { 'Content-Type': 'text/plain' })
+        res.end('Bad Request')
+        return
+      }
+      const rawHostname = stripBrackets(url.hostname)
+      const hostname = canonicalizeHost(rawHostname) ?? rawHostname
       const port = url.port
         ? parseInt(url.port, 10)
         : url.protocol === 'https:'
           ? 443
           : 80
+      const hostBracketed = hostname.includes(':') ? `[${hostname}]` : hostname
+      const normalizedHostHeader = url.port
+        ? `${hostBracketed}:${url.port}`
+        : hostBracketed
 
-      const allowed = await options.filter(port, hostname, req.socket)
+      const allowed = await options.filter(port, rawHostname, req.socket)
       if (!allowed) {
         logForDebugging(`HTTP request blocked to ${hostname}:${port}`, {
           level: 'error',
@@ -341,8 +379,13 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       // rather than dialing an upstream nobody will read from.
       if (req.socket.destroyed) return
 
-      const fwdHeaders = { ...stripHopByHop(req.headers), host: url.host }
-      options.mutateHeadersPlaintext?.(fwdHeaders, hostname)
+      const fwdHeaders = {
+        ...stripHopByHop(req.headers),
+        host: normalizedHostHeader,
+      }
+      const activeMutatePlaintext =
+        options.getMutateHeadersPlaintext?.() ?? options.mutateHeadersPlaintext
+      activeMutatePlaintext?.(fwdHeaders, hostname)
 
       // Decide upstream route: MITM unix socket > parent HTTP proxy > direct.
       const mitmSocketPath = options.getMitmSocketPath?.(hostname)
@@ -355,20 +398,21 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             })
           : undefined
 
-      // Reconstruct the absolute URI from parsed components rather than
-      // forwarding the client's raw req.url. This ensures the upstream proxy
-      // sees exactly the host we allowlist-checked, closing URL-parser
-      // differential bypasses.
-      const absUrl = `${url.protocol}//${url.host}${url.pathname}${url.search}`
+      // Reconstruct the absolute URI from canonicalized components rather than
+      // forwarding the client's raw req.url. This ensures filterRequest and the
+      // upstream proxy see exactly the host we allowlist-checked.
+      const absUrl = `${url.protocol}//${normalizedHostHeader}${url.pathname}${url.search}`
 
       // Per-request filter applies to plain HTTP too — otherwise a sandboxed
       // client could bypass it by using http:// where the upstream serves it.
+      const activeFilterRequest =
+        options.getFilterRequest?.() ?? options.filterRequest
       let body: Readable = req
-      if (options.filterRequest) {
+      if (activeFilterRequest) {
         const ac = new AbortController()
         res.once('close', () => ac.abort())
         const out = await decideAndRespond(
-          options.filterRequest,
+          activeFilterRequest,
           req,
           res,
           absUrl,
@@ -378,15 +422,24 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         body = out
       }
 
+      const forwardResponse = (proxyRes: IncomingMessage) => {
+        res.writeHead(proxyRes.statusCode!, stripHopByHop(proxyRes.headers))
+        proxyRes.pipe(res)
+      }
+
       let proxyReq
       if (mitmSocketPath) {
         logForDebugging(
           `Routing HTTP ${req.method} ${hostname}:${port} through MITM proxy at ${mitmSocketPath}`,
         )
-        const mitmAgent = new Agent({
-          // @ts-expect-error - socketPath is valid but not in types
-          socketPath: mitmSocketPath,
-        })
+        let mitmAgent = mitmAgents.get(mitmSocketPath)
+        if (!mitmAgent) {
+          mitmAgent = new Agent({
+            // @ts-expect-error - socketPath is valid but not in types
+            socketPath: mitmSocketPath,
+          })
+          mitmAgents.set(mitmSocketPath, mitmAgent)
+        }
         proxyReq = httpRequest(
           {
             agent: mitmAgent,
@@ -394,10 +447,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             method: req.method,
             headers: fwdHeaders,
           },
-          proxyRes => {
-            res.writeHead(proxyRes.statusCode!, stripHopByHop(proxyRes.headers))
-            proxyRes.pipe(res)
-          },
+          forwardResponse,
         )
       } else if (parentUrl) {
         const parentHost = stripBrackets(parentUrl.hostname)
@@ -416,10 +466,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
               ? { ...fwdHeaders, 'proxy-authorization': auth }
               : fwdHeaders,
           },
-          proxyRes => {
-            res.writeHead(proxyRes.statusCode!, stripHopByHop(proxyRes.headers))
-            proxyRes.pipe(res)
-          },
+          forwardResponse,
         )
       } else {
         const requestFn = url.protocol === 'https:' ? httpsRequest : httpRequest
@@ -431,10 +478,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             method: req.method,
             headers: fwdHeaders,
           },
-          proxyRes => {
-            res.writeHead(proxyRes.statusCode!, stripHopByHop(proxyRes.headers))
-            proxyRes.pipe(res)
-          },
+          forwardResponse,
         )
       }
 
@@ -450,6 +494,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         }
       })
 
+      body.on('error', () => proxyReq.destroy())
       // Tear down the upstream request if the client goes away mid-flight.
       res.on('close', () => proxyReq.destroy())
 
@@ -464,6 +509,22 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       }
     }
   })
+
+  function isCrlRequest(rawUrl: string | undefined): boolean {
+    if (!rawUrl) return false
+    if (rawUrl === CRL_PATH) return true
+    try {
+      const parsed = new URL(rawUrl)
+      if (parsed.pathname !== CRL_PATH) return false
+      const addr = server.address() as AddressInfo | null
+      const boundPort = addr?.port ? String(addr.port) : undefined
+      if (boundPort && parsed.port !== boundPort) return false
+      const host = stripBrackets(parsed.hostname.toLowerCase())
+      return host === '127.0.0.1' || host === 'localhost' || host === '::1'
+    } catch {
+      return false
+    }
+  }
 
   return server
 }

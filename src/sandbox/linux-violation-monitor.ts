@@ -11,7 +11,11 @@ import type {
   SandboxViolationEvent,
 } from './macos-sandbox-utils.js'
 import type { IgnoreViolationsConfig } from './sandbox-config.js'
-import { decodeSandboxedCommand } from './sandbox-utils.js'
+import {
+  decodeSandboxedCommand,
+  normalizePathForSandbox,
+  removeTrailingGlobSuffix,
+} from './sandbox-utils.js'
 
 export interface LinuxViolationMonitorOptions {
   /**
@@ -72,7 +76,16 @@ export function startLinuxSandboxViolationMonitor(
   callback: SandboxViolationCallback,
   opts: LinuxViolationMonitorOptions,
 ): LinuxViolationMonitor {
-  const { allowWritePaths, denyWritePaths, ignoreViolations } = opts
+  const normalizePrefix = (p: string): string => {
+    const norm = normalizePathForSandbox(removeTrailingGlobSuffix(p)).replace(
+      /\/+$/,
+      '',
+    )
+    return norm || '/'
+  }
+  const allowWritePaths = opts.allowWritePaths.map(normalizePrefix)
+  const denyWritePaths = opts.denyWritePaths.map(normalizePrefix)
+  const { ignoreViolations } = opts
 
   // sun_path is 108 bytes; mkdtemp under tmpdir() keeps us well under.
   const sockDir = mkdtempSync(join(tmpdir(), 'srt-obs-'))
@@ -181,6 +194,11 @@ export function startLinuxSandboxViolationMonitor(
       { level: 'warn' },
     )
     observeSocketPath = undefined
+    try {
+      rmSync(sockDir, { recursive: true, force: true })
+    } catch {
+      /* best effort */
+    }
     resolveReady()
   })
   server.listen(sockPath, () => resolveReady())

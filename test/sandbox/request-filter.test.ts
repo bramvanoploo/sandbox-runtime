@@ -1,10 +1,16 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { createServer as createHttpsServer } from 'node:https'
-import type { Server, AddressInfo } from 'node:net'
+import {
+  connect as netConnect,
+  createServer as createNetServer,
+  type Server,
+  type AddressInfo,
+} from 'node:net'
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
+import { createSocksProxyServer } from '../../src/sandbox/socks-proxy.js'
 import { createMitmCA } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
 import type {
@@ -330,6 +336,127 @@ describe('network.filterRequest', () => {
         )
         expect(r.status).toBe(200)
       } finally {
+        await new Promise<void>(r => proxy.close(() => r()))
+      }
+    },
+    TEST_TIMEOUT,
+  )
+
+  test(
+    'aborts cleanly mid-POST, blocks non-TLS CONNECT with filterRequest, and rejects blocked SOCKS',
+    async () => {
+      const ca = createMitmCA({ caCertPath: CA_CERT, caKeyPath: CA_KEY })
+      const proxy = createHttpProxyServer({
+        filter: () => true,
+        mitmCA: ca,
+        tlsTerminateUpstreamCA: CA_PEM,
+        filterRequest: async req => {
+          // Ensure trailing dot on host is stripped before filter sees req.url
+          expect(new URL(req.url).hostname).not.toMatch(/\.$/)
+          return { action: 'allow' }
+        },
+      })
+      await new Promise<void>(r => proxy.listen(0, '127.0.0.1', () => r()))
+      const port = (proxy.address() as AddressInfo).port
+
+      // Plain-HTTP upstream that sends 200 even if client disconnects early
+      let httpUpConnectHit = false
+      const httpUp = (await import('node:http')).createServer((req, res) => {
+        if (req.url === '/non-tls-probe') httpUpConnectHit = true
+        req.resume()
+        req.on('end', () => res.end('ok'))
+      })
+      await new Promise<void>(r => httpUp.listen(0, '127.0.0.1', () => r()))
+      const httpPort = (httpUp.address() as AddressInfo).port
+
+      let blockedFlag = true
+      const socks = createSocksProxyServer({
+        filter: () => true,
+        isBlocked: () => blockedFlag,
+      })
+      const socksTcp = createNetServer(sock => socks.handleConnection(sock))
+      await new Promise<void>(r => socksTcp.listen(0, '127.0.0.1', () => r()))
+      const socksPort = (socksTcp.address() as AddressInfo).port
+
+      try {
+        // 1) Aborted mid-POST plain HTTP request + trailing-dot Host must not crash proxy
+        await new Promise<void>(resolve => {
+          const s = netConnect(port, '127.0.0.1', () => {
+            s.write(
+              `POST http://127.0.0.1.:${httpPort}/upload HTTP/1.1\r\n` +
+                `Host: 127.0.0.1.:${httpPort}\r\n` +
+                `Content-Length: 1024\r\n\r\npartial`,
+            )
+            setTimeout(() => {
+              s.destroy()
+              resolve()
+            }, 30)
+          })
+          s.on('error', () => resolve())
+        })
+
+        // 2) Non-TLS protocol sent inside CONNECT tunnel when filterRequest is active -> dropped, never forwarded
+        const nonTlsResp = await new Promise<string>(resolve => {
+          const s = netConnect(port, '127.0.0.1', () => {
+            s.write(
+              `CONNECT 127.0.0.1:${httpPort} HTTP/1.1\r\nHost: 127.0.0.1:${httpPort}\r\n\r\n`,
+            )
+          })
+          let buf = ''
+          let sentPayload = false
+          s.on('data', d => {
+            buf += d.toString()
+            if (!sentPayload && buf.includes('\r\n\r\n')) {
+              sentPayload = true
+              buf = ''
+              s.write('GET /non-tls-probe HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n')
+            }
+          })
+          s.on('end', () => resolve(buf))
+          s.on('close', () => resolve(buf))
+          s.on('error', () => resolve(buf))
+        })
+        expect(nonTlsResp).not.toContain('ok')
+        expect(httpUpConnectHit).toBe(false)
+
+        // 3) SOCKS5 CONNECT rejected while isBlocked() returns true
+        const socksConnectReply = await new Promise<Buffer>(resolve => {
+          const s = netConnect(socksPort, '127.0.0.1', () => {
+            s.write(Buffer.from([0x05, 0x01, 0x00]))
+          })
+          let step = 0
+          s.on('data', chunk => {
+            if (step === 0) {
+              step = 1
+              const hi = (httpPort >> 8) & 0xff
+              const lo = httpPort & 0xff
+              s.write(
+                Buffer.from([0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, hi, lo]),
+              )
+              return
+            }
+            s.destroy()
+            resolve(chunk)
+          })
+          s.on('error', () => resolve(Buffer.alloc(0)))
+        })
+        expect(socksConnectReply[0]).toBe(0x05)
+        expect(socksConnectReply[1]).not.toBe(0x00)
+        expect(httpUpConnectHit).toBe(false)
+        blockedFlag = false
+
+        // 4) Proxied GET http://external.example/srt.crl is NOT hijacked by CRL_PATH
+        const crlProxyRes = await curl(
+          port,
+          `http://127.0.0.1:${httpPort}/srt.crl`,
+        )
+        expect(crlProxyRes.headers['content-type']).not.toBe(
+          'application/pkix-crl',
+        )
+      } finally {
+        await socks.close()
+        await new Promise<void>(r => socksTcp.close(() => r()))
+        await new Promise<void>(r => httpUp.close(() => r()))
         await new Promise<void>(r => proxy.close(() => r()))
       }
     },

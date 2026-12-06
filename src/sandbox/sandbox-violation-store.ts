@@ -24,6 +24,9 @@ export class SandboxViolationStore {
     if (limit === undefined) {
       return [...this.violations]
     }
+    if (limit <= 0) {
+      return []
+    }
     return this.violations.slice(-limit)
   }
 

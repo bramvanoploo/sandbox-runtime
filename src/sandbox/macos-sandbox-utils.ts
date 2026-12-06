@@ -1,6 +1,7 @@
 import { quote } from '../utils/shell-quote.js'
 import { spawn } from 'child_process'
 import * as path from 'path'
+import { createInterface } from 'node:readline'
 import { logForDebugging } from '../utils/debug.js'
 import { whichSync } from '../utils/which.js'
 import {
@@ -10,6 +11,7 @@ import {
   decodeSandboxedCommand,
   containsGlobChars,
   globToRegex,
+  globBaseDir,
 } from './sandbox-utils.js'
 
 import type {
@@ -50,6 +52,8 @@ export interface MacOSSandboxParams {
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
   binShell?: string
+  /** Optional per-session log suffix so multiple managers do not cross-talk. */
+  sessionSuffix?: string
 }
 
 export interface SandboxViolationEvent {
@@ -63,13 +67,16 @@ export type SandboxViolationCallback = (
   violation: SandboxViolationEvent,
 ) => void
 
-const sessionSuffix = `_${Math.random().toString(36).slice(2, 11)}_SBX`
+const defaultSessionSuffix = `_${Math.random().toString(36).slice(2, 11)}_SBX`
 
 /**
  * Generate a unique log tag for sandbox monitoring
  * @param command - The command being executed (will be base64 encoded)
  */
-function generateLogTag(command: string): string {
+function generateLogTag(
+  command: string,
+  sessionSuffix = defaultSessionSuffix,
+): string {
   const encodedCommand = encodeSandboxedCommand(command)
   return `CMD64_${encodedCommand}_END_${sessionSuffix}`
 }
@@ -131,14 +138,8 @@ function generateMoveBlockingRules(
       }
 
       // For glob patterns, extract the static prefix and block ancestor moves
-      // Remove glob characters to get the directory prefix
-      const staticPrefix = normalizedPath.split(/[*?[\]]/)[0]
-      if (staticPrefix && staticPrefix !== '/') {
-        // Get the directory containing the glob pattern
-        const baseDir = staticPrefix.endsWith('/')
-          ? staticPrefix.slice(0, -1)
-          : path.dirname(staticPrefix)
-
+      const baseDir = globBaseDir(normalizedPath, false)
+      if (baseDir) {
         // Block moves of the base directory itself
         for (const op of ops) {
           rules.push(
@@ -200,15 +201,6 @@ function generateMoveBlockingRules(
  *   (deny file-read* ...)     ← deny broad regions
  *   (allow file-read* ...)    ← re-allow specific paths within denied regions
  */
-/** Directory containing a glob's static prefix, or undefined at the root. */
-function globBaseDir(globPath: string): string | undefined {
-  const staticPrefix = globPath.split(/[*?[\]]/)[0]
-  if (!staticPrefix || staticPrefix === '/') return undefined
-  return staticPrefix.endsWith('/')
-    ? staticPrefix.slice(0, -1)
-    : path.dirname(staticPrefix)
-}
-
 function generateReadRules(
   config: FsReadRestrictionConfig | undefined,
   logTag: string,
@@ -257,11 +249,13 @@ function generateReadRules(
 
   // Re-allow specific paths within denied regions (allowWithinDeny takes precedence)
   const allowedSubpaths: string[] = []
+  const allowedGlobRegexes: RegExp[] = []
   for (const pathPattern of config.allowWithinDeny || []) {
     const normalizedPath = normalizePathForSandbox(pathPattern)
 
     if (containsGlobChars(normalizedPath)) {
       const regexPattern = globToRegex(normalizedPath)
+      allowedGlobRegexes.push(new RegExp(regexPattern))
       rules.push(
         `(allow file-read*`,
         `  (regex ${escapePath(regexPattern)})`,
@@ -276,20 +270,20 @@ function generateReadRules(
       )
     }
   }
-  // A denyOnly path nested inside a literal allowWithinDeny subpath would
+  // A denyOnly path nested inside an allowWithinDeny path would
   // otherwise be re-allowed (last-match-wins). Re-emit it so the
   // more-specific deny lands last. A literal deny is more specific when it
-  // lies strictly under the allowed subpath. A glob deny is more specific
-  // when its static base directory is the allowed subpath or lies under it
-  // (e.g. `/work/**/*.pem` under `/work`); a broader glob such as
-  // `/Users/**` stays overridden by a narrower allow.
+  // lies strictly under an allowed subpath or matches an allowed glob.
   for (const denyPath of config.denyOnly || []) {
     const normalized = normalizePathForSandbox(denyPath)
     if (containsGlobChars(normalized)) {
-      const baseDir = globBaseDir(normalized)
+      const baseDir = globBaseDir(normalized, false)
       if (
         baseDir &&
-        allowedSubpaths.some(a => baseDir === a || baseDir.startsWith(a + '/'))
+        (allowedSubpaths.some(
+          a => baseDir === a || baseDir.startsWith(a + '/'),
+        ) ||
+          allowedGlobRegexes.some(re => re.test(baseDir)))
       ) {
         rules.push(
           `(deny file-read*`,
@@ -299,7 +293,10 @@ function generateReadRules(
       }
       continue
     }
-    if (allowedSubpaths.some(a => normalized.startsWith(a + '/'))) {
+    if (
+      allowedSubpaths.some(a => normalized.startsWith(a + '/')) ||
+      allowedGlobRegexes.some(re => re.test(normalized))
+    ) {
       rules.push(
         `(deny file-read*`,
         `  (subpath ${escapePath(normalized)})`,
@@ -336,8 +333,10 @@ function generateReadRules(
   // file-write-unlink for those paths (Seatbelt uses last-match-wins). This
   // depends on read rules being emitted before write rules in generateSandboxProfile().
   if (writeAllowPaths && writeAllowPaths.length > 0) {
+    const normalizedWriteAllows: string[] = []
     for (const pathPattern of writeAllowPaths) {
       const normalizedPath = normalizePathForSandbox(pathPattern)
+      normalizedWriteAllows.push(normalizedPath)
 
       for (const op of ['file-write-unlink', 'file-write-create'] as const) {
         if (containsGlobChars(normalizedPath)) {
@@ -355,6 +354,23 @@ function generateReadRules(
           )
         }
       }
+    }
+
+    // Re-emit move-blocking rules for any denyOnly path nested under an
+    // allowWrite path so mv/rename inside a writable workspace cannot move
+    // a read-denied or masked file out of its denied path.
+    const denyUnderWrite = (config.denyOnly || []).filter(d => {
+      const nd = normalizePathForSandbox(d)
+      const checkPath = containsGlobChars(nd)
+        ? (globBaseDir(nd, false) ?? nd)
+        : nd
+      return normalizedWriteAllows.some(w => {
+        if (containsGlobChars(w)) return true
+        return checkPath === w || checkPath.startsWith(w + '/')
+      })
+    })
+    if (denyUnderWrite.length > 0) {
+      rules.push(...generateMoveBlockingRules(denyUnderWrite, logTag))
     }
   }
 
@@ -851,6 +867,7 @@ export function wrapCommandWithSandboxMacOS(
     enableWeakerNetworkIsolation = false,
     allowAppleEvents = false,
     binShell,
+    sessionSuffix,
   } = params
 
   // SBPL cannot redirect a read to different bytes, so whole-file masking
@@ -892,7 +909,7 @@ export function wrapCommandWithSandboxMacOS(
     return command
   }
 
-  const logTag = generateLogTag(command)
+  const logTag = generateLogTag(command, sessionSuffix)
 
   const profile = generateSandboxProfile({
     readConfig,
@@ -976,18 +993,8 @@ export function wrapCommandWithSandboxMacOS(
 
   logForDebugging(
     `[Sandbox macOS] Applied restrictions - network: ${!!(httpProxyPort || socksProxyPort)}, read: ${
-      readConfig
-        ? 'allowAllExcept' in readConfig
-          ? 'allowAllExcept'
-          : 'denyAllExcept'
-        : 'none'
-    }, write: ${
-      writeConfig
-        ? 'allowAllExcept' in writeConfig
-          ? 'allowAllExcept'
-          : 'denyAllExcept'
-        : 'none'
-    }`,
+      readConfig ? 'denyAllExcept' : 'none'
+    }, write: ${writeConfig ? 'denyAllExcept' : 'none'}`,
   )
 
   return wrappedCommand
@@ -1000,6 +1007,7 @@ export function wrapCommandWithSandboxMacOS(
 export function startMacOSSandboxLogMonitor(
   callback: SandboxViolationCallback,
   ignoreViolations?: IgnoreViolationsConfig,
+  sessionSuffix = defaultSessionSuffix,
 ): () => void {
   // Pre-compile regex patterns for better performance
   const cmdExtractRegex = /CMD64_(.+?)_END/
@@ -1021,39 +1029,24 @@ export function startMacOSSandboxLogMonitor(
     'compact',
   ])
 
-  logProcess.stdout?.on('data', (data: Buffer) => {
-    const lines = data.toString().split('\n')
-
-    // Get violation and command lines
-    const violationLine = lines.find(
-      line => line.includes('Sandbox:') && line.includes('deny'),
-    )
-    const commandLine = lines.find(line => line.startsWith('CMD64_'))
-
-    if (!violationLine) return
-
-    // Extract violation details
+  const emitViolation = (violationLine: string, commandLine?: string): void => {
     const sandboxMatch = violationLine.match(sandboxExtractRegex)
     if (!sandboxMatch?.[1]) return
-
     const violationDetails = sandboxMatch[1]
 
-    // Try to get command
     let command: string | undefined
-    let encodedCommand: string | undefined
-    if (commandLine) {
-      const cmdMatch = commandLine.match(cmdExtractRegex)
-      encodedCommand = cmdMatch?.[1]
-      if (encodedCommand) {
-        try {
-          command = decodeSandboxedCommand(encodedCommand)
-        } catch {
-          // Failed to decode, continue without command
-        }
+    const cmdSource = commandLine ?? violationLine
+    const cmdMatch = cmdSource.match(cmdExtractRegex)
+    const encodedCommand = cmdMatch?.[1]
+    if (encodedCommand) {
+      try {
+        command = decodeSandboxedCommand(encodedCommand)
+      } catch {
+        // Failed to decode, continue without command
       }
     }
 
-    // Always filter out noisey violations
+    // Always filter out noisy violations
     if (
       violationDetails.includes('mDNSResponder') ||
       violationDetails.includes('mach-lookup com.apple.diagnosticd') ||
@@ -1062,35 +1055,68 @@ export function startMacOSSandboxLogMonitor(
       return
     }
 
-    // Check if we should ignore this violation
-    if (ignoreViolations && command) {
-      // Check wildcard patterns first
-      if (wildcardPaths.length > 0) {
-        const shouldIgnore = wildcardPaths.some(path =>
-          violationDetails.includes(path),
-        )
-        if (shouldIgnore) return
-      }
+    // Wildcard ignores apply regardless of whether command was decoded
+    if (
+      wildcardPaths.length > 0 &&
+      wildcardPaths.some(p => violationDetails.includes(p))
+    ) {
+      return
+    }
 
-      // Check command-specific patterns
+    if (command) {
       for (const [pattern, paths] of commandPatterns) {
-        if (command.includes(pattern)) {
-          const shouldIgnore = paths.some(path =>
-            violationDetails.includes(path),
-          )
-          if (shouldIgnore) return
+        if (
+          command.includes(pattern) &&
+          paths.some(p => violationDetails.includes(p))
+        ) {
+          return
         }
       }
     }
 
-    // Not ignored - report the violation
     callback({
       line: violationDetails,
       command,
       encodedCommand,
-      timestamp: new Date(), // We could parse the timestamp from the log but this feels more reliable
+      timestamp: new Date(),
     })
+  }
+
+  let pendingViolation: string | undefined
+  let flushTimer: ReturnType<typeof setTimeout> | undefined
+  const flushPending = (commandLine?: string): void => {
+    if (flushTimer) {
+      clearTimeout(flushTimer)
+      flushTimer = undefined
+    }
+    if (!pendingViolation) return
+    const v = pendingViolation
+    pendingViolation = undefined
+    emitViolation(v, commandLine)
+  }
+
+  const rl = logProcess.stdout
+    ? createInterface({ input: logProcess.stdout })
+    : undefined
+  rl?.on('line', line => {
+    if (line.includes('Sandbox:') && line.includes('deny')) {
+      flushPending()
+      if (cmdExtractRegex.test(line)) {
+        emitViolation(line)
+      } else {
+        pendingViolation = line
+        flushTimer = setTimeout(() => flushPending(), 20)
+        flushTimer.unref?.()
+      }
+      return
+    }
+    if (pendingViolation && line.startsWith('CMD64_')) {
+      flushPending(line)
+      return
+    }
+    flushPending()
   })
+  rl?.on('close', () => flushPending())
 
   logProcess.stderr?.on('data', (data: Buffer) => {
     logForDebugging(`[Sandbox Monitor] Log stream stderr: ${data.toString()}`)
@@ -1108,6 +1134,8 @@ export function startMacOSSandboxLogMonitor(
 
   return () => {
     logForDebugging('[Sandbox Monitor] Stopping log monitor')
+    rl?.close()
+    flushPending()
     logProcess.kill('SIGTERM')
   }
 }

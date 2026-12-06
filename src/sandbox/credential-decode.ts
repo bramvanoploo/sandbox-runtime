@@ -43,6 +43,13 @@ function decodeSegment(segment: string): unknown {
 export function verifyJwt(candidate: string): boolean {
   const parts = candidate.split('.')
   if (parts.length !== 3) return false
+  if (
+    !/^[A-Za-z0-9_-]+$/.test(parts[0]!) ||
+    !/^[A-Za-z0-9_-]+$/.test(parts[1]!) ||
+    !/^[A-Za-z0-9_-]*$/.test(parts[2]!)
+  ) {
+    return false
+  }
   const header = decodeSegment(parts[0]!)
   if (typeof header !== 'object' || header === null || !('alg' in header)) {
     return false

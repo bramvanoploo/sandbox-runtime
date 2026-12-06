@@ -81,6 +81,72 @@ export interface MaskedEnvBuildResult {
  * `mode: "deny"` entries are ignored here; the caller handles them
  * directly (they need no registry or host environment access).
  */
+function handleEnvNoMatch(
+  v: CredentialEnvVarConfig,
+  cause: string,
+  degradeToUnsetNames: string[],
+): void {
+  const onNoMatch = v.onExtractNoMatch ?? 'warn'
+  if (onNoMatch === 'error') {
+    throw new Error(
+      `credentials.envVars entry "${v.name}": ${cause} ` +
+        `(onExtractNoMatch: "error"). Fix the config, change to ` +
+        `"warn"/"deny", or remove the entry.`,
+    )
+  }
+  if (onNoMatch === 'deny') {
+    logForDebugging(
+      `[credential-mask] ${v.name} has ${cause} — unsetting the variable.`,
+      { level: 'warn' },
+    )
+    degradeToUnsetNames.push(v.name)
+    return
+  }
+  const msg =
+    `[sandbox-runtime] WARNING: credentials.envVars entry ` +
+    `"${v.name}" has ${cause}. The variable is left ` +
+    `UNPROTECTED (visible as-is inside the sandbox). Fix the config, ` +
+    `set onExtractNoMatch to "deny" or "error", or remove the entry.`
+  console.warn(msg)
+  logForDebugging(msg, { level: 'warn' })
+}
+
+function maskJwtValue(
+  name: string,
+  token: string,
+  maskClaims: readonly string[] | undefined,
+  injectHosts: readonly string[],
+  registry: SentinelRegistry,
+): string | null {
+  if (!verifyJwt(token)) return null
+  if (maskClaims?.length) {
+    const masked = maskJwtClaims(token, maskClaims, (claim, val) =>
+      registry.register(`${name}#${claim}`, val, injectHosts),
+    )
+    if (masked === null) return null
+    const skipped = maskClaims.filter(c => !masked.claimSentinels.has(c))
+    if (skipped.length > 0) {
+      logForDebugging(
+        `[credential-mask] env var "${name}": maskClaims ` +
+          `${JSON.stringify(skipped)} absent or non-string in the ` +
+          `JWT — skipped.`,
+      )
+    }
+    return registry.registerWithSentinel(
+      name,
+      masked.fakeToken,
+      token,
+      injectHosts,
+    )
+  }
+  return registry.registerWithSentinel(
+    name,
+    mintFakeJwt(randomUUID()),
+    token,
+    injectHosts,
+  )
+}
+
 export function buildMaskedEnvVars(
   envVars: readonly CredentialEnvVarConfig[],
   allowedDomains: readonly string[],
@@ -94,132 +160,54 @@ export function buildMaskedEnvVars(
     const real = env[v.name]
     if (real === undefined) continue
 
-    // Effective injectHosts: per-entry narrows; if unset, default to
-    // every reachable host (network.allowedDomains). injectHosts is an
-    // *optional narrowing*, not a required allowlist. Trade-off: a
-    // masked credential with no injectHosts is injectable at every host
-    // the sandbox can reach — narrow it explicitly when the credential
-    // should only go to a subset.
     const injectHosts = v.injectHosts ?? allowedDomains
 
-    if (v.decode === 'jwt') {
-      if (!verifyJwt(real)) {
-        // Nothing was masked — the operator declared the value a JWT but
-        // it isn't one. Fail open with a loud warning (parallel to the
-        // extract onExtractNoMatch "warn" default).
-        const msg =
-          `[sandbox-runtime] WARNING: credentials.envVars entry ` +
-          `"${v.name}" has decode "jwt" but its value did not verify ` +
-          `as a JWT. The variable is left UNPROTECTED (real value ` +
-          `visible as-is inside the sandbox). Fix the config or remove ` +
-          `the entry.`
-        console.warn(msg)
-        logForDebugging(msg, { level: 'warn' })
-        continue
-      }
-      if (v.maskClaims?.length) {
-        // Claim-level masking: sentinels go INSIDE the payload; the
-        // rebuilt fake token is itself registered as a sentinel for the
-        // whole real token, so both the bearer path (token sent
-        // verbatim) and the extracted-claim path substitute on egress.
-        const masked = maskJwtClaims(real, v.maskClaims, (claim, value) =>
-          registry.register(
-            `${ENV_EXTRACT_KEY_PREFIX}${v.name}#${claim}`,
-            value,
-            injectHosts,
-          ),
-        )
-        if (masked === null) {
-          // A verified JWT none of whose named claims are present as
-          // strings: nothing was masked — same fail-open posture as a
-          // value that does not verify.
-          const msg =
-            `[sandbox-runtime] WARNING: credentials.envVars entry ` +
-            `"${v.name}" has maskClaims ` +
-            `${JSON.stringify(v.maskClaims)} but none is present as a ` +
-            `string claim in its JWT value. The variable is left ` +
-            `UNPROTECTED (real value visible as-is inside the sandbox). ` +
-            `Fix the config or remove the entry.`
-          console.warn(msg)
-          logForDebugging(msg, { level: 'warn' })
-          continue
-        }
-        const skipped = v.maskClaims.filter(c => !masked.claimSentinels.has(c))
-        if (skipped.length > 0) {
-          logForDebugging(
-            `[credential-mask] env var "${v.name}": maskClaims ` +
-              `${JSON.stringify(skipped)} absent or non-string in the ` +
-              `JWT — skipped.`,
-          )
-        }
-        setEnvVars[v.name] = registry.registerWithSentinel(
-          `${ENV_EXTRACT_KEY_PREFIX}${v.name}`,
-          masked.fakeToken,
-          real,
-          injectHosts,
-        )
-        continue
-      }
-      // JWT-shaped fake so token-parsing tools inside the sandbox keep
-      // working; the proxy swaps the whole fake token on egress. Keyed
-      // env:<NAME> — caller-minted keys stay disjoint from the file:
-      // namespace and from plain masked env vars.
-      setEnvVars[v.name] = registry.registerWithSentinel(
-        `${ENV_EXTRACT_KEY_PREFIX}${v.name}`,
-        mintFakeJwt(randomUUID()),
-        real,
-        injectHosts,
-      )
-      continue
-    }
-
-    if (v.extract === undefined) {
+    if (v.extract === undefined && v.decode === undefined) {
       // Whole-value: one sentinel for the entire value.
       setEnvVars[v.name] = registry.register(v.name, real, injectHosts)
       continue
     }
 
-    const extracted = extractAndSubstitute(real, v.extract, (cap, i) =>
-      registry.register(
-        `${ENV_EXTRACT_KEY_PREFIX}${v.name}#${i}`,
-        cap,
+    if (v.decode === 'jwt' && v.extract === undefined) {
+      const fake = maskJwtValue(
+        `${ENV_EXTRACT_KEY_PREFIX}${v.name}`,
+        real,
+        v.maskClaims,
         injectHosts,
-      ),
-    )
-    if (extracted === null) {
-      const onNoMatch = v.onExtractNoMatch ?? 'warn'
-      if (onNoMatch === 'error') {
-        throw new Error(
-          `credentials.envVars entry "${v.name}": extract pattern ` +
-            `"${v.extract}" matched nothing (onExtractNoMatch: "error"). ` +
-            `Fix the regex, change to "warn"/"deny", or remove the entry.`,
-        )
-      }
-      if (onNoMatch === 'deny') {
-        // Fail-closed: the operator declared this variable as containing
-        // a credential. Masking can't apply — degrade to unset so the
-        // sandboxed process cannot read the credential at all.
-        logForDebugging(
-          `[credential-mask] extract pattern /${v.extract}/ matched ` +
-            `nothing in the value of ${v.name} — unsetting the variable.`,
-          { level: 'warn' },
-        )
-        degradeToUnsetNames.push(v.name)
+        registry,
+      )
+      if (fake === null) {
+        const cause = v.maskClaims?.length
+          ? `decode "jwt" with maskClaims ${JSON.stringify(v.maskClaims)} that matched no verified JWT with maskable string claims`
+          : `decode "jwt" but its value did not verify as a JWT`
+        handleEnvNoMatch(v, cause, degradeToUnsetNames)
         continue
       }
-      // 'warn' (default): fail-open. A non-matching pattern is a config
-      // error to surface, not a reason to break a tool that needs the
-      // variable. Skip the entry — the variable is inherited with its
-      // real value — and warn loudly on stderr so the operator fixes
-      // the regex.
-      const msg =
-        `[sandbox-runtime] WARNING: credentials.envVars entry ` +
-        `"${v.name}" has extract pattern "${v.extract}" that matched ` +
-        `nothing in the variable's value. The variable is left ` +
-        `UNPROTECTED (visible as-is inside the sandbox). Fix the regex, ` +
-        `set onExtractNoMatch to "deny" or "error", or remove the entry.`
-      console.warn(msg)
-      logForDebugging(msg, { level: 'warn' })
+      setEnvVars[v.name] = fake
+      continue
+    }
+
+    const pattern = v.extract!
+    let maskedCount = 0
+    const extracted = extractAndSubstitute(real, pattern, (cap, i) => {
+      const key = `${ENV_EXTRACT_KEY_PREFIX}${v.name}#${i}`
+      if (v.decode === 'jwt') {
+        const fake = maskJwtValue(key, cap, v.maskClaims, injectHosts, registry)
+        if (fake === null) return cap
+        maskedCount++
+        return fake
+      }
+      maskedCount++
+      return registry.register(key, cap, injectHosts)
+    })
+    if (extracted === null || maskedCount === 0) {
+      const cause =
+        v.decode === 'jwt'
+          ? v.maskClaims?.length
+            ? `decode "jwt" with extract "${pattern}" that matched no verified JWT with maskable claims (maskClaims: ${JSON.stringify(v.maskClaims)})`
+            : `decode "jwt" with extract "${pattern}" that matched no verified JWT`
+          : `extract pattern "${pattern}" that matched nothing in the variable's value`
+      handleEnvNoMatch(v, cause, degradeToUnsetNames)
       continue
     }
     setEnvVars[v.name] = extracted.fakeContent

@@ -201,8 +201,8 @@ function hasFileAncestor(targetPath: string): boolean {
     const nextPath = currentPath + path.sep + part
     try {
       const stat = fs.statSync(nextPath)
-      if (stat.isFile() || stat.isSymbolicLink()) {
-        // This component exists as a file — nothing below it can be created
+      if (!stat.isDirectory()) {
+        // Not a directory (file, FIFO, socket, etc.) — nothing below it can be created
         return true
       }
     } catch {
@@ -244,6 +244,22 @@ function findFirstNonExistentComponent(targetPath: string): string {
 // file on the host as a mount point. These persist after bwrap exits and must
 // be cleaned up explicitly.
 const bwrapMountPoints: Set<string> = new Set()
+
+// Shared empty read-only directory used as source for non-existent intermediate
+// denyWrite mount points. Reused across wraps and removed on teardown when
+// activeSandboxCount reaches zero (or on process exit).
+let emptyReadOnlyDir: string | undefined
+
+function getEmptyReadOnlyDir(): string {
+  if (emptyReadOnlyDir && fs.existsSync(emptyReadOnlyDir)) {
+    return emptyReadOnlyDir
+  }
+  const dir = fs.mkdtempSync(path.join(tmpdir(), 'claude-empty-'))
+  fs.chmodSync(dir, 0o500)
+  emptyReadOnlyDir = dir
+  registerExitCleanupHandler()
+  return dir
+}
 
 // Number of wrapped commands that have been generated but whose cleanup has
 // not yet run. cleanupBwrapMountPoints() defers file deletion while this is
@@ -319,8 +335,8 @@ export function cleanupBwrapMountPoints(opts?: {
   for (const mountPoint of deepestFirst) {
     try {
       // Only remove if it's still the empty file/directory bwrap created.
-      // If something else has written real content, leave it alone.
-      const stat = fs.statSync(mountPoint)
+      // Use lstatSync so symlinks are never followed.
+      const stat = fs.lstatSync(mountPoint)
       if (stat.isFile() && stat.size === 0) {
         fs.unlinkSync(mountPoint)
         logForDebugging(
@@ -342,19 +358,18 @@ export function cleanupBwrapMountPoints(opts?: {
     }
   }
   bwrapMountPoints.clear()
+  if (emptyReadOnlyDir) {
+    try {
+      fs.rmSync(emptyReadOnlyDir, { recursive: true, force: true })
+    } catch {
+      // Best effort
+    }
+    emptyReadOnlyDir = undefined
+  }
 }
 
 /**
  * Detailed status of Linux sandbox dependencies
- */
-export type LinuxDependencyStatus = {
-  hasBwrap: boolean
-  hasSocat: boolean
-  hasSeccompApply: boolean
-}
-
-/**
- * Result of checking sandbox dependencies
  */
 export type SandboxDependencyCheck = {
   warnings: string[]
@@ -389,7 +404,7 @@ const procMountProbeCache = new Map<string, boolean>()
  * this fails with "Can't mount proc on /newroot/proc: Operation not
  * permitted", which otherwise surfaces cryptically on every command.
  */
-export function canMountPrivateProc(bwrapPath?: string): boolean {
+function canMountPrivateProc(bwrapPath?: string): boolean {
   const bwrap = bwrapPath ?? 'bwrap'
   const cached = procMountProbeCache.get(bwrap)
   if (cached !== undefined) return cached
@@ -431,24 +446,6 @@ function isExecutable(p: string): boolean {
     return true
   } catch {
     return false
-  }
-}
-
-/**
- * Get detailed status of Linux sandbox dependencies
- */
-export function getLinuxDependencyStatus(
-  opts?: LinuxDependencyOptions,
-): LinuxDependencyStatus {
-  const { seccompConfig, bwrapPath, socatPath } = opts ?? {}
-  // argv0 mode: apply-seccomp is compiled into the caller's binary — skip
-  // the on-disk lookup and trust that applyPath resolves inside bwrap.
-  return {
-    hasBwrap: bwrapPath ? isExecutable(bwrapPath) : whichSync('bwrap') !== null,
-    hasSocat: socatPath ? isExecutable(socatPath) : whichSync('socat') !== null,
-    hasSeccompApply: seccompConfig?.argv0
-      ? true
-      : getApplySeccompBinaryPath(seccompConfig?.applyPath) !== null,
   }
 }
 
@@ -532,6 +529,32 @@ export function checkLinuxDependencies(
  *
  * DEPENDENCIES: Requires bwrap (bubblewrap) and socat
  */
+function escapeSocatAddr(addr: string): string {
+  return addr.replace(/([\\,:])/g, '\\$1')
+}
+
+function cleanupFailedBridge(
+  procs: Array<ChildProcess | undefined>,
+  paths: string[],
+): void {
+  for (const proc of procs) {
+    if (proc?.pid && proc.exitCode === null && proc.signalCode === null) {
+      try {
+        process.kill(proc.pid, 'SIGTERM')
+      } catch {
+        // Ignore
+      }
+    }
+  }
+  for (const p of paths) {
+    try {
+      fs.rmSync(p, { force: true })
+    } catch {
+      // Ignore
+    }
+  }
+}
+
 export async function initializeLinuxNetworkBridge(
   httpProxyPort: number,
   socksProxyPort: number,
@@ -546,7 +569,7 @@ export async function initializeLinuxNetworkBridge(
 
   // Start HTTP bridge
   const httpSocatArgs = [
-    `UNIX-LISTEN:${httpSocketPath},fork,reuseaddr`,
+    `UNIX-LISTEN:${escapeSocatAddr(httpSocketPath)},fork,reuseaddr`,
     `TCP:localhost:${httpProxyPort},nodelay,keepalive,keepidle=10,keepintvl=5,keepcnt=3`,
   ]
 
@@ -590,7 +613,7 @@ export async function initializeLinuxNetworkBridge(
   } else {
     socksSockPath = socksSocketPath
     const socksSocatArgs = [
-      `UNIX-LISTEN:${socksSocketPath},fork,reuseaddr`,
+      `UNIX-LISTEN:${escapeSocatAddr(socksSocketPath)},fork,reuseaddr`,
       `TCP:localhost:${socksProxyPort},nodelay,keepalive,keepidle=10,keepintvl=5,keepcnt=3`,
     ]
 
@@ -615,14 +638,10 @@ export async function initializeLinuxNetworkBridge(
     })
 
     if (!socksBridgeProcess.pid) {
-      // Clean up HTTP bridge
-      if (httpBridgeProcess.pid) {
-        try {
-          process.kill(httpBridgeProcess.pid, 'SIGTERM')
-        } catch {
-          // Ignore errors
-        }
-      }
+      cleanupFailedBridge(
+        [httpBridgeProcess, socksBridgeProcess],
+        [httpSocketPath, socksSockPath],
+      )
       throw new Error('Failed to start SOCKS bridge process')
     }
   }
@@ -630,12 +649,19 @@ export async function initializeLinuxNetworkBridge(
   // Wait for both sockets to be ready
   const maxAttempts = 5
   for (let i = 0; i < maxAttempts; i++) {
-    if (
+    const httpDead =
       !httpBridgeProcess.pid ||
-      httpBridgeProcess.killed ||
+      httpBridgeProcess.exitCode !== null ||
+      httpBridgeProcess.signalCode !== null
+    const socksDead =
       !socksBridgeProcess.pid ||
-      socksBridgeProcess.killed
-    ) {
+      socksBridgeProcess.exitCode !== null ||
+      socksBridgeProcess.signalCode !== null
+    if (httpDead || socksDead) {
+      cleanupFailedBridge(
+        [httpBridgeProcess, socksBridgeProcess],
+        [httpSocketPath, socksSockPath],
+      )
       throw new Error('Linux bridge process died unexpectedly')
     }
 
@@ -652,21 +678,10 @@ export async function initializeLinuxNetworkBridge(
     }
 
     if (i === maxAttempts - 1) {
-      // Clean up both processes
-      if (httpBridgeProcess.pid) {
-        try {
-          process.kill(httpBridgeProcess.pid, 'SIGTERM')
-        } catch {
-          // Ignore errors
-        }
-      }
-      if (socksBridgeProcess.pid) {
-        try {
-          process.kill(socksBridgeProcess.pid, 'SIGTERM')
-        } catch {
-          // Ignore errors
-        }
-      }
+      cleanupFailedBridge(
+        [httpBridgeProcess, socksBridgeProcess],
+        [httpSocketPath, socksSockPath],
+      )
       throw new Error(
         `Failed to create bridge sockets after ${maxAttempts} attempts`,
       )
@@ -722,14 +737,20 @@ function buildSandboxCommand(
   shell?: string,
   socatPath?: string,
 ): string {
-  // Default to bash for backward compatibility
   const shellPath = shell || 'bash'
+  const quotedShell = quote([shellPath])
   // Host filesystem is bind-mounted into the sandbox, so an explicit
   // socatPath resolves to the same binary inside bwrap.
   const socat = quote([socatPath ?? 'socat'])
+  const httpConnectArg = quote([
+    `UNIX-CONNECT:${escapeSocatAddr(httpSocketPath)}`,
+  ])
+  const socksConnectArg = quote([
+    `UNIX-CONNECT:${escapeSocatAddr(socksSocketPath)}`,
+  ])
   const socatCommands = [
-    `${socat} TCP-LISTEN:3128,fork,reuseaddr,nodelay UNIX-CONNECT:${httpSocketPath} >/dev/null 2>&1 &`,
-    `${socat} TCP-LISTEN:1080,fork,reuseaddr,nodelay UNIX-CONNECT:${socksSocketPath} >/dev/null 2>&1 &`,
+    `${socat} TCP-LISTEN:3128,fork,reuseaddr,nodelay ${httpConnectArg} >/dev/null 2>&1 &`,
+    `${socat} TCP-LISTEN:1080,fork,reuseaddr,nodelay ${socksConnectArg} >/dev/null 2>&1 &`,
     // Save and re-exit with the script's status: under zsh a bare `exit` in
     // an EXIT trap takes the kill's status, so failures reported 0.
     "trap 'rc=$?; kill %1 %2 2>/dev/null; exit $rc' EXIT",
@@ -740,12 +761,12 @@ function buildSandboxCommand(
     const applySeccompCmd =
       applySeccompPrefix + quote([shellPath, '-c', userCommand])
     const innerScript = [...socatCommands, applySeccompCmd].join('\n')
-    return `${shellPath} -c ${quote([innerScript])}`
+    return `${quotedShell} -c ${quote([innerScript])}`
   } else {
     const innerScript = [...socatCommands, `eval ${quote([userCommand])}`].join(
       '\n',
     )
-    return `${shellPath} -c ${quote([innerScript])}`
+    return `${quotedShell} -c ${quote([innerScript])}`
   }
 }
 
@@ -770,15 +791,8 @@ function isSymlink(p: string): boolean {
   }
 }
 
-function resolveSymlinkDenyDest(normalizedPath: string): string {
-  try {
-    if (fs.lstatSync(normalizedPath).isSymbolicLink()) {
-      return fs.realpathSync(normalizedPath)
-    }
-  } catch {
-    // Dangling symlink or vanished path — keep the original.
-  }
-  return normalizedPath
+function resolveDenyDest(normalizedPath: string): string {
+  return resolveSymlinkedDenyPath(normalizedPath) ?? normalizedPath
 }
 
 /**
@@ -822,7 +836,7 @@ function pushReadDenyDirMounts(
       if (
         allowedWritePaths.some(
           w =>
-            (w.startsWith(denySep) || w === normalizedPath) &&
+            w.startsWith(denySep) &&
             (allowPath === w || allowPath.startsWith(w + '/')),
         )
       ) {
@@ -836,11 +850,11 @@ function pushReadDenyDirMounts(
     }
   }
 
-  // tmpfs wiped any earlier write binds under this path — restore them.
-  // Emitted after the allowRead re-binds so an rw bind always wins over a
-  // read-only re-bind of one of its ancestors (see doc comment).
+  // tmpfs wiped any earlier write binds strictly under this path — restore them.
+  // Exact-match writePath === normalizedPath is intentionally NOT restored,
+  // because denyRead must win over allowWrite on the same directory.
   for (const writePath of allowedWritePaths) {
-    if (writePath.startsWith(denySep) || writePath === normalizedPath) {
+    if (writePath.startsWith(denySep)) {
       args.push('--bind', writePath, writePath)
       logForDebugging(
         `[Sandbox Linux] Re-bound write path wiped by denyRead tmpfs: ${writePath}`,
@@ -849,288 +863,211 @@ function pushReadDenyDirMounts(
   }
 }
 
-/**
- * Generate filesystem bind mount arguments for bwrap
- */
-async function generateFilesystemArgs(
-  readConfig: FsReadRestrictionConfig | undefined,
+function collectWriteAndDenyWriteArgs(
   writeConfig: FsWriteRestrictionConfig | undefined,
-  maskedFileBinds: Array<{ realPath: string; fakePath: string }> | undefined,
-  maskedFileStoreDir: string | undefined,
-): Promise<string[]> {
-  const args: string[] = []
-  // fs already imported
-
-  // Collect normalized allowed write paths. Populated in the writeConfig
-  // block, read again in the denyRead loop to re-bind writes under tmpfs.
+  args: string[],
+): {
+  allowedWritePaths: string[]
+  denyWriteArgs: string[]
+  denyWriteRawDests: Map<string, string>
+} {
   const allowedWritePaths: string[] = []
-  // denyWrite binds are buffered and emitted after denyRead processing so that
-  // a denyRead tmpfs over an ancestor directory doesn't wipe them out.
   const denyWriteArgs: string[] = []
-  // dest → the pre-resolution deny path it came from. denyWrite dests are
-  // canonicalized through symlinks but the denyRead tmpfs dirs and the write
-  // binds they are later compared against are not, so a dest reached via a
-  // symlink no longer matches them by string prefix. Both spellings name the
-  // same inode once bwrap resolves them, so the comparisons below test both.
   const denyWriteRawDests = new Map<string, string>()
 
-  // Determine initial root mount based on write restrictions
-  if (writeConfig) {
-    // Write restrictions: Start with read-only root, then allow writes to specific paths
-    args.push('--ro-bind', '/', '/')
+  if (!writeConfig) {
+    args.push('--bind', '/', '/')
+    return { allowedWritePaths, denyWriteArgs, denyWriteRawDests }
+  }
 
-    // Allow writes to specific paths
-    for (const pathPattern of writeConfig.allowOnly || []) {
-      const normalizedPath = normalizePathForSandbox(pathPattern)
+  args.push('--ro-bind', '/', '/')
 
-      logForDebugging(
-        `[Sandbox Linux] Processing write path: ${pathPattern} -> ${normalizedPath}`,
-      )
+  for (const pathPattern of writeConfig.allowOnly || []) {
+    const normalizedPath = normalizePathForSandbox(pathPattern)
+    logForDebugging(
+      `[Sandbox Linux] Processing write path: ${pathPattern} -> ${normalizedPath}`,
+    )
 
-      // Skip /dev/* paths since --dev /dev already handles them
-      if (normalizedPath.startsWith('/dev/')) {
-        logForDebugging(`[Sandbox Linux] Skipping /dev path: ${normalizedPath}`)
-        continue
-      }
-
-      if (!fs.existsSync(normalizedPath)) {
-        logForDebugging(
-          `[Sandbox Linux] Skipping non-existent write path: ${normalizedPath}`,
-        )
-        continue
-      }
-
-      // Check if path is a symlink pointing outside expected boundaries
-      // bwrap follows symlinks, so --bind on a symlink makes the target writable
-      // This could unexpectedly expose paths the user didn't intend to allow
-      try {
-        const resolvedPath = fs.realpathSync(normalizedPath)
-        // Trim trailing slashes before comparing: realpathSync never returns
-        // a trailing slash, but normalizedPath may have one, which would cause
-        // a false mismatch and incorrectly treat the path as a symlink.
-        const normalizedForComparison = normalizedPath.replace(/\/+$/, '')
-        if (
-          resolvedPath !== normalizedForComparison &&
-          isSymlinkOutsideBoundary(normalizedPath, resolvedPath)
-        ) {
-          logForDebugging(
-            `[Sandbox Linux] Skipping symlink write path pointing outside expected location: ${pathPattern} -> ${resolvedPath}`,
-          )
-          continue
-        }
-      } catch {
-        // realpathSync failed - path might not exist or be accessible, skip it
-        logForDebugging(
-          `[Sandbox Linux] Skipping write path that could not be resolved: ${normalizedPath}`,
-        )
-        continue
-      }
-
-      args.push('--bind', normalizedPath, normalizedPath)
-      allowedWritePaths.push(normalizedPath)
+    if (normalizedPath.startsWith('/dev/')) {
+      logForDebugging(`[Sandbox Linux] Skipping /dev path: ${normalizedPath}`)
+      continue
     }
 
-    const denyPaths = writeConfig.denyWithinAllow || []
+    if (!fs.existsSync(normalizedPath)) {
+      logForDebugging(
+        `[Sandbox Linux] Skipping non-existent write path: ${normalizedPath}`,
+      )
+      continue
+    }
 
-    // Duplicate deny entries must be collapsed: a duplicate
-    // --ro-bind /dev/null <dest> hits a char device on the second pass and
-    // bwrap's ensure_file() falls through to creat() on a read-only mount.
-    const seenDenyWrite = new Set<string>()
-    for (const pathPattern of denyPaths) {
-      const rawPath = normalizePathForSandbox(pathPattern)
-
-      // Skip /dev/* paths since --dev /dev already handles them
-      if (rawPath.startsWith('/dev/')) {
-        continue
-      }
-
-      // Resolve-before-mask: normalizePathForSandbox keeps the raw symlink
-      // path whenever resolution crosses isSymlinkOutsideBoundary (the
-      // common dotfiles case), so canonicalize here. Every mask/bind below
-      // must be computed against the resolved path — bwrap dest-resolves
-      // symlinks, so a mask on the raw path either aborts startup (dir
-      // symlink) or lands on the target inode anyway (file symlink). Writes
-      // through the original symlinked path resolve to the same denied
-      // target inside the mount namespace.
-      const normalizedPath = resolveSymlinkedDenyPath(rawPath)
-      if (normalizedPath === null) {
-        // Unresolvable: a symlink cycle, or a chain past the ELOOP bound.
-        // Fail closed. Dropping the deny here would sandbox the command with
-        // the path unprotected, so instead mask the symlink component and let
-        // bwrap refuse to start. When no component is a symlink inside an
-        // allowed write path there is nothing to protect: the path is already
-        // read-only from the initial --ro-bind / /.
-        const unresolvableSymlink = findSymlinkInPath(
-          rawPath,
-          allowedWritePaths,
-        )
-        if (unresolvableSymlink && !seenDenyWrite.has(unresolvableSymlink)) {
-          seenDenyWrite.add(unresolvableSymlink)
-          denyWriteArgs.push('--ro-bind', '/dev/null', unresolvableSymlink)
-          denyWriteRawDests.set(unresolvableSymlink, rawPath)
-        }
+    try {
+      const resolvedPath = fs.realpathSync(normalizedPath)
+      const normalizedForComparison = normalizedPath.replace(/\/+$/, '')
+      if (
+        resolvedPath !== normalizedForComparison &&
+        isSymlinkOutsideBoundary(normalizedPath, resolvedPath)
+      ) {
         logForDebugging(
-          `[Sandbox Linux] Deny path could not be resolved through symlinks, failing closed: ${rawPath}`,
+          `[Sandbox Linux] Skipping symlink write path pointing outside expected location: ${pathPattern} -> ${resolvedPath}`,
         )
         continue
       }
-      if (normalizedPath !== rawPath) {
+    } catch {
+      logForDebugging(
+        `[Sandbox Linux] Skipping write path that could not be resolved: ${normalizedPath}`,
+      )
+      continue
+    }
+
+    args.push('--bind', normalizedPath, normalizedPath)
+    allowedWritePaths.push(normalizedPath)
+  }
+
+  const seenDenyWrite = new Set<string>()
+  const seenDenyWriteMountDests = new Set<string>()
+  for (const pathPattern of writeConfig.denyWithinAllow || []) {
+    const rawPath = normalizePathForSandbox(pathPattern)
+    if (rawPath.startsWith('/dev/')) continue
+
+    const normalizedPath = resolveSymlinkedDenyPath(rawPath)
+    if (normalizedPath === null) {
+      const unresolvableSymlink = findSymlinkInPath(rawPath, allowedWritePaths)
+      if (
+        unresolvableSymlink &&
+        !seenDenyWrite.has(unresolvableSymlink) &&
+        !seenDenyWriteMountDests.has(unresolvableSymlink)
+      ) {
+        seenDenyWrite.add(unresolvableSymlink)
+        seenDenyWriteMountDests.add(unresolvableSymlink)
+        denyWriteArgs.push('--ro-bind', '/dev/null', unresolvableSymlink)
+        denyWriteRawDests.set(unresolvableSymlink, rawPath)
+      }
+      logForDebugging(
+        `[Sandbox Linux] Deny path could not be resolved through symlinks, failing closed: ${rawPath}`,
+      )
+      continue
+    }
+    if (normalizedPath !== rawPath) {
+      logForDebugging(
+        `[Sandbox Linux] Resolved symlinked deny path: ${rawPath} -> ${normalizedPath}`,
+      )
+    }
+    if (normalizedPath.startsWith('/dev/')) continue
+
+    if (seenDenyWrite.has(normalizedPath)) continue
+    seenDenyWrite.add(normalizedPath)
+
+    const symlinkInPath = findSymlinkInPath(normalizedPath, allowedWritePaths)
+    if (symlinkInPath) {
+      if (
+        !seenDenyWrite.has(symlinkInPath) &&
+        !seenDenyWriteMountDests.has(symlinkInPath)
+      ) {
+        seenDenyWrite.add(symlinkInPath)
+        seenDenyWriteMountDests.add(symlinkInPath)
+        denyWriteArgs.push('--ro-bind', '/dev/null', symlinkInPath)
+        denyWriteRawDests.set(symlinkInPath, rawPath)
+      }
+      logForDebugging(
+        `[Sandbox Linux] Mounted /dev/null at symlink ${symlinkInPath} to prevent symlink replacement attack`,
+      )
+      continue
+    }
+
+    if (!fs.existsSync(normalizedPath)) {
+      if (hasFileAncestor(normalizedPath)) {
         logForDebugging(
-          `[Sandbox Linux] Resolved symlinked deny path: ${rawPath} -> ${normalizedPath}`,
-        )
-      }
-
-      // Re-check after resolution: a deny path can only now land in /dev (e.g.
-      // a symlink into it), where --dev /dev has already replaced the tree and
-      // a bind would either miss or fight the new devtmpfs.
-      if (normalizedPath.startsWith('/dev/')) {
-        continue
-      }
-
-      // Dedup post-resolution: distinct spellings (tilde vs absolute, via
-      // symlink vs direct) converge to the same real path here.
-      if (seenDenyWrite.has(normalizedPath)) continue
-      seenDenyWrite.add(normalizedPath)
-
-      // Defense-in-depth: the resolved path should be symlink-free for its
-      // existing prefix, but the tree may change between resolution and this
-      // check. A hit still fails closed — bwrap refuses to start rather than
-      // sandboxing with an unprotected deny path.
-      const symlinkInPath = findSymlinkInPath(normalizedPath, allowedWritePaths)
-      if (symlinkInPath) {
-        if (!seenDenyWrite.has(symlinkInPath)) {
-          seenDenyWrite.add(symlinkInPath)
-          denyWriteArgs.push('--ro-bind', '/dev/null', symlinkInPath)
-          denyWriteRawDests.set(symlinkInPath, rawPath)
-        }
-        logForDebugging(
-          `[Sandbox Linux] Mounted /dev/null at symlink ${symlinkInPath} to prevent symlink replacement attack`,
+          `[Sandbox Linux] Skipping deny path with file ancestor (cannot create paths under a file): ${normalizedPath}`,
         )
         continue
       }
 
-      // Handle non-existent paths by mounting /dev/null to block creation.
-      // Without this, a sandboxed process could mkdir+write a denied path that
-      // doesn't exist yet, bypassing the deny rule entirely.
-      //
-      // bwrap creates empty files on the host as mount points for these binds.
-      // We track them in bwrapMountPoints so cleanupBwrapMountPoints() can
-      // remove them after the command exits.
-      if (!fs.existsSync(normalizedPath)) {
-        // Fix 1 (worktree): If any existing component in the deny path is a
-        // file (not a directory), skip the deny entirely. You can't mkdir
-        // under a file, so the deny path can never be created. This handles
-        // git worktrees where .git is a file.
-        if (hasFileAncestor(normalizedPath)) {
-          logForDebugging(
-            `[Sandbox Linux] Skipping deny path with file ancestor (cannot create paths under a file): ${normalizedPath}`,
-          )
-          continue
-        }
-
-        // Find the deepest existing ancestor directory
-        let ancestorPath = path.dirname(normalizedPath)
-        while (ancestorPath !== '/' && !fs.existsSync(ancestorPath)) {
-          ancestorPath = path.dirname(ancestorPath)
-        }
-
-        // Only protect if the existing ancestor is within an allowed write path.
-        // If not, the path is already read-only from --ro-bind / /.
-        const ancestorIsWithinAllowedPath = allowedWritePaths.some(
-          allowedPath =>
-            ancestorPath.startsWith(allowedPath + '/') ||
-            ancestorPath === allowedPath ||
-            normalizedPath.startsWith(allowedPath + '/'),
-        )
-
-        if (ancestorIsWithinAllowedPath) {
-          const firstNonExistent = findFirstNonExistentComponent(normalizedPath)
-
-          // Fix 2: If firstNonExistent is an intermediate component (not the
-          // leaf deny path itself), mount a read-only empty directory instead
-          // of /dev/null. This prevents the component from appearing as a file
-          // which breaks tools that expect to traverse it as a directory.
-          if (firstNonExistent !== normalizedPath) {
-            const emptyDir = fs.mkdtempSync(
-              path.join(tmpdir(), 'claude-empty-'),
-            )
-            denyWriteArgs.push('--ro-bind', emptyDir, firstNonExistent)
-            denyWriteRawDests.set(firstNonExistent, rawPath)
-            bwrapMountPoints.add(firstNonExistent)
-            registerExitCleanupHandler()
-            logForDebugging(
-              `[Sandbox Linux] Mounted empty dir at ${firstNonExistent} to block creation of ${normalizedPath}`,
-            )
-          } else {
-            denyWriteArgs.push('--ro-bind', '/dev/null', firstNonExistent)
-            denyWriteRawDests.set(firstNonExistent, rawPath)
-            bwrapMountPoints.add(firstNonExistent)
-            registerExitCleanupHandler()
-            logForDebugging(
-              `[Sandbox Linux] Mounted /dev/null at ${firstNonExistent} to block creation of ${normalizedPath}`,
-            )
-          }
-        } else {
-          logForDebugging(
-            `[Sandbox Linux] Skipping non-existent deny path not within allowed paths: ${normalizedPath}`,
-          )
-        }
-        continue
+      let ancestorPath = path.dirname(normalizedPath)
+      while (ancestorPath !== '/' && !fs.existsSync(ancestorPath)) {
+        ancestorPath = path.dirname(ancestorPath)
       }
 
-      // Only add deny binding if this path is within an allowed write path
-      // Otherwise it's already read-only from the initial --ro-bind / /
-      const isWithinAllowedPath = allowedWritePaths.some(
+      const ancestorIsWithinAllowedPath = allowedWritePaths.some(
         allowedPath =>
-          normalizedPath.startsWith(allowedPath + '/') ||
-          normalizedPath === allowedPath,
+          ancestorPath.startsWith(allowedPath + '/') ||
+          ancestorPath === allowedPath ||
+          normalizedPath.startsWith(allowedPath + '/'),
       )
 
-      if (isWithinAllowedPath) {
-        denyWriteArgs.push('--ro-bind', normalizedPath, normalizedPath)
-        denyWriteRawDests.set(normalizedPath, rawPath)
+      if (ancestorIsWithinAllowedPath) {
+        const firstNonExistent = findFirstNonExistentComponent(normalizedPath)
+        if (seenDenyWriteMountDests.has(firstNonExistent)) {
+          continue
+        }
+        seenDenyWriteMountDests.add(firstNonExistent)
+
+        if (firstNonExistent !== normalizedPath) {
+          denyWriteArgs.push(
+            '--ro-bind',
+            getEmptyReadOnlyDir(),
+            firstNonExistent,
+          )
+          denyWriteRawDests.set(firstNonExistent, rawPath)
+          bwrapMountPoints.add(firstNonExistent)
+          registerExitCleanupHandler()
+          logForDebugging(
+            `[Sandbox Linux] Mounted empty dir at ${firstNonExistent} to block creation of ${normalizedPath}`,
+          )
+        } else {
+          denyWriteArgs.push('--ro-bind', '/dev/null', firstNonExistent)
+          denyWriteRawDests.set(firstNonExistent, rawPath)
+          bwrapMountPoints.add(firstNonExistent)
+          registerExitCleanupHandler()
+          logForDebugging(
+            `[Sandbox Linux] Mounted /dev/null at ${firstNonExistent} to block creation of ${normalizedPath}`,
+          )
+        }
       } else {
         logForDebugging(
-          `[Sandbox Linux] Skipping deny path not within allowed paths: ${normalizedPath}`,
+          `[Sandbox Linux] Skipping non-existent deny path not within allowed paths: ${normalizedPath}`,
         )
       }
+      continue
     }
-  } else {
-    // No write restrictions: Allow all writes
-    args.push('--bind', '/', '/')
-  }
-  // denyWriteArgs is emitted after the denyRead loop below.
 
-  // Handle read restrictions by mounting tmpfs over denied paths
+    const isWithinAllowedPath = allowedWritePaths.some(
+      allowedPath =>
+        normalizedPath.startsWith(allowedPath + '/') ||
+        normalizedPath === allowedPath,
+    )
+
+    if (isWithinAllowedPath) {
+      if (!seenDenyWriteMountDests.has(normalizedPath)) {
+        seenDenyWriteMountDests.add(normalizedPath)
+        denyWriteArgs.push('--ro-bind', normalizedPath, normalizedPath)
+        denyWriteRawDests.set(normalizedPath, rawPath)
+      }
+    } else {
+      logForDebugging(
+        `[Sandbox Linux] Skipping deny path not within allowed paths: ${normalizedPath}`,
+      )
+    }
+  }
+
+  return { allowedWritePaths, denyWriteArgs, denyWriteRawDests }
+}
+
+function applyReadDenyAndMaskArgs(
+  readConfig: FsReadRestrictionConfig | undefined,
+  maskedFileBinds: Array<{ realPath: string; fakePath: string }> | undefined,
+  allowedWritePaths: string[],
+  readAllowPaths: string[],
+  args: string[],
+): { maskedFiles: Map<string, string>; tmpfsDirs: string[] } {
   const readDenyPaths: string[] = []
-  const readAllowPaths = (readConfig?.allowWithinDeny || []).map(p =>
-    normalizePathForSandbox(p),
-  )
-  // Files masked by --ro-bind <source> <dest> below. Map of dest → source
-  // (/dev/null for read-deny, the sentinel fake for credential mask). Used
-  // to filter denyWriteArgs so that --ro-bind <host> <host> doesn't undo
-  // the mask, and to re-apply the correct source if a denyWrite ancestor
-  // bind re-exposes the dest.
   const maskedFiles = new Map<string, string>()
-  // Directories masked by --tmpfs below, in emission (shallow-first) order.
-  // Used to filter denyWriteArgs the same way: a dir in both deny lists must
-  // not get its host contents re-bound on top of its own tmpfs.
   const tmpfsDirs: string[] = []
 
-  // --tmpfs / would wipe all prior mounts (ro-bind /, write binds, deny binds).
-  // Expand a root deny into its direct children so the existing per-dir tmpfs
-  // + re-bind logic applies. Skip /proc and /dev: they're remounted by the
-  // caller after this function returns. Skip /sys: kernel interface, tmpfs
-  // over it breaks tooling and the host /sys is already read-only via ro-bind.
   const rootSkip = new Set(['proc', 'dev', 'sys'])
   for (const p of readConfig?.denyOnly || []) {
     if (normalizePathForSandbox(p) === '/') {
       for (const child of fs.readdirSync('/')) {
         if (rootSkip.has(child)) continue
-        // A top-level symlink (/bin -> usr/bin on usr-merged systems) points
-        // under another top-level directory that is masked in its own right.
-        // Masking it again at its target would re-hide that subtree after an
-        // allowRead such as /usr had restored it.
         if (isSymlink('/' + child)) continue
         readDenyPaths.push('/' + child)
       }
@@ -1139,32 +1076,18 @@ async function generateFilesystemArgs(
     }
   }
 
-  // Always hide /etc/ssh/ssh_config.d to avoid permission issues with OrbStack
-  // SSH is very strict about config file permissions and ownership, and they can
-  // appear wrong inside the sandbox causing "Bad owner or permissions" errors
-  //
-  // Skipped when readConfig is undefined (filesystem.disabled): no read
-  // policy means no implicit read denies either.
   if (readConfig && fs.existsSync('/etc/ssh/ssh_config.d')) {
     readDenyPaths.push('/etc/ssh/ssh_config.d')
   }
 
-  // Normalize then sort shallow-first so tmpfs over ancestor dirs lands before
-  // /dev/null masks on descendant files. Otherwise a file-deny listed before
-  // a dir-deny in denyRead gets wiped when the ancestor tmpfs is applied.
-  // Depth is measured at the resolved target, which is where the mount lands.
-  const depth = (p: string) => resolveSymlinkDenyDest(p).split('/').length
+  const depth = (p: string) => resolveDenyDest(p).split('/').length
   const normalizedDenyPaths = readDenyPaths
     .map(p => normalizePathForSandbox(p))
     .sort((a, b) => depth(a) - depth(b))
 
-  // A read-denied directory symlink is masked at its target (see below).
-  // Record the symlink spellings of each target so allow and write paths
-  // written through the symlink (/var/run/user under /var/run -> /run) are
-  // re-bound at the target too.
   const tmpfsAliases = new Map<string, string[]>()
   for (const denyPath of normalizedDenyPaths) {
-    const target = resolveSymlinkDenyDest(denyPath)
+    const target = resolveDenyDest(denyPath)
     if (target === denyPath || target === '/') continue
     tmpfsAliases.set(target, [...(tmpfsAliases.get(target) ?? []), denyPath])
   }
@@ -1188,16 +1111,7 @@ async function generateFilesystemArgs(
 
     const readDenyStat = fs.statSync(normalizedPath)
     if (readDenyStat.isDirectory()) {
-      // bwrap refuses a symlink mount destination ("Can't mount on symlink
-      // destination"), which aborted every command for e.g. denyRead:
-      // ['/var/run']. Mount the tmpfs on the resolved target instead: it is
-      // the only inode the deny can protect, since the directory stays
-      // readable by its real name otherwise. normalizePathForSandbox keeps
-      // the symlink path when the target is "outside the boundary" (/var/run
-      // -> /run); that check guards allow paths against broadening, while
-      // resolving a deny can only narrow access. A symlink to / is left as
-      // is (bwrap fails closed) rather than masking the whole filesystem.
-      const resolvedDir = resolveSymlinkDenyDest(normalizedPath)
+      const resolvedDir = resolveDenyDest(normalizedPath)
       const denyDir = resolvedDir === '/' ? normalizedPath : resolvedDir
       if (tmpfsDirs.includes(denyDir)) {
         logForDebugging(
@@ -1213,60 +1127,38 @@ async function generateFilesystemArgs(
         throughAliases(denyDir, readAllowPaths),
       )
     } else {
-      // For files, only an exact allowRead match overrides the deny. A
-      // directory allowRead does not un-deny a file specifically listed in
-      // denyRead — otherwise denyRead: ['.env'] + allowRead: ['.'] silently
-      // drops the .env deny.
       if (readAllowPaths.includes(normalizedPath)) {
         logForDebugging(
           `[Sandbox Linux] Skipping read deny for re-allowed path: ${normalizedPath}`,
         )
         continue
       }
-      // For files, bind /dev/null instead of tmpfs. bwrap rejects symlink
-      // bind destinations, so the deny bind lands on the resolved target.
-      const denyDest = resolveSymlinkDenyDest(normalizedPath)
+      const denyDest = resolveDenyDest(normalizedPath)
       args.push('--ro-bind', '/dev/null', denyDest)
       maskedFiles.set(denyDest, '/dev/null')
       maskedFiles.set(normalizedPath, '/dev/null')
     }
   }
 
-  // Whole-file credential masks: same bind shape as a file read-deny,
-  // but the source is the sentinel-content fake instead of /dev/null.
-  // realPath was already normalized (tilde-expanded, realpath'd) by the
-  // caller; resolveSymlinkDenyDest covers the symlinked-credential case
-  // for the same reason as above. The fake's parent dir is explicitly
-  // ro-bound at the end of this function, so the bind source is never
-  // writable from inside the sandbox. Adding the dest to maskedFiles
-  // ensures a later denyWrite ro-bind over the same path doesn't undo
-  // the mask.
   for (const { realPath, fakePath } of maskedFileBinds ?? []) {
-    const dest = resolveSymlinkDenyDest(realPath)
+    const dest = resolveDenyDest(realPath)
     args.push('--ro-bind', fakePath, dest)
     maskedFiles.set(dest, fakePath)
     maskedFiles.set(realPath, fakePath)
   }
 
-  // Emitting denyWrite last means these ro-binds layer on top of any write
-  // paths the denyRead loop just re-bound. Before this ordering, tmpfs over
-  // an ancestor of cwd would wipe the .git/hooks protection. But skip any
-  // dest already masked by denyRead:
-  //
-  // - file masks: --ro-bind <host> <host> for denyWrite would undo
-  //   --ro-bind /dev/null <host> from denyRead, which landed first.
-  // - tmpfs dirs: a dest at or under a denyRead tmpfs is already hidden, and
-  //   re-binding the host path on top of the tmpfs would expose the real
-  //   (read-denied) contents read-only. Writes inside the tmpfs never reach
-  //   the host, so the write-deny stays enforced without the bind. Exception:
-  //   if an allowed write path at-or-under that tmpfs covers the dest, the
-  //   denyRead loop re-bound it (the .git/hooks case) and the write-deny bind
-  //   is still required on top.
-  // allowedWritePaths hold unresolved paths (tmpfsDirs are resolved targets)
-  // while dest has been canonicalized, so each dest is tested under both
-  // spellings: they name the same inode after bwrap resolves the mount
-  // destinations, and a hit on either means the tmpfs really does cover this
-  // bind.
+  return { maskedFiles, tmpfsDirs }
+}
+
+function layerDenyWriteAndRestackArgs(
+  denyWriteArgs: string[],
+  denyWriteRawDests: Map<string, string>,
+  allowedWritePaths: string[],
+  readAllowPaths: string[],
+  maskedFiles: Map<string, string>,
+  tmpfsDirs: string[],
+  args: string[],
+): void {
   const isHiddenByTmpfs = (dest: string): boolean =>
     tmpfsDirs.some(tmpfsDir => {
       const underTmpfs = dest === tmpfsDir || dest.startsWith(tmpfsDir + '/')
@@ -1283,7 +1175,7 @@ async function generateFilesystemArgs(
   for (let i = 0; i < denyWriteArgs.length; i += 3) {
     const dest = denyWriteArgs[i + 2]!
     const rawDest = denyWriteRawDests.get(dest) ?? dest
-    if (maskedFiles.has(dest)) continue
+    if (maskedFiles.has(dest) || maskedFiles.has(rawDest)) continue
     if (isHiddenByTmpfs(dest) || isHiddenByTmpfs(rawDest)) {
       logForDebugging(
         `[Sandbox Linux] Skipping denyWrite bind already hidden by denyRead tmpfs: ${dest}`,
@@ -1292,54 +1184,63 @@ async function generateFilesystemArgs(
     }
     args.push(denyWriteArgs[i]!, denyWriteArgs[i + 1]!, dest)
     emittedDenyWriteDests.push(dest)
-    // The tmpfs / mask re-application passes below ask "does this bind sit
-    // above a read-denied path?". A bind at the resolved dest also re-exposes
-    // anything under the symlinked spelling, so record both.
     if (rawDest !== dest) emittedDenyWriteDests.push(rawDest)
   }
 
-  // The inverse stacking problem: a denyWrite ro-bind whose dest strictly
-  // contains a read-denied dir re-exposes that dir's real contents (the bind
-  // landed after the tmpfs). Re-apply the tmpfs on top, with the same write
-  // and allowRead re-binds the denyRead loop emitted.
   for (const tmpfsDir of tmpfsDirs) {
     if (emittedDenyWriteDests.some(dest => tmpfsDir.startsWith(dest + '/'))) {
       logForDebugging(
         `[Sandbox Linux] Re-applying denyRead tmpfs re-exposed by denyWrite bind: ${tmpfsDir}`,
       )
-      pushReadDenyDirMounts(
-        args,
-        tmpfsDir,
-        throughAliases(tmpfsDir, allowedWritePaths),
-        throughAliases(tmpfsDir, readAllowPaths),
-      )
+      // Do not re-emit write binds underneath a write-denied ancestor.
+      pushReadDenyDirMounts(args, tmpfsDir, [], readAllowPaths)
     }
   }
-  // Same problem for masked files: the mask landed before the denyWrite
-  // ancestor bind, so the real file is back. Re-apply the mask with its
-  // original source (/dev/null for read-deny, the fake for credential mask).
   for (const [maskedFile, source] of maskedFiles) {
     if (emittedDenyWriteDests.some(dest => maskedFile.startsWith(dest + '/'))) {
-      // maskedFiles holds both the symlink path and its resolved target so
-      // the denyWrite skip-check above matches either. Re-emission must go
-      // to the target only — bwrap rejects a symlink bind dest (see
-      // resolveSymlinkDenyDest), and the target is masked independently:
-      // either its original mask survived (target outside this denyWrite
-      // ancestor) or its own iteration re-emits it here.
-      if (resolveSymlinkDenyDest(maskedFile) !== maskedFile) continue
+      if (resolveDenyDest(maskedFile) !== maskedFile) continue
       logForDebugging(
         `[Sandbox Linux] Re-applying file mask re-exposed by denyWrite bind: ${maskedFile}`,
       )
       args.push('--ro-bind', source, maskedFile)
     }
   }
+}
 
-  // INVARIANT: the fake-file store directory must never be writable from
-  // inside the sandbox. If it were, a sandboxed process could plant a
-  // symlink at a fake path and a later host-side write() would follow it,
-  // or replace a fake's content so the bind exposes attacker bytes. Emit
-  // last so it overlays any earlier --bind that covers the store dir
-  // (e.g. allowWrite: ['/tmp'] when the store is under os.tmpdir()).
+/**
+ * Generate filesystem bind mount arguments for bwrap
+ */
+async function generateFilesystemArgs(
+  readConfig: FsReadRestrictionConfig | undefined,
+  writeConfig: FsWriteRestrictionConfig | undefined,
+  maskedFileBinds: Array<{ realPath: string; fakePath: string }> | undefined,
+  maskedFileStoreDir: string | undefined,
+): Promise<string[]> {
+  const args: string[] = []
+  const { allowedWritePaths, denyWriteArgs, denyWriteRawDests } =
+    collectWriteAndDenyWriteArgs(writeConfig, args)
+
+  const readAllowPaths = (readConfig?.allowWithinDeny || []).map(p =>
+    normalizePathForSandbox(p),
+  )
+  const { maskedFiles, tmpfsDirs } = applyReadDenyAndMaskArgs(
+    readConfig,
+    maskedFileBinds,
+    allowedWritePaths,
+    readAllowPaths,
+    args,
+  )
+
+  layerDenyWriteAndRestackArgs(
+    denyWriteArgs,
+    denyWriteRawDests,
+    allowedWritePaths,
+    readAllowPaths,
+    maskedFiles,
+    tmpfsDirs,
+    args,
+  )
+
   if (maskedFileStoreDir !== undefined) {
     args.push('--ro-bind', maskedFileStoreDir, maskedFileStoreDir)
   }
@@ -1487,10 +1388,13 @@ export async function wrapCommandWithSandboxLinux(
 
     // ========== VIOLATION OBSERVATION (best-effort) ==========
     // Only meaningful when apply-seccomp will run — it is the binary that
-    // installs the USER_NOTIF filter and ships the listener fd.
+    // installs the USER_NOTIF filter and ships the listener fd. The --bind
+    // mount is emitted AFTER fsArgs so denyRead: ['/'] or ['/tmp'] does not
+    // wipe it with a tmpfs.
+    let observeBindPath: string | undefined
     if (observeSocketPath && applySeccompPrefix) {
       if (fs.existsSync(observeSocketPath)) {
-        bwrapArgs.push('--bind', observeSocketPath, observeSocketPath)
+        observeBindPath = observeSocketPath
         bwrapArgs.push('--setenv', 'SRT_OBSERVE_SOCK', observeSocketPath)
         // Tag events with the encoded command so the violation store can
         // associate them with this invocation (parity with macOS log tag).
@@ -1524,14 +1428,14 @@ export async function wrapCommandWithSandboxLinux(
     }
 
     // ========== NETWORK RESTRICTIONS ==========
+    let bindNetworkSockets = false
     if (needsNetworkRestriction) {
       // Always unshare network namespace to isolate network access
       // This removes all network interfaces, effectively blocking all network
       bwrapArgs.push('--unshare-net')
 
-      // If proxy sockets are provided, bind them into the sandbox to allow
-      // filtered network access through the proxy. If not provided, network
-      // is completely blocked (empty allowedDomains = block all)
+      // If proxy sockets are provided, verify they exist now and bind them
+      // AFTER fsArgs so denyRead: ['/'] or ['/tmp'] does not wipe them.
       if (httpSocketPath && socksSocketPath) {
         // Verify socket files still exist before trying to bind them
         if (!fs.existsSync(httpSocketPath)) {
@@ -1546,15 +1450,7 @@ export async function wrapCommandWithSandboxLinux(
               'The bridge process may have died. Try reinitializing the sandbox.',
           )
         }
-
-        // Bind both sockets into the sandbox
-        bwrapArgs.push('--bind', httpSocketPath, httpSocketPath)
-        // When the mux serves both protocols, socksSocketPath is the same
-        // file as httpSocketPath; bwrap rejects a duplicate --bind of the
-        // same source→target.
-        if (socksSocketPath !== httpSocketPath) {
-          bwrapArgs.push('--bind', socksSocketPath, socksSocketPath)
-        }
+        bindNetworkSockets = true
 
         // Add proxy environment variables
         // HTTP_PROXY points to the socat listener inside the sandbox (port 3128)
@@ -1604,6 +1500,18 @@ export async function wrapCommandWithSandboxLinux(
     )
     bwrapArgs.push(...fsArgs)
 
+    // Bind observe & network bridge sockets AFTER fsArgs so denyRead: ['/']
+    // or ['/tmp'] tmpfs mounts do not wipe them out.
+    if (observeBindPath) {
+      bwrapArgs.push('--bind', observeBindPath, observeBindPath)
+    }
+    if (bindNetworkSockets && httpSocketPath && socksSocketPath) {
+      bwrapArgs.push('--bind', httpSocketPath, httpSocketPath)
+      if (socksSocketPath !== httpSocketPath) {
+        bwrapArgs.push('--bind', socksSocketPath, socksSocketPath)
+      }
+    }
+
     // Always bind /dev
     bwrapArgs.push('--dev', '/dev')
 
@@ -1634,7 +1542,14 @@ export async function wrapCommandWithSandboxLinux(
       // --bind /proc /proc: apply-seccomp's nested-userns path writes
       // /proc/self/setgroups and uid_map. Without --proc above, the
       // --ro-bind / / leaves /proc read-only and those writes EROFS.
-      bwrapArgs.push('--unshare-user', '--bind', '/proc', '/proc')
+      bwrapArgs.push(
+        '--unshare-user',
+        '--cap-drop',
+        'ALL',
+        '--bind',
+        '/proc',
+        '/proc',
+      )
     }
 
     // apply-seccomp obtains CAP_SYS_ADMIN for its nested PID+mount unshare

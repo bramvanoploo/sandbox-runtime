@@ -873,3 +873,31 @@ describe('write re-bind under an allowRead ancestor of denyRead', () => {
     },
   )
 })
+
+describe.if(isLinux)('denyRead === allowWrite precedence on Linux', () => {
+  it('keeps a directory masked when it appears in both denyRead and allowWrite', async () => {
+    const dir = join(tmpdir(), 'deny-eq-allow-' + Date.now())
+    const secretFile = join(dir, 'secret.txt')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(secretFile, 'SHOULD_STAY_HIDDEN')
+    try {
+      const wrapped = await wrapCommandWithSandboxLinux({
+        command: `ls -A ${dir}; cat ${secretFile} 2>/dev/null || echo MASKED`,
+        needsNetworkRestriction: false,
+        readConfig: { denyOnly: [dir] },
+        writeConfig: { allowOnly: [dir], denyWithinAllow: [] },
+      })
+      const r = spawnSync(wrapped, {
+        shell: true,
+        encoding: 'utf8',
+        timeout: 5000,
+      })
+      expect(r.status).toBe(0)
+      expect(r.stdout).toContain('MASKED')
+      expect(r.stdout).not.toContain('SHOULD_STAY_HIDDEN')
+    } finally {
+      cleanupBwrapMountPoints({ force: true })
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

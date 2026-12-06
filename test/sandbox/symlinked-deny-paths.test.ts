@@ -379,4 +379,37 @@ describe.if(isLinux)('Symlinked deny paths (resolve-before-mask)', () => {
       )
     },
   )
+
+  it.if(hasBwrap)(
+    'e2e: symlinked ancestor in denyRead combined with denyWrite protects target',
+    async () => {
+      const realDir = join(AREA, 'real-secrets')
+      const linkDir = join(AREA, 'link-secrets')
+      mkdirSync(realDir, { recursive: true })
+      writeFileSync(join(realDir, 'secret'), 'SECRET_TOKEN')
+      writeFileSync(join(realDir, 'config'), 'ORIG_CONFIG')
+      symlinkSync(realDir, linkDir)
+
+      const wrapped = await wrapCommandWithSandboxLinux({
+        command: `cat ${join(linkDir, 'secret')} 2>/dev/null || echo READ_DENIED; echo x > ${join(realDir, 'config')} 2>/dev/null || echo WRITE_DENIED`,
+        needsNetworkRestriction: false,
+        readConfig: { denyOnly: [join(linkDir, 'secret')] },
+        writeConfig: {
+          allowOnly: [AREA],
+          denyWithinAllow: [join(linkDir, 'config')],
+        },
+      })
+      const result = spawnSync(wrapped, {
+        shell: true,
+        encoding: 'utf8',
+        timeout: 10000,
+        cwd: PROJ,
+      })
+
+      expect(result.status).toBe(0)
+      expect(result.stdout).toContain('READ_DENIED')
+      expect(result.stdout).toContain('WRITE_DENIED')
+      expect(result.stdout).not.toContain('SECRET_TOKEN')
+    },
+  )
 })

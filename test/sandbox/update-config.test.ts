@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach, beforeEach } from 'vitest'
 import { SandboxManager } from '../../src/index.js'
-import { connect } from 'net'
+import { connect, type AddressInfo } from 'net'
 import { getPlatform } from '../../src/utils/platform.js'
 import { spawnAsync } from '../helpers/spawn.js'
 import { isLinux } from '../helpers/platform.js'
@@ -553,6 +553,62 @@ describe('SandboxManager.updateConfig integration (wrapWithSandbox)', () => {
     } else if (platform === 'linux') {
       // Linux uses unix sockets, check for socket paths or proxy env vars
       expect(wrapper).toMatch(/HTTP_PROXY|http_proxy|\.sock/)
+    }
+  })
+
+  it('should dynamically update filterRequest callback via updateConfig()', async () => {
+    const http = await import('node:http')
+    const up = http.createServer((_req, res) => {
+      res.writeHead(200)
+      res.end('upstream-ok')
+    })
+    await new Promise<void>(r => up.listen(0, '127.0.0.1', () => r()))
+    const upPort = (up.address() as AddressInfo).port
+
+    try {
+      await SandboxManager.initialize({
+        network: {
+          allowedDomains: ['localhost'],
+          deniedDomains: [],
+          filterRequest: () => ({ action: 'deny', reason: 'initial-deny' }),
+        },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+      })
+
+      const proxyPort = SandboxManager.getProxyPort()!
+      const token = SandboxManager.getProxyAuthToken()!
+      const sendGet = async () =>
+        spawnAsync(
+          'curl',
+          [
+            '-s',
+            '-o',
+            '-',
+            '-w',
+            ' %{http_code}',
+            '--proxy',
+            `http://srt:${token}@127.0.0.1:${proxyPort}`,
+            `http://localhost:${upPort}/test`,
+          ],
+          { encoding: 'utf8', timeout: 5000 },
+        )
+
+      const first = await sendGet()
+      expect(first.stdout).toContain('403')
+
+      SandboxManager.updateConfig({
+        network: {
+          allowedDomains: ['localhost'],
+          deniedDomains: [],
+          filterRequest: () => ({ action: 'allow' }),
+        },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+      })
+
+      const second = await sendGet()
+      expect(second.stdout).toContain('upstream-ok 200')
+    } finally {
+      await new Promise<void>(r => up.close(() => r()))
     }
   })
 })

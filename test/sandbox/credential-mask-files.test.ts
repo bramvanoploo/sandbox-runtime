@@ -198,6 +198,12 @@ describe('extractAndSubstitute', () => {
     expect(out.fakeContent).toBe('<S0>a')
   })
 
+  test('skips overlapping lookahead captures cleanly without corrupting output', () => {
+    const out = extractAndSubstitute('aa', '(?=(aa))a', S)!
+    expect(out.captures).toEqual(['aa'])
+    expect(out.fakeContent).toBe('<S0>')
+  })
+
   test('empty captures are skipped, not turned into sentinels', () => {
     // (\S*) can capture the empty string at end-of-line; a zero-width
     // span has nothing to mask, so the helper leaves it as-is.
@@ -405,24 +411,63 @@ describe('buildMaskedFileBinds', () => {
     store.dispose()
   })
 
-  test('skips a masked file with non-UTF-8 content', () => {
-    // 0xFF is never valid in UTF-8. A utf8 read would silently replace it
-    // with U+FFFD and the proxy would inject corrupted bytes; we skip
-    // instead so the misconfiguration surfaces.
-    const binFile = join(FIXTURE_DIR, 'binary-cred')
-    writeFileSync(binFile, Buffer.from([0x67, 0x68, 0x70, 0x5f, 0xff, 0xfe]))
+  test('whole-file masking splits trailing newline outside sentinel and guards HTTP header injection', () => {
+    const nlFile = join(FIXTURE_DIR, 'trailing-nl-token')
+    writeFileSync(nlFile, `${TOKEN_CONTENT}\n`)
     const reg = new SentinelRegistry()
     const store = new MaskedFileStore()
-    const { binds, degradeToDenyPaths } = buildMaskedFileBinds(
-      [{ path: binFile, mode: 'mask' }],
-      [],
-      reg,
-      store,
-    )
-    expect(binds).toHaveLength(0)
-    expect(degradeToDenyPaths).toHaveLength(0)
-    expect(reg.size).toBe(0)
-    store.dispose()
+    try {
+      const { binds } = buildMaskedFileBinds(
+        [{ path: nlFile, mode: 'mask' }],
+        ['api.github.com'],
+        reg,
+        store,
+      )
+      expect(binds).toHaveLength(1)
+      const fake = readFileSync(binds[0]!.fakePath, 'utf8')
+      expect(fake.endsWith('\n')).toBe(true)
+      const trimmed = fake.replace(/\n$/, '')
+      expect(trimmed.startsWith(SENTINEL_PREFIX)).toBe(true)
+      expect(reg.lookupReal(trimmed)).toBe(TOKEN_CONTENT)
+
+      // Refuses injecting any sentinel whose registered real value has CR/LF
+      const crlfSentinel = (() => {
+        const probe = new SentinelRegistry()
+        const s = probe.register('raw-crlf', 'bad\r\nheader', [
+          'api.github.com',
+        ])
+        const hdrs = { authorization: `Bearer ${s}` }
+        probe.substituteInHeaders(hdrs, 'api.github.com', () => true)
+        return { s, result: hdrs.authorization }
+      })()
+      expect(crlfSentinel.result).toBe(`Bearer ${crlfSentinel.s}`)
+    } finally {
+      store.dispose()
+    }
+  })
+
+  test('skips a masked file with non-UTF-8 content', () => {
+    // 0xFF and truncated multi-byte sequences like [0xF0, 0x90, 0x80] are
+    // invalid UTF-8; utf8 decoding would replace them with U+FFFD.
+    for (const [name, bytes] of [
+      ['binary-cred', [0x67, 0x68, 0x70, 0x5f, 0xff, 0xfe]],
+      ['truncated-utf8', [0xf0, 0x90, 0x80]],
+    ] as const) {
+      const binFile = join(FIXTURE_DIR, name)
+      writeFileSync(binFile, Buffer.from(bytes))
+      const reg = new SentinelRegistry()
+      const store = new MaskedFileStore()
+      const { binds, degradeToDenyPaths } = buildMaskedFileBinds(
+        [{ path: binFile, mode: 'mask' }],
+        [],
+        reg,
+        store,
+      )
+      expect(binds).toHaveLength(0)
+      expect(degradeToDenyPaths).toHaveLength(0)
+      expect(reg.size).toBe(0)
+      store.dispose()
+    }
   })
 
   test('ignores deny-mode entries', () => {

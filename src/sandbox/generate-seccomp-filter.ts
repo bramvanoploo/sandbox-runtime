@@ -170,17 +170,27 @@ export function getApplySeccompBinaryPath(
   return result
 }
 
+function isExecutableFile(p: string): boolean {
+  try {
+    if (!fs.statSync(p).isFile()) return false
+    fs.accessSync(p, fs.constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function findApplySeccompPath(seccompBinaryPath?: string): string | null {
   // Check explicit path first (highest priority)
   if (seccompBinaryPath) {
-    if (fs.existsSync(seccompBinaryPath)) {
+    if (isExecutableFile(seccompBinaryPath)) {
       logForDebugging(
         `[SeccompFilter] Using apply-seccomp binary from explicit path: ${seccompBinaryPath}`,
       )
       return seccompBinaryPath
     }
     logForDebugging(
-      `[SeccompFilter] Explicit path provided but file not found: ${seccompBinaryPath}`,
+      `[SeccompFilter] Explicit path provided but not an executable file: ${seccompBinaryPath}`,
     )
   }
 
@@ -198,7 +208,7 @@ function findApplySeccompPath(seccompBinaryPath?: string): string | null {
 
   // Check local paths first (bundled or package install)
   for (const binaryPath of getLocalSeccompPaths('apply-seccomp')) {
-    if (fs.existsSync(binaryPath)) {
+    if (isExecutableFile(binaryPath)) {
       logForDebugging(
         `[SeccompFilter] Found apply-seccomp binary: ${binaryPath} (${arch})`,
       )
@@ -215,7 +225,7 @@ function findApplySeccompPath(seccompBinaryPath?: string): string | null {
       arch,
       'apply-seccomp',
     )
-    if (fs.existsSync(binaryPath)) {
+    if (isExecutableFile(binaryPath)) {
       logForDebugging(
         `[SeccompFilter] Found apply-seccomp binary in global install: ${binaryPath} (${arch})`,
       )

@@ -55,6 +55,7 @@
 #include <linux/filter.h>
 #include <linux/audit.h>
 #include <linux/bpf_common.h>
+#include <linux/capability.h>
 
 #include "unix-block-bpf.h"
 
@@ -282,7 +283,11 @@ static int send_fd(int sock, int fd) {
     c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
     c->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(c), &fd, sizeof(int));
-    return sendmsg(sock, &msg, 0) < 0 ? -1 : 0;
+    ssize_t r;
+    do {
+        r = sendmsg(sock, &msg, MSG_NOSIGNAL);
+    } while (r < 0 && errno == EINTR);
+    return r < 0 ? -1 : 0;
 }
 
 /* Receive at most one fd. Returns the fd, or -1 if the peer sent no fd or
@@ -294,7 +299,10 @@ static int recv_fd(int sock) {
     struct iovec iov = { .iov_base = &dummy, .iov_len = 1 };
     struct msghdr msg = { .msg_iov = &iov, .msg_iovlen = 1,
                           .msg_control = u.ctl, .msg_controllen = sizeof(u.ctl) };
-    ssize_t r = recvmsg(sock, &msg, 0);
+    ssize_t r;
+    do {
+        r = recvmsg(sock, &msg, 0);
+    } while (r < 0 && errno == EINTR);
     if (r <= 0) return -1;
     for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
         if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
@@ -520,27 +528,42 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
                  * workload's pause must contain no work besides this
                  * capture — never a pipe write. */
                 size_t flen[2] = { 0, 0 };
+                int skip_emit = 0;
                 if (oc && out_sock >= 0 &&
                     ioctl(notify_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &req->id) == 0) {
-                    int idxs[2]   = { oc->path_arg,  oc->path2_arg  };
-                    int dirfds[2] = { oc->dirfd_arg, oc->dirfd2_arg };
-                    for (int k = 0; k < 2; k++) {
-                        if (idxs[k] < 0) continue;
-                        char *out = k == 0 ? fbuf1 : fbuf2;
-                        ssize_t l = read_remote_cstr(req->pid,
-                                      (unsigned long)req->data.args[idxs[k]],
-                                      pbuf, OBS_PATH_MAX);
-                        if (l <= 0) continue;
-                        if (pbuf[0] == '/') {
-                            memcpy(out, pbuf, (size_t)l);
-                            flen[k] = (size_t)l;
-                            continue;
+#ifdef __NR_openat2
+                    if (req->data.nr == __NR_openat2) {
+                        uint64_t how_flags = 0;
+                        if (read_remote_bytes(req->pid,
+                                              (unsigned long)req->data.args[2],
+                                              (char *)&how_flags,
+                                              sizeof(how_flags)) == (ssize_t)sizeof(how_flags) &&
+                            (how_flags & OBS_WRITE_MASK) == 0) {
+                            skip_emit = 1;
                         }
-                        /* Relative: resolve against the tracee's cwd or
-                         * dirfd. Unresolvable → skip (best effort). */
-                        flen[k] = resolve_relative(host_proc_fd,
-                                     req->pid, req, dirfds[k],
-                                     pbuf, (size_t)l, out, OBS_PATH_MAX * 2);
+                    }
+#endif
+                    if (!skip_emit) {
+                        int idxs[2]   = { oc->path_arg,  oc->path2_arg  };
+                        int dirfds[2] = { oc->dirfd_arg, oc->dirfd2_arg };
+                        for (int k = 0; k < 2; k++) {
+                            if (idxs[k] < 0) continue;
+                            char *out = k == 0 ? fbuf1 : fbuf2;
+                            ssize_t l = read_remote_cstr(req->pid,
+                                          (unsigned long)req->data.args[idxs[k]],
+                                          pbuf, OBS_PATH_MAX);
+                            if (l <= 0) continue;
+                            if (pbuf[0] == '/') {
+                                memcpy(out, pbuf, (size_t)l);
+                                flen[k] = (size_t)l;
+                                continue;
+                            }
+                            /* Relative: resolve against the tracee's cwd or
+                             * dirfd. Unresolvable → skip (best effort). */
+                            flen[k] = resolve_relative(host_proc_fd,
+                                         req->pid, req, dirfds[k],
+                                         pbuf, (size_t)l, out, OBS_PATH_MAX * 2);
+                        }
                     }
                 }
                 memset(resp, 0, sz.seccomp_notif_resp);
@@ -755,7 +778,12 @@ int main(int argc, char *argv[]) {
                     int n = snprintf(buf, sizeof(buf),
                         "{\"observe_init_error\":\"connect %s: %s\"}\n",
                         observe_sock, strerror(errno));
-                    (void)!write(2, buf, (size_t)n);
+                    if (n > 0) {
+                        size_t len = (size_t)n < sizeof(buf)
+                            ? (size_t)n
+                            : sizeof(buf) - 1;
+                        (void)!write(2, buf, len);
+                    }
                 } else if (encoded_cmd && *encoded_cmd) {
                     char hdr[768];
                     int n = snprintf(hdr, sizeof(hdr),
@@ -784,8 +812,9 @@ int main(int argc, char *argv[]) {
         _exit(WIFSIGNALED(status) ? 128 + WTERMSIG(status) : 1);
     }
 
-    /* Child side: drop the stub's socketpair end. */
+    /* Child side: drop the stub's socketpair end and outer /proc handle. */
     if (sp[0] >= 0) close(sp[0]);
+    if (host_proc_fd >= 0) { close(host_proc_fd); host_proc_fd = -1; }
 
     /* ================================================================
      * Inner init — PID 1 in the nested PID namespace.
@@ -815,6 +844,26 @@ int main(int argc, char *argv[]) {
      * PR_SET_NO_NEW_PRIVS, the worker's execve drops to zero capabilities. */
     if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) {
         die("apply-seccomp: prctl(PR_CAP_AMBIENT_CLEAR_ALL)");
+    }
+
+    /* Drop bounding and process capability sets so UID 0 workers inside the
+     * nested userns cannot retain CAP_SYS_ADMIN / CAP_SYS_PTRACE across exec. */
+    for (unsigned long cap = 0; ; cap++) {
+        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) {
+            if (errno == EINVAL || errno == EPERM) break;
+            die("apply-seccomp: prctl(PR_CAPBSET_DROP)");
+        }
+    }
+    {
+        struct __user_cap_header_struct hdr = {
+            .version = _LINUX_CAPABILITY_VERSION_3,
+            .pid = 0,
+        };
+        struct __user_cap_data_struct data[2];
+        memset(data, 0, sizeof(data));
+        if (syscall(SYS_capset, &hdr, data) < 0) {
+            die("apply-seccomp: capset");
+        }
     }
 
     /* Fork the real workload so PID 1 can stay as a non-dumpable reaper. */

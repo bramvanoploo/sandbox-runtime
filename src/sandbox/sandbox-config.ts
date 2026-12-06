@@ -5,7 +5,7 @@
 
 import type { FilterRequestCallback } from './request-filter.js'
 
-import { isAbsolute } from 'node:path'
+import { isAbsolute, win32 } from 'node:path'
 import { z } from 'zod/v3'
 import { isInjectHostCoveredByAllowedDomains } from './domain-pattern.js'
 
@@ -15,38 +15,39 @@ import { isInjectHostCoveredByAllowedDomains } from './domain-pattern.js'
  */
 const domainPatternSchema = z.string().refine(
   val => {
-    // Reject protocols, paths, ports, etc.
-    if (val.includes('://') || val.includes('/') || val.includes(':')) {
+    // Reject protocols, paths, ports, whitespace, etc.
+    if (
+      val.includes('://') ||
+      val.includes('/') ||
+      val.includes(':') ||
+      /\s/.test(val)
+    ) {
       return false
     }
 
     // Allow localhost
     if (val === 'localhost') return true
 
-    // Allow wildcard domains like *.example.com
+    // Strip optional leading wildcard `*.`, then reject any remaining `*`.
+    let domain = val
     if (val.startsWith('*.')) {
-      const domain = val.slice(2)
-      // After the *. there must be a valid domain with at least one more dot
-      // e.g., *.example.com is valid, *.com is not (too broad)
-      if (
-        !domain.includes('.') ||
-        domain.startsWith('.') ||
-        domain.endsWith('.')
-      ) {
-        return false
-      }
-      // Count dots - must have at least 2 parts after the wildcard (e.g., example.com)
-      const parts = domain.split('.')
-      return parts.length >= 2 && parts.every(p => p.length > 0)
+      domain = val.slice(2)
     }
-
-    // Reject any other use of wildcards (e.g., *, *., etc.)
-    if (val.includes('*')) {
+    if (domain.includes('*')) {
       return false
     }
 
-    // Regular domains must have at least one dot and only valid characters
-    return val.includes('.') && !val.startsWith('.') && !val.endsWith('.')
+    // Require at least two dot-separated non-empty DNS/hostname labels.
+    if (
+      !domain.includes('.') ||
+      domain.startsWith('.') ||
+      domain.endsWith('.')
+    ) {
+      return false
+    }
+    const parts = domain.split('.')
+    const labelRe = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/
+    return parts.length >= 2 && parts.every(p => labelRe.test(p))
   },
   {
     message:
@@ -90,15 +91,18 @@ const MitmProxyConfigSchema = z.object({
  * Used when SRT itself runs behind a corporate proxy and cannot make direct
  * outbound connections.
  */
+const httpProxyUrlSchema = z
+  .string()
+  .url()
+  .refine(val => /^https?:\/\//i.test(val), {
+    message: 'Parent proxy URL must use http:// or https:// scheme',
+  })
+
 const ParentProxyConfigSchema = z.object({
-  http: z
-    .string()
-    .url()
+  http: httpProxyUrlSchema
     .optional()
     .describe('Upstream proxy URL for plain HTTP traffic'),
-  https: z
-    .string()
-    .url()
+  https: httpProxyUrlSchema
     .optional()
     .describe(
       'Upstream proxy URL for HTTPS/CONNECT traffic (falls back to http if unset)',
@@ -741,10 +745,15 @@ export const IgnoreViolationsConfigSchema = z
  * keys on `argv[1]`, not on `argv[0]` like
  * {@link SeccompConfigSchema} does on Linux.
  */
+const srtWinPathSchema = z
+  .string()
+  .min(1, 'Path cannot be empty')
+  .refine(val => isAbsolute(val) || win32.isAbsolute(val), {
+    message: 'Binary path must be absolute',
+  })
+
 export const SrtWinConfigSchema = z.object({
-  path: z
-    .string()
-    .min(1)
+  path: srtWinPathSchema
     .optional()
     .describe(
       'Path to the srt-win binary. When unset, getSrtWinPath() resolves ' +
@@ -765,19 +774,6 @@ export const SrtWinConfigSchema = z.object({
  * `.extend()`/`.shape` it.
  */
 export const WindowsConfigSchema = z.object({
-  sandboxUser: z
-    .string()
-    .min(1)
-    .max(20, 'Windows local usernames are limited to 20 characters')
-    .optional()
-    .describe(
-      'Name for the dedicated sandbox user account that `srt-win install` ' +
-        'creates and the sandboxed child runs as. Default: `srt-sandbox`. ' +
-        'Install refuses if an account by this name already exists and ' +
-        'srt-win did not create it (it will not rotate the password of an ' +
-        'account it does not own). Must match what `srt-win install ' +
-        '--sandbox-user` was run with.',
-    ),
   sublayerGuid: z
     .string()
     .uuid()
@@ -814,7 +810,7 @@ export const WindowsConfigSchema = z.object({
 /**
  * Seccomp configuration schema (Linux only)
  */
-export const SeccompConfigSchema = z.object({
+const SeccompConfigSchema = z.object({
   applyPath: z.string().optional().describe('Path to the apply-seccomp binary'),
   argv0: z
     .string()
@@ -913,6 +909,15 @@ export const SandboxRuntimeConfigSchema = z
     ),
   })
   .superRefine((cfg, ctx) => {
+    if (cfg.network.tlsTerminate && cfg.network.mitmProxy) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['network', 'tlsTerminate'],
+        message:
+          'network.tlsTerminate and network.mitmProxy are mutually exclusive',
+      })
+    }
+
     const creds = cfg.credentials
     if (!creds) return
 
@@ -949,11 +954,11 @@ export const SandboxRuntimeConfigSchema = z
       entry: { mode: string; injectHosts?: string[] },
       path: (string | number)[],
     ) => {
+      if (entry.mode !== 'mask') return
+      hasMasked = true
       if (entry.injectHosts) {
         checkSubset(entry.injectHosts, [...path, 'injectHosts'])
       }
-      if (entry.mode !== 'mask') return
-      hasMasked = true
       // Credential substitution only runs on the TLS-terminated path, so a
       // host covered by tlsTerminate.excludeDomains can never receive the
       // real value — the upstream sees the placeholder. Reject the
@@ -1010,27 +1015,24 @@ export const SandboxRuntimeConfigSchema = z
         })
       }
     }
-    for (const [idx, v] of (creds.envVars ?? []).entries()) {
-      checkMaskedEntry(v, ['credentials', 'envVars', idx])
-      // maskClaims names fields inside a decoded payload; without decode
-      // there is no payload to look inside — reject the contradiction
-      // loudly rather than silently masking nothing.
-      if (v.maskClaims !== undefined && v.decode === undefined) {
+    const checkMaskClaims = (
+      entry: { maskClaims?: readonly string[]; decode?: string },
+      path: (string | number)[],
+    ) => {
+      if (entry.maskClaims !== undefined && entry.decode === undefined) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          path: ['credentials', 'envVars', idx, 'maskClaims'],
+          path: [...path, 'maskClaims'],
           message:
             `maskClaims requires decode — it names claims inside the ` +
             `decoded payload. Set decode (e.g. "jwt"), or remove ` +
             `maskClaims to mask the whole value.`,
         })
       }
-      // Same posture as an explicitly empty injectHosts: "decode but mask
-      // no claims" is self-contradictory and almost certainly a mistake.
-      if (v.maskClaims !== undefined && v.maskClaims.length === 0) {
+      if (entry.maskClaims !== undefined && entry.maskClaims.length === 0) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
-          path: ['credentials', 'envVars', idx, 'maskClaims'],
+          path: [...path, 'maskClaims'],
           message:
             `maskClaims is explicitly empty — no claim would ever be ` +
             `masked. Omit maskClaims to mask the whole token, or list ` +
@@ -1038,33 +1040,13 @@ export const SandboxRuntimeConfigSchema = z
         })
       }
     }
+    for (const [idx, v] of (creds.envVars ?? []).entries()) {
+      checkMaskedEntry(v, ['credentials', 'envVars', idx])
+      checkMaskClaims(v, ['credentials', 'envVars', idx])
+    }
     for (const [idx, f] of (creds.files ?? []).entries()) {
       checkMaskedEntry(f, ['credentials', 'files', idx])
-      // maskClaims names fields inside a decoded payload; without decode
-      // there is no payload to look inside — reject the contradiction
-      // loudly rather than silently masking nothing.
-      if (f.maskClaims !== undefined && f.decode === undefined) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['credentials', 'files', idx, 'maskClaims'],
-          message:
-            `maskClaims requires decode — it names claims inside the ` +
-            `decoded payload. Set decode (e.g. "jwt"), or remove ` +
-            `maskClaims to mask the extracted value whole.`,
-        })
-      }
-      // Same posture as an explicitly empty injectHosts: "decode but mask
-      // no claims" is self-contradictory and almost certainly a mistake.
-      if (f.maskClaims !== undefined && f.maskClaims.length === 0) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['credentials', 'files', idx, 'maskClaims'],
-          message:
-            `maskClaims is explicitly empty — no claim would ever be ` +
-            `masked. Omit maskClaims to mask the whole token, or list ` +
-            `the claims to protect.`,
-        })
-      }
+      checkMaskClaims(f, ['credentials', 'files', idx])
       // Whole-file masking replaces one file's bytes with one sentinel;
       // a directory has no single content to mask. The hard check is at
       // runtime (stat after path normalization) — this catches the obvious
@@ -1101,7 +1083,6 @@ export const SandboxRuntimeConfigSchema = z
   })
 
 // Export inferred types
-export type MitmProxyConfig = z.infer<typeof MitmProxyConfigSchema>
 export type ParentProxyConfig = z.infer<typeof ParentProxyConfigSchema>
 export type NetworkConfig = z.infer<typeof NetworkConfigSchema>
 export type FilesystemConfig = z.infer<typeof FilesystemConfigSchema>

@@ -13,11 +13,14 @@ import {
   createServer as createHttpsServer,
   request as httpsRequest,
 } from 'node:https'
-import type { IncomingMessage, ServerResponse } from 'node:http'
-import { connect, isIP } from 'node:net'
+import {
+  request as httpRequest,
+  type IncomingMessage,
+  type ServerResponse,
+} from 'node:http'
+import { connect, isIP, type Socket } from 'node:net'
+import { connect as tlsConnect } from 'node:tls'
 import { unlink } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import type { Duplex, Readable } from 'node:stream'
 import { logForDebugging } from '../utils/debug.js'
 import type { MitmCA } from './mitm-ca.js'
@@ -27,7 +30,14 @@ import {
   type MutateForwardedHeaders,
 } from './request-filter.js'
 import { mintLeafCert, secureContextFor } from './mitm-leaf.js'
-import { stripHopByHop } from './parent-proxy.js'
+import {
+  connectViaParentProxy,
+  selectParentProxyUrl,
+  shouldBypassParentProxy,
+  stripHopByHop,
+  type ResolvedParentProxy,
+} from './parent-proxy.js'
+import { createPrivateUnixSocketPath } from './sandbox-temp-dir.js'
 
 /**
  * True if `buf` starts with a TLS Handshake record header.
@@ -59,6 +69,8 @@ export function looksLikeClientHello(buf: Buffer): boolean {
  * socket is left paused so further bytes buffer until the downstream
  * `pipe()` resumes it.
  */
+const PEEK_TIMEOUT_MS = 10_000
+
 export function peekForClientHello(
   socket: Duplex,
   head: Buffer,
@@ -68,11 +80,18 @@ export function peekForClientHello(
   }
   return new Promise(resolve => {
     let buf = head
+    let settled = false
     const done = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
       socket.removeListener('data', onData)
+      socket.removeListener('end', done)
       socket.removeListener('close', done)
       resolve({ isTLS: looksLikeClientHello(buf), head: buf })
     }
+    const timer = setTimeout(done, PEEK_TIMEOUT_MS)
+    timer.unref?.()
     const onData = (chunk: Buffer) => {
       // Pause synchronously so anything after this chunk buffers for the
       // downstream pipe() rather than being dropped in flowing mode.
@@ -82,6 +101,7 @@ export function peekForClientHello(
       socket.resume()
     }
     socket.on('data', onData)
+    socket.once('end', done)
     socket.once('close', done)
   })
 }
@@ -95,6 +115,8 @@ export type TerminateTarget = {
    * is read at process start, so tests can't set it from inside the suite).
    */
   upstreamCA?: string | Buffer | Array<string | Buffer>
+  /** Optional parent HTTP(S) proxy to tunnel upstream TLS through. */
+  parentProxy?: ResolvedParentProxy
 }
 
 /**
@@ -122,16 +144,17 @@ export function terminateAndForward(
   target: TerminateTarget,
 ): void {
   // ALPN advertises HTTP/1.1 only — terminating HTTP/2 would require a frame
-  // parser; clients negotiate down. The base secureContext covers clients
-  // that don't send SNI; SNICallback covers everyone else.
+  // parser; clients negotiate down. Always pin to target.hostname (ignoring
+  // arbitrary client SNI) so a sandboxed process cannot mint certs for
+  // unallowed domains or exhaust host memory via random SNI names.
   const baseLeaf = mintLeafCert(ca, target.hostname)
   const inner = createHttpsServer({
     ALPNProtocols: ['http/1.1'],
     cert: baseLeaf.certPem,
     key: baseLeaf.keyPem,
-    SNICallback: (servername, cb) => {
+    SNICallback: (_servername, cb) => {
       try {
-        cb(null, secureContextFor(ca, servername || target.hostname))
+        cb(null, secureContextFor(ca, target.hostname))
       } catch (err) {
         cb(err as Error)
       }
@@ -139,7 +162,20 @@ export function terminateAndForward(
   })
 
   inner.on('request', (req, res) => {
-    void forwardUpstream(filterRequest, mutateHeaders, req, res, target)
+    void forwardUpstream(filterRequest, mutateHeaders, req, res, target).catch(
+      err => {
+        logForDebugging(
+          `[tls-terminate] unexpected forward error: ${(err as Error).message}`,
+          { level: 'error' },
+        )
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'text/plain' })
+          res.end('Internal Server Error')
+        } else {
+          res.destroy()
+        }
+      },
+    )
   })
   inner.on('tlsClientError', (err, sock) => {
     logForDebugging(
@@ -156,11 +192,15 @@ export function terminateAndForward(
     sock.destroy()
   })
 
-  const sockPath = innerSocketPath()
+  const sockPath = createPrivateUnixSocketPath('tt')
+  let cleaned = false
   const cleanup = () => {
+    if (cleaned) return
+    cleaned = true
     inner.close()
     unlink(sockPath, () => {})
   }
+  socket.once('close', cleanup)
   inner.on('error', err => {
     logForDebugging(
       `[tls-terminate] inner server listen failed: ${err.message}`,
@@ -170,6 +210,10 @@ export function terminateAndForward(
     cleanup()
   })
   inner.listen(sockPath, () => {
+    if (socket.destroyed) {
+      cleanup()
+      return
+    }
     const loop = connect({ path: sockPath })
     loop.on('error', err => {
       logForDebugging(`[tls-terminate] inner loopback failed: ${err.message}`, {
@@ -179,6 +223,9 @@ export function terminateAndForward(
       cleanup()
     })
     loop.once('connect', () => {
+      // Single-use listener: close & unlink immediately once the loopback
+      // connection is established; active sockets continue until close.
+      cleanup()
       // The caller wrote `200 Connection Established` before sniffing for the
       // ClientHello; `head` holds whatever the sniff consumed.
       if (head.length) loop.write(head)
@@ -190,7 +237,10 @@ export function terminateAndForward(
       loop.destroy()
       cleanup()
     })
-    loop.once('close', () => socket.destroy())
+    loop.once('close', () => {
+      socket.destroy()
+      cleanup()
+    })
   })
   inner.unref()
 }
@@ -202,37 +252,23 @@ async function forwardUpstream(
   res: ServerResponse,
   target: TerminateTarget,
 ): Promise<void> {
-  // req.url is the request-target verbatim. Inside a CONNECT tunnel almost
-  // every client sends origin-form (`/path?q`), but RFC 7230 §5.3.2 also
-  // permits absolute-form (`https://host/path`) and servers MUST accept it.
-  // Normalize to origin-form so concatenating onto `https://${host}` below
-  // yields a well-formed URL, and discard any client-supplied authority so
-  // the CONNECT-verified target stays authoritative (same rationale as the
-  // Host-header note below).
   const path = originFormPath(req.url)
+  if (path === null) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' })
+    res.end('Bad Request')
+    return
+  }
+  const hostBracketed =
+    isIP(target.hostname) === 6 ? `[${target.hostname}]` : target.hostname
+  const host =
+    target.port === 443 ? hostBracketed : `${hostBracketed}:${target.port}`
+
   let body: Readable = req
   if (filterRequest) {
     const ac = new AbortController()
     res.once('close', () => ac.abort())
-    // Build the URL passed to filterRequest from the CONNECT target,
-    // NOT from `req.headers.host`. The Host header is supplied by the
-    // sandboxed client and can be spoofed: a sandboxed process can
-    // CONNECT to allowlisted host A and then send a decrypted request
-    // with `Host: B` (where B is some other allowlisted host). If we
-    // built the filterRequest URL from req.headers.host the callback
-    // would see "host=B" while the request is actually delivered to A.
-    // A consumer using filterRequest for per-host method gating (e.g.
-    // "POST allowed only to inference endpoints") would be bypassed —
-    // the agent could spoof Host: api.example.com on a CONNECT to a
-    // different allowlisted host, get the POST allowed, and have it
-    // delivered to the CONNECT target instead.
-    //
     // Always derive the URL from the verified CONNECT target so
     // filterRequest sees the actual upstream destination.
-    const host =
-      target.port === 443
-        ? target.hostname
-        : `${target.hostname}:${target.port}`
     const out = await decideAndRespond(
       filterRequest,
       req,
@@ -250,39 +286,107 @@ async function forwardUpstream(
   // correct verification under both Node and Bun.
   const fwdHeaders = stripHopByHop(req.headers)
   delete fwdHeaders.host
-  // Header mutation runs after the allow decision and before httpsRequest.
-  // The upstream TLS handshake (rejectUnauthorized defaults to true)
-  // completes before any HTTP bytes are written, so mutated headers never
-  // reach an unverified server.
+  // Header mutation runs after the allow decision and before the outbound
+  // request. The upstream TLS handshake completes before any HTTP bytes are
+  // written, so mutated headers never reach an unverified server.
   mutateHeaders?.(fwdHeaders, target.hostname)
 
-  // TODO(terminating-tls): honour parentProxy for the upstream leg.
-  const upstream = httpsRequest(
-    {
-      host: target.hostname,
-      port: target.port,
-      path,
-      method: req.method,
-      headers: fwdHeaders,
-      // We're a TLS-terminating proxy, not a trust boundary for the upstream
-      // server's identity — let the runtime do normal verification against
-      // system roots (and NODE_EXTRA_CA_CERTS). servername must match the
-      // host the client intended; SNI cannot carry an IP literal, and Bun's
-      // https.request treats `servername: undefined` differently from
-      // omitting the key, so spread conditionally.
-      ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
-      ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
-      // No global agent: a proxy's outbound leg shouldn't share a connection
-      // pool keyed on the proxy process. Also works around a Bun quirk where
-      // the first request's `ca:` value is cached on the global agent and
-      // subsequent calls with a different `ca:` are silently ignored.
-      agent: false,
-    },
-    upRes => {
-      res.writeHead(upRes.statusCode ?? 502, stripHopByHop(upRes.headers))
-      upRes.pipe(res)
-    },
-  )
+  const parentUrl =
+    target.parentProxy &&
+    !shouldBypassParentProxy(target.parentProxy, target.hostname)
+      ? selectParentProxyUrl(target.parentProxy, { isHttps: true })
+      : undefined
+
+  let upstream: ReturnType<typeof httpsRequest>
+  if (parentUrl) {
+    let tunnelSocket: Socket
+    try {
+      tunnelSocket = await connectViaParentProxy(
+        parentUrl,
+        target.hostname,
+        target.port,
+      )
+    } catch (err) {
+      logForDebugging(
+        `[tls-terminate] parent proxy connect to ${target.hostname}:${target.port} failed: ${(err as Error).message}`,
+        { level: 'error' },
+      )
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' })
+        res.end('Bad Gateway')
+      } else {
+        res.destroy()
+      }
+      return
+    }
+    if (res.destroyed) {
+      tunnelSocket.destroy()
+      return
+    }
+    const tlsSocket = await new Promise<ReturnType<typeof tlsConnect>>(
+      (resolve, reject) => {
+        const ts = tlsConnect({
+          socket: tunnelSocket,
+          ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
+          ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
+        })
+        const onErr = (err: Error) => {
+          ts.destroy()
+          tunnelSocket.destroy()
+          reject(err)
+        }
+        ts.once('error', onErr)
+        ts.once('secureConnect', () => {
+          ts.removeListener('error', onErr)
+          resolve(ts)
+        })
+      },
+    ).catch(err => {
+      logForDebugging(
+        `[tls-terminate] upstream TLS over parent proxy failed: ${(err as Error).message}`,
+        { level: 'error' },
+      )
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'text/plain' })
+        res.end('Bad Gateway')
+      } else {
+        res.destroy()
+      }
+      return null
+    })
+    if (!tlsSocket) return
+    fwdHeaders.host = host
+    upstream = httpRequest(
+      {
+        createConnection: () => tlsSocket,
+        path,
+        method: req.method,
+        headers: fwdHeaders,
+        agent: false,
+      },
+      upRes => {
+        res.writeHead(upRes.statusCode ?? 502, stripHopByHop(upRes.headers))
+        upRes.pipe(res)
+      },
+    )
+  } else {
+    upstream = httpsRequest(
+      {
+        host: target.hostname,
+        port: target.port,
+        path,
+        method: req.method,
+        headers: fwdHeaders,
+        ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
+        ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
+        agent: false,
+      },
+      upRes => {
+        res.writeHead(upRes.statusCode ?? 502, stripHopByHop(upRes.headers))
+        upRes.pipe(res)
+      },
+    )
+  }
 
   upstream.on('error', err => {
     logForDebugging(
@@ -297,27 +401,20 @@ async function forwardUpstream(
     }
   })
 
+  body.on('error', () => upstream.destroy())
   res.on('close', () => upstream.destroy())
   body.pipe(upstream)
 }
 
-function originFormPath(reqUrl: string | undefined): string {
+function originFormPath(reqUrl: string | undefined): string | null {
   const raw = reqUrl ?? '/'
   if (raw.startsWith('/')) return raw
+  if (raw === '*') return '/'
   try {
     const u = new URL(raw)
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null
     return `${u.pathname}${u.search}` || '/'
   } catch {
-    // asterisk-form (`OPTIONS *`) or anything else non-absolute — pass through.
-    return raw
+    return null
   }
-}
-
-let sockSeq = 0
-function innerSocketPath(): string {
-  // Keep it short — macOS sun_path is 104 bytes.
-  return join(
-    tmpdir(),
-    `srt-tt-${process.pid}-${(sockSeq++).toString(36)}.sock`,
-  )
 }

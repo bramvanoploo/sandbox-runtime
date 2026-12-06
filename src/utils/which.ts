@@ -8,6 +8,10 @@ import { spawnSync } from 'node:child_process'
  * @returns The full path to the executable, or null if not found
  */
 export function whichSync(bin: string): string | null {
+  if (!bin || bin.startsWith('-')) {
+    return null
+  }
+
   // Check if we're running in Bun
   if (typeof globalThis.Bun !== 'undefined') {
     return globalThis.Bun.which(bin)

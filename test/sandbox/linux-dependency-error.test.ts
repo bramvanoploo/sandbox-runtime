@@ -1,10 +1,7 @@
 import { describe, test, expect, beforeEach, afterEach, spyOn } from 'bun:test'
 import * as which from '../../src/utils/which.js'
 import * as seccomp from '../../src/sandbox/generate-seccomp-filter.js'
-import {
-  checkLinuxDependencies,
-  getLinuxDependencyStatus,
-} from '../../src/sandbox/linux-sandbox-utils.js'
+import { checkLinuxDependencies } from '../../src/sandbox/linux-sandbox-utils.js'
 
 // Spies set up in beforeEach, torn down in afterEach. Each test overrides
 // just the piece it's exercising. spyOn patches the export binding, so
@@ -120,75 +117,5 @@ describe('checkLinuxDependencies', () => {
 
     expect(result.errors).toEqual([])
     expect(whichSpy).not.toHaveBeenCalledWith('bwrap')
-  })
-})
-
-describe('getLinuxDependencyStatus', () => {
-  test('reports all available when everything installed', () => {
-    const status = getLinuxDependencyStatus()
-
-    expect(status.hasBwrap).toBe(true)
-    expect(status.hasSocat).toBe(true)
-    expect(status.hasSeccompApply).toBe(true)
-  })
-
-  test('reports bwrap unavailable when not installed', () => {
-    whichSpy.mockImplementation((bin: string) =>
-      bin === 'bwrap' ? null : `/usr/bin/${bin}`,
-    )
-
-    const status = getLinuxDependencyStatus()
-
-    expect(status.hasBwrap).toBe(false)
-    expect(status.hasSocat).toBe(true)
-  })
-
-  test('reports socat unavailable when not installed', () => {
-    whichSpy.mockImplementation((bin: string) =>
-      bin === 'socat' ? null : `/usr/bin/${bin}`,
-    )
-
-    const status = getLinuxDependencyStatus()
-
-    expect(status.hasSocat).toBe(false)
-    expect(status.hasBwrap).toBe(true)
-  })
-
-  test('reports seccomp unavailable when apply binary missing', () => {
-    applySpy.mockReturnValue(null)
-
-    const status = getLinuxDependencyStatus()
-
-    expect(status.hasSeccompApply).toBe(false)
-    expect(status.hasBwrap).toBe(true)
-    expect(status.hasSocat).toBe(true)
-  })
-
-  test('argv0 mode: hasSeccompApply is true without touching disk', () => {
-    applySpy.mockReturnValue(null)
-
-    const status = getLinuxDependencyStatus({
-      seccompConfig: {
-        argv0: 'apply-seccomp',
-        applyPath: '/does/not/exist',
-      },
-    })
-
-    expect(status.hasSeccompApply).toBe(true)
-    expect(applySpy).not.toHaveBeenCalled()
-  })
-
-  test('explicit binary paths bypass PATH lookup', () => {
-    whichSpy.mockReturnValue(null)
-
-    const status = getLinuxDependencyStatus({
-      bwrapPath: '/bin/sh',
-      socatPath: '/no/such/socat',
-    })
-
-    expect(status.hasBwrap).toBe(true)
-    expect(status.hasSocat).toBe(false)
-    expect(whichSpy).not.toHaveBeenCalledWith('bwrap')
-    expect(whichSpy).not.toHaveBeenCalledWith('socat')
   })
 })

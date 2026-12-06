@@ -186,6 +186,21 @@ describe('mitm-leaf: mintLeafCert', () => {
       }
     },
   )
+
+  test('lowercases hostnames and bounds the leaf cache at 256 entries', () => {
+    const first = mintLeafCert(ca, 'EXAMPLE.COM')
+    expect(mintLeafCert(ca, 'example.com')).toBe(first)
+    expect(secureContextFor(ca, 'EXAMPLE.COM')).toBe(
+      secureContextFor(ca, 'example.com'),
+    )
+    for (let i = 0; i < 260; i++) {
+      mintLeafCert(ca, `host-${i}.example`)
+    }
+    expect(ca.leafCerts.size).toBeLessThanOrEqual(256)
+    expect(ca.secureContexts.size).toBeLessThanOrEqual(256)
+    // Early entries were evicted cleanly when exceeding 256
+    expect(ca.leafCerts.has('example.com')).toBe(false)
+  }, 45_000)
 })
 
 /**

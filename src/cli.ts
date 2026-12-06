@@ -1,11 +1,15 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module'
 import { quote } from './utils/shell-quote.js'
 import { Command } from 'commander'
 import { SandboxManager } from './index.js'
 import type { SandboxRuntimeConfig } from './sandbox/sandbox-config.js'
 import { spawn } from 'child_process'
 import { logForDebugging } from './utils/debug.js'
-import { loadConfig, loadConfigFromString } from './utils/config-loader.js'
+import {
+  loadConfigFromString,
+  loadConfigWithStatus,
+} from './utils/config-loader.js'
 import * as readline from 'readline'
 import * as fs from 'fs'
 import * as path from 'path'
@@ -36,6 +40,17 @@ function getDefaultConfig(): SandboxRuntimeConfig {
   }
 }
 
+function getCliVersion(): string {
+  try {
+    const require = createRequire(import.meta.url)
+    const pkg = require('../package.json') as { version?: string }
+    if (pkg.version) return pkg.version
+  } catch {
+    // Fallback if package.json cannot be resolved
+  }
+  return process.env.npm_package_version || '0.0.0'
+}
+
 async function main(): Promise<void> {
   const program = new Command()
 
@@ -44,7 +59,7 @@ async function main(): Promise<void> {
     .description(
       'Run commands in a sandbox with network and filesystem restrictions',
     )
-    .version(process.env.npm_package_version || '1.0.0')
+    .version(getCliVersion())
 
   // ── Windows install/uninstall ─────────────────────────────────
   // Self-elevating one-shot install (one UAC prompt). Also
@@ -69,10 +84,17 @@ async function main(): Promise<void> {
       const { installWindowsSandbox } = await import(
         './sandbox/windows-sandbox-utils.js'
       )
-      const range =
-        typeof o.proxyPortRange === 'string'
-          ? (o.proxyPortRange.split('-').map(Number) as [number, number])
-          : undefined
+      let range: [number, number] | undefined
+      if (typeof o.proxyPortRange === 'string') {
+        const match = /^(\d+)-(\d+)$/.exec(o.proxyPortRange.trim())
+        if (!match) {
+          console.error(
+            `Error: Invalid --proxy-port-range ${JSON.stringify(o.proxyPortRange)} (expected "<lo>-<hi>")`,
+          )
+          process.exit(1)
+        }
+        range = [Number(match[1]), Number(match[2])]
+      }
       try {
         const r = installWindowsSandbox({
           sublayerGuid: o.sublayerGuid as string | undefined,
@@ -162,21 +184,20 @@ async function main(): Promise<void> {
             process.env.SRT_DEBUG = 'true'
           }
 
-          // Load config from file
+          // Load config from file. Always fail closed when an existing file
+          // is malformed or fails validation, even at the default path.
           const configPath = options.settings || getDefaultConfigPath()
-          let runtimeConfig = loadConfig(configPath)
-
-          if (!runtimeConfig) {
-            // An explicitly requested settings file must load successfully —
-            // silently falling back to the default config would run the
-            // command without the restrictions the caller asked for.
-            if (options.settings) {
-              console.error(
-                `Error: Could not load settings from ${configPath} (missing, unreadable, or invalid). ` +
-                  'Refusing to run with the default config.',
-              )
-              process.exit(1)
-            }
+          const loaded = loadConfigWithStatus(configPath)
+          let runtimeConfig: SandboxRuntimeConfig
+          if (loaded.status === 'ok') {
+            runtimeConfig = loaded.config
+          } else if (loaded.status === 'invalid' || options.settings) {
+            console.error(
+              `Error: Could not load settings from ${configPath} (missing, unreadable, or invalid). ` +
+                'Refusing to run with the default config.',
+            )
+            process.exit(1)
+          } else {
             logForDebugging(
               `No config found at ${configPath}, using default config`,
             )
@@ -233,50 +254,59 @@ async function main(): Promise<void> {
             controlReader?.close()
           })
 
-          // Determine command string based on mode
-          let command: string
-          if (options.c) {
-            // -c mode: use command string directly, no escaping
-            command = options.c
-            logForDebugging(`Command string mode (-c): ${command}`)
-          } else if (commandArgs.length > 0) {
-            // Default mode: argv-style invocation. The result is later
-            // executed via `bash -c <command>`, so each arg must be
-            // shell-quoted to survive that re-parse — a plain join(' ')
-            // splits arguments containing whitespace (#157).
-            command = quote(commandArgs)
-            logForDebugging(`Original command: ${command}`)
-          } else {
-            console.error(
-              'Error: No command specified. Use -c <command> or provide command arguments.',
-            )
-            process.exit(1)
-          }
-
-          logForDebugging(
-            JSON.stringify(
-              SandboxManager.getNetworkRestrictionConfig(),
-              null,
-              2,
-            ),
-          )
-
-          // Wrap the command with sandbox restrictions. On Windows
-          // the wrapper returns an argv array that MUST be spawned
-          // with {shell:false} — that's the boundary keeping the
-          // command bytes off the host shell. On other platforms
-          // we keep the existing shell-string path.
           let child
           if (process.platform === 'win32') {
+            let winCommand: string
+            if (options.c) {
+              winCommand = options.c
+              logForDebugging(`Command string mode (-c): ${winCommand}`)
+            } else if (commandArgs.length > 0) {
+              // On Windows, cmd.exe /d /s /c treats POSIX single quotes as
+              // literal characters; quote each argument with double quotes
+              // and cmd metacharacter escaping.
+              winCommand = commandArgs
+                .map(arg =>
+                  /[\s"&|<>^()%!]/.test(arg)
+                    ? `"${arg.replace(/"/g, '""')}"`
+                    : arg,
+                )
+                .join(' ')
+              logForDebugging(`Original command (win32): ${winCommand}`)
+            } else {
+              console.error(
+                'Error: No command specified. Use -c <command> or provide command arguments.',
+              )
+              process.exit(1)
+            }
             // env carries the proxy vars the sandboxed child must inherit.
             const { argv, env } =
-              await SandboxManager.wrapWithSandboxArgv(command)
+              await SandboxManager.wrapWithSandboxArgv(winCommand)
             child = spawn(argv[0], argv.slice(1), {
               shell: false,
               stdio: 'inherit',
               env,
             })
           } else {
+            let command: string
+            if (options.c) {
+              command = options.c
+              logForDebugging(`Command string mode (-c): ${command}`)
+            } else if (commandArgs.length > 0) {
+              command = quote(commandArgs)
+              logForDebugging(`Original command: ${command}`)
+            } else {
+              console.error(
+                'Error: No command specified. Use -c <command> or provide command arguments.',
+              )
+              process.exit(1)
+            }
+            logForDebugging(
+              JSON.stringify(
+                SandboxManager.getNetworkRestrictionConfig(),
+                null,
+                2,
+              ),
+            )
             const sandboxedCommand =
               await SandboxManager.wrapWithSandbox(command)
             child = spawn(sandboxedCommand, {
@@ -286,11 +316,11 @@ async function main(): Promise<void> {
           }
 
           // Handle process exit
-          child.on('exit', (code, signal) => {
-            // Clean up bwrap mount point artifacts before exiting.
-            // On Linux, bwrap creates empty files on the host when protecting
-            // non-existent deny paths. This removes them.
+          child.on('exit', async (code, signal) => {
+            // Clean up bwrap mount point artifacts and await async session
+            // teardown (unix sockets, CA temp dirs, masked file store).
             SandboxManager.cleanupAfterCommand()
+            await SandboxManager.reset()
 
             if (signal) {
               if (signal === 'SIGINT' || signal === 'SIGTERM') {

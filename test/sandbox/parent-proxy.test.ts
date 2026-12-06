@@ -2,6 +2,7 @@ import { describe, test, expect, beforeEach, afterEach } from 'bun:test'
 import { connect } from 'node:net'
 import {
   canonicalizeHost,
+  dialDirect,
   isValidHost,
   openConnectTunnel,
   redactUrl,
@@ -384,6 +385,12 @@ describe('parent-proxy: canonicalizeHost', () => {
   test('normalizes IPv6 forms', () => {
     expect(canonicalizeHost('0:0:0:0:0:0:0:1')).toBe('::1')
     expect(canonicalizeHost('[::1]')).toBe('::1')
+    expect(canonicalizeHost('::ffff:169.254.169.254')).toBe('169.254.169.254')
+  })
+
+  test('shouldBypassParentProxy canonicalizes IP shorthand against NO_PROXY', () => {
+    const r = resolveParentProxy({ noProxy: '127.0.0.1' })!
+    expect(shouldBypassParentProxy(r, '127.1')).toBe(true)
   })
 
   test('strips trailing dot and lowercases', () => {
@@ -396,5 +403,14 @@ describe('parent-proxy: canonicalizeHost', () => {
 
   test('returns undefined for garbage', () => {
     expect(canonicalizeHost('not a host')).toBeUndefined()
+  })
+
+  test('dialDirect aborts promptly when AbortSignal triggers', async () => {
+    const ac = new AbortController()
+    ac.abort()
+    // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+    await expect(dialDirect('127.0.0.1', 1, 5000, ac.signal)).rejects.toThrow(
+      /aborted/i,
+    )
   })
 })

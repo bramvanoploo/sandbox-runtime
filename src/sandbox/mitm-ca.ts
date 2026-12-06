@@ -10,7 +10,7 @@
 
 import forge from 'node-forge'
 import { sign as cryptoSign } from 'node:crypto'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
@@ -145,7 +145,7 @@ export function signCertificateNative(
  * PEM-encoded RSA private key `keyPem`, returning the signature as a forge
  * binary string. Native equivalent of `forgeKey.sign(sha256Digest)`.
  */
-export function rsaSha256SignNative(der: string, keyPem: string): string {
+function rsaSha256SignNative(der: string, keyPem: string): string {
   return cryptoSign('sha256', Buffer.from(der, 'binary'), keyPem).toString(
     'binary',
   )
@@ -183,12 +183,31 @@ export function createMitmCA(opts: {
  * ephemeral CA they are the same directory). User-supplied CA files are
  * left alone.
  */
-export async function disposeMitmCA(ca: MitmCA): Promise<void> {
+function mitmCaDirs(ca: MitmCA): Set<string> {
   const dirs = new Set([dirname(ca.trustBundlePath)])
-  if (ca.ephemeral) dirs.add(dirname(ca.certPath))
-  for (const dir of dirs) {
+  if (ca.ephemeral) {
+    dirs.add(dirname(ca.certPath))
+    dirs.add(dirname(ca.keyPath))
+  }
+  return dirs
+}
+
+export async function disposeMitmCA(ca: MitmCA): Promise<void> {
+  for (const dir of mitmCaDirs(ca)) {
     try {
       await rm(dir, { recursive: true, force: true })
+    } catch (err) {
+      logForDebugging(`[mitm-ca] cleanup failed: ${(err as Error).message}`, {
+        level: 'warn',
+      })
+    }
+  }
+}
+
+export function disposeMitmCASync(ca: MitmCA): void {
+  for (const dir of mitmCaDirs(ca)) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
     } catch (err) {
       logForDebugging(`[mitm-ca] cleanup failed: ${(err as Error).message}`, {
         level: 'warn',
@@ -270,10 +289,7 @@ function writeTrustBundle(
  * §5.2 says conforming issuers MUST include: `authorityKeyIdentifier`
  * (matching the CA's SKI) and `cRLNumber`.
  */
-export function generateEmptyCrl(
-  cert: forge.pki.Certificate,
-  keyPem: string,
-): Buffer {
+function generateEmptyCrl(cert: forge.pki.Certificate, keyPem: string): Buffer {
   const SHA256_RSA = pki.oids.sha256WithRSAEncryption
   const sigAlg = () =>
     seq([
@@ -437,11 +453,13 @@ function generateEphemeralCA(extraCaCertPaths?: string[]): MitmCA {
 
   const certPem = pki.certificateToPem(cert)
 
-  // Write to disk so trust env vars (NODE_EXTRA_CA_CERTS etc.) can point at
-  // a real path. mkdtemp gives us an unguessable per-process directory.
+  // Write cert + trust bundle to a readable dir, and isolate the ephemeral
+  // CA private key in its own 0o700 dir so dirname(SSL_CERT_FILE) never
+  // exposes ca.key to the sandboxed process.
   const dir = mkdtempSync(join(tmpdir(), 'srt-ca-'))
+  const keyDir = mkdtempSync(join(tmpdir(), 'srt-ca-key-'))
   const certPath = join(dir, 'ca.crt')
-  const keyPath = join(dir, 'ca.key')
+  const keyPath = join(keyDir, 'ca.key')
   writeFileSync(certPath, certPem, { mode: 0o644 })
   writeFileSync(keyPath, keyPem, { mode: 0o600 })
   const trustBundlePath = writeTrustBundle(dir, certPem, extraCaCertPaths)

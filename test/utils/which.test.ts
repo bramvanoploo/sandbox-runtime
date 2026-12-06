@@ -45,4 +45,10 @@ describe('whichSync', () => {
     const bunWhichResult = globalThis.Bun.which('ls')
     expect(whichSyncResult).toBe(bunWhichResult)
   })
+
+  it('should return null for empty strings and leading-dash flags', () => {
+    expect(whichSync('')).toBeNull()
+    expect(whichSync('--version')).toBeNull()
+    expect(whichSync('-a')).toBeNull()
+  })
 })

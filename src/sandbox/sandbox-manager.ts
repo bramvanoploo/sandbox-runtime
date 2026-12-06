@@ -12,7 +12,7 @@ import { buildMaskedEnvVars } from './credential-mask-env.js'
 import {
   createMitmCA,
   CRL_PATH,
-  disposeMitmCA,
+  disposeMitmCASync,
   type MitmCA,
 } from './mitm-ca.js'
 import { logForDebugging } from '../utils/debug.js'
@@ -69,11 +69,12 @@ import {
   containsGlobChars,
   removeTrailingGlobSuffix,
   expandGlobPattern,
+  normalizePathForSandbox,
 } from './sandbox-utils.js'
 import { SandboxViolationStore } from './sandbox-violation-store.js'
 import {
-  DEFAULT_SANDBOX_TMPDIR,
   ensureSandboxTempDirectory,
+  resolveSandboxTmpdir,
 } from './sandbox-temp-dir.js'
 import type { MutateForwardedHeaders } from './request-filter.js'
 import {
@@ -96,21 +97,30 @@ interface HostNetworkManagerContext {
 
 const cleanupHandlers = new Map<() => Promise<void>, () => Promise<void>>()
 
-function cleanupManagers(): void {
-  runCleanupHandlers([...cleanupHandlers.keys()])
+function cleanupManagers(signal?: NodeJS.Signals): void {
+  const pending = runCleanupHandlers([...cleanupHandlers.keys()])
+  if (signal) {
+    void Promise.allSettled(pending).then(() => {
+      if (process.listenerCount(signal) === 0) {
+        process.kill(process.pid, signal)
+      }
+    })
+  }
 }
 
 function cleanupManagersOnExit(): void {
   // Exit handlers cannot await initialization before releasing resources.
-  runCleanupHandlers([...cleanupHandlers.values()])
+  void runCleanupHandlers([...cleanupHandlers.values()])
 }
 
-function runCleanupHandlers(handlers: Array<() => Promise<void>>): void {
-  for (const cleanup of handlers) {
-    void cleanup().catch(error => {
+function runCleanupHandlers(
+  handlers: Array<() => Promise<void>>,
+): Promise<void>[] {
+  return handlers.map(cleanup =>
+    cleanup().catch(error => {
       logForDebugging(`Sandbox cleanup failed: ${error}`, { level: 'error' })
-    })
-  }
+    }),
+  )
 }
 
 function registerCleanup(
@@ -192,12 +202,13 @@ function createManager(legacySingleton: boolean): ISandboxManager {
   let socksProxyServer: SocksProxyWrapper | undefined
   let muxProxyServer: MuxProxyServer | undefined
   let managerContext: HostNetworkManagerContext | undefined
-  let initializationPromise: Promise<HostNetworkManagerContext> | undefined
+  let initializationPromise: Promise<void> | undefined
   let resetPromise: Promise<void> | undefined
   let logMonitorShutdown: (() => void) | undefined
   let linuxMonitor: LinuxViolationMonitor | undefined
   let parentProxy: ResolvedParentProxy | undefined
   let mitmCA: MitmCA | undefined
+  const macosSessionSuffix = `_${Math.random().toString(36).slice(2, 11)}_SBX`
   // Per-session proxy auth token. Generated at proxy start, exported only into
   // the sandbox child env, checked on every CONNECT/request — so a host process
   // dialing 127.0.0.1:<proxyPort> can't reach the filter callback.
@@ -293,9 +304,14 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       return false
     }
 
-    logForDebugging(`No matching config rule, asking user: ${host}:${port}`)
+    logForDebugging(
+      `No matching config rule, asking user: ${canonicalHost}:${port}`,
+    )
     try {
-      const userAllowed = await sandboxAskCallback({ host, port })
+      const userAllowed = await sandboxAskCallback({
+        host: canonicalHost,
+        port,
+      })
       if (userAllowed) {
         logForDebugging(`User allowed: ${host}:${port}`)
         return true
@@ -344,10 +360,11 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     }
 
     const { socketPath, domains } = config.network.mitmProxy
+    const canonical = canonicalizeHost(host) ?? host
 
     for (const pattern of domains) {
-      if (matchesDomainPattern(host, pattern)) {
-        logForDebugging(`Host ${host} matches MITM pattern ${pattern}`)
+      if (matchesDomainPattern(canonical, pattern)) {
+        logForDebugging(`Host ${canonical} matches MITM pattern ${pattern}`)
         return socketPath
       }
     }
@@ -402,21 +419,21 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     sandboxAskCallback: SandboxAskCallback | undefined,
     portRange: readonly [number, number] | undefined,
   ): Promise<number> {
-    const injectCredentials = buildCredentialInjector()
     httpProxyServer = createHttpProxyServer({
       filter: (port: number, host: string) =>
         filterNetworkRequest(port, host, sandboxAskCallback),
       getMitmSocketPath,
       mitmCA,
       shouldTerminateTLS: shouldTerminateTLSForHost,
-      filterRequest: config?.network.filterRequest,
+      getFilterRequest: () => config?.network.filterRequest,
       // TLS-terminated path always gets the injector; the plain-HTTP path
       // only when explicitly opted in. Without the opt-in, a sentinel sent
       // over plain HTTP reaches the upstream unchanged (fails closed).
-      mutateHeaders: injectCredentials,
-      mutateHeadersPlaintext: config?.credentials?.allowPlaintextInject
-        ? injectCredentials
-        : undefined,
+      getMutateHeaders: () => buildCredentialInjector(),
+      getMutateHeadersPlaintext: () =>
+        config?.credentials?.allowPlaintextInject
+          ? buildCredentialInjector()
+          : undefined,
       parentProxy,
       proxyAuthToken,
     })
@@ -428,6 +445,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       proxyAuthToken: config?.network.allowUnauthenticatedSocksProxy
         ? undefined
         : proxyAuthToken,
+      isBlocked: () => Boolean(config?.network.filterRequest),
     })
 
     muxProxyServer = createMuxProxyServer({
@@ -478,249 +496,164 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       return
     }
 
-    // Store config for use by other functions
-    config = runtimeConfig
-
-    // Resolve parent/upstream proxy from config or HTTP_PROXY env before we
-    // start our own listeners (which will later shadow those vars in the child).
-    parentProxy = resolveParentProxy(runtimeConfig.network.parentProxy)
-    if (parentProxy) {
-      logForDebugging(
-        `Parent proxy configured: http=${redactUrl(parentProxy.httpUrl)} ` +
-          `https=${redactUrl(parentProxy.httpsUrl)}`,
-      )
-    }
-
-    // Load TLS-termination CA if configured. Throws on unreadable/non-PEM —
-    // tlsTerminate is explicit opt-in, so a bad config is a hard error.
-    if (runtimeConfig.network.tlsTerminate && runtimeConfig.network.mitmProxy) {
-      throw new Error(
-        'network.tlsTerminate and network.mitmProxy are mutually exclusive',
-      )
-    }
-    mitmCA = runtimeConfig.network.tlsTerminate
-      ? createMitmCA(runtimeConfig.network.tlsTerminate)
-      : undefined
-
-    // Check dependencies
-    const deps = checkDependencies()
-    if (deps.errors.length > 0) {
-      throw new Error(
-        `Sandbox dependencies not available: ${deps.errors.join(', ')}`,
-      )
-    }
-
-    // Start log monitor for macOS if enabled
-    if (enableLogMonitor && getPlatform() === 'macos') {
-      logMonitorShutdown = startMacOSSandboxLogMonitor(
-        sandboxViolationStore.addViolation.bind(sandboxViolationStore),
-        config.ignoreViolations,
-      )
-      logForDebugging('Started macOS sandbox log monitor')
-    }
-    if (enableLogMonitor && getPlatform() === 'linux') {
-      linuxMonitor = startLinuxSandboxViolationMonitor(
-        sandboxViolationStore.addViolation.bind(sandboxViolationStore),
-        {
-          // apply-seccomp's observer reports every write-intent syscall
-          // (allowed or not). Only paths bwrap would actually refuse — outside
-          // allowWrite or inside a denyWrite carve-out — go to the store.
-          allowWritePaths: [
-            ...getDefaultWritePaths(),
-            ...config.filesystem.allowWrite,
-          ],
-          denyWritePaths: config.filesystem.denyWrite,
-          ignoreViolations: config.ignoreViolations,
-        },
-      )
-      // Don't block initialization on listen() — wrap-time checks
-      // fs.existsSync(observeSocketPath) and degrades gracefully.
-      void linuxMonitor.ready
-      logForDebugging('Started Linux seccomp violation monitor')
-    }
-
-    // Register cleanup handlers first time
-    registerCleanup(reset, resetSession)
-
-    // Windows: validate provisioning + filesystem config BEFORE any
-    // sandboxed child can be spawned. Doing this at initialize() (not
-    // wrap-time) means the host gets a single actionable error before
-    // any per-exec work happens, instead of exit-15 on every command.
-    if (getPlatform() === 'windows') {
-      // Resolve once (stats disk); captured module-level for wrap/reset.
-      srtWinSpawn = resolveSrtWin(runtimeConfig.windows?.srtWin)
-      const srtWin = srtWinSpawn
-      const u = getWindowsSandboxUserStatus({ srtWin })
-      if (!u.provisioned || !u.credPresent) {
-        config = undefined
-        throw new Error(
-          `Windows sandbox user is not provisioned (user=` +
-            `${u.provisioned}, cred=${u.credPresent}). Run \`npx ` +
-            `sandbox-runtime windows-install\` (one UAC prompt) to ` +
-            `provision it.`,
-        )
-      }
-      // Behavioral proof the WFP egress fence is active for the
-      // sandbox user — BFE enumeration (`wfp status`) is admin-gated,
-      // so this is the non-elevated readiness check. Fails closed: a
-      // stale install (user provisioned but filters since removed)
-      // throws here instead of running every exec with full egress.
-      // After the user-status check so the not-provisioned message is
-      // the actionable one. Once per process — the fence is install-
-      // scoped, not session-scoped.
-      if (!windowsWfpVerified) {
-        try {
-          await verifyWindowsWfpEgress({
-            proxyPortRange: runtimeConfig.windows?.proxyPortRange,
-            srtWin,
-          })
-        } catch (e) {
-          config = undefined
-          throw e
-        }
-        windowsWfpVerified = true
-      }
-      // schannel-level trust under the sandbox user is install-time
-      // (cert lifecycle = sandbox-user lifecycle), not per-session.
-      // System32 curl / IWR / .NET / default-backend git only trust
-      // what's in the sandbox user's `CurrentUser\Root` — which
-      // `srt-win exec` does not (and must not) write. Compare
-      // thumbprints so a stale install-time CA doesn't pass the gate
-      // while schannel rejects the session's proxy-minted leaves.
-      if (runtimeConfig.network.tlsTerminate && mitmCA) {
-        const installed = getWindowsSandboxCaCert(u)
-        const sessionThumb = new X509Certificate(mitmCA.certPem).fingerprint
-          .replace(/:/g, '')
-          .toUpperCase()
-        if (!installed) {
-          config = undefined
-          throw new Error(
-            `tlsTerminate on Windows requires the sandbox to be ` +
-              `installed with this CA (thumb=${sessionThumb}): run ` +
-              `\`srt-win user trust-ca ${mitmCA.certPath}\`. Per-exec ` +
-              `installs into the sandbox user's Root store are not ` +
-              `supported.`,
-          )
-        }
-        if (installed.thumb !== sessionThumb) {
-          config = undefined
-          throw new Error(
-            `tlsTerminate on Windows: the sandbox's installed CA ` +
-              `(thumb=${installed.thumb}) doesn't match this ` +
-              `session's CA (thumb=${sessionThumb}). Run \`srt-win ` +
-              `user trust-ca ${mitmCA.certPath}\` to update it.`,
-          )
-        }
-      }
-      // Filesystem grants/denies — additive sandbox-user ACEs.
-      try {
-        const acc = computeWindowsFsAccessSet(runtimeConfig)
-        // The trust bundle the CA-trust env vars point at
-        // (NODE_EXTRA_CA_CERTS etc.) must be readable by the
-        // srt-sandbox child. It's written into the broker's %TEMP%,
-        // which the sandbox user has no inherent rights on, so it
-        // rides the same session-level `acl grant` read-set as the
-        // working tree. Granted on the mkdtemp DIR (not the file)
-        // so the (OI)(CI) ACE covers both the file open AND the
-        // parent-directory list that cmd's `type`/`FindFirstFile`
-        // does before opening. Mirrors the mac/linux
-        // `expandedAllowRead` push in wrapWithSandbox.
-        if (mitmCA) {
-          acc.grantRead.push(dirname(mitmCA.trustBundlePath))
-        }
-        // `u` was fetched once above for the provisioning gate; the
-        // same status carries the SID — don't re-spawn `srt-win user
-        // status` here.
-        if (!u.sid) {
-          throw new Error(
-            'sandbox user SID missing from `srt-win user status` ' +
-              '(provisioned but in an inconsistent state)',
-          )
-        }
-        const sb = u.sid
-        // Record module-level state BEFORE the first acl call so the
-        // catch's best-effort revoke/restore can address whatever
-        // partially landed.
-        windowsFsSbUserSid = sb
-        // Grant FIRST so the sandbox user has working-tree access by
-        // the time the deny stamp runs. The two are independent
-        // refcounted state-DB sets keyed on the same holder PID.
-        if (acc.grantRead.length > 0 || acc.grantWrite.length > 0) {
-          grantWindowsAcl({
-            sandboxUserSid: sb,
-            read: acc.grantRead,
-            write: acc.grantWrite,
-            srtWin,
-          })
-        }
-        if (acc.denyRead.length > 0 || acc.denyWrite.length > 0) {
-          stampWindowsAcl({
-            sandboxUserSid: sb,
-            denyRead: acc.denyRead,
-            denyWrite: acc.denyWrite,
-            srtWin,
-          })
-        }
-        // Only record when something was actually applied — gates
-        // running revoke/restore at reset(). Recorded AFTER success —
-        // the catch below clears `config`, and a non-undefined
-        // stampedSet would leave reset()/updateConfig() seeing state
-        // that never landed.
-        const anyApplied =
-          acc.grantRead.length > 0 ||
-          acc.grantWrite.length > 0 ||
-          acc.denyRead.length > 0 ||
-          acc.denyWrite.length > 0
-        if (anyApplied) {
-          windowsFsStampedSet = acc
-          logForDebugging(
-            `[Sandbox Windows] fs applied: ` +
-              `${acc.grantWrite.length} grantWrite, ` +
-              `${acc.grantRead.length} grantRead, ` +
-              `${acc.denyRead.length} denyRead, ` +
-              `${acc.denyWrite.length} denyWrite`,
-          )
-        }
-        windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
-      } catch (e) {
-        // Best-effort release of whatever WAS applied before the
-        // failure (exit-2 partial stamps/grants the resolvable
-        // inputs; harmless if nothing was — no holds for this PID).
-        if (windowsFsSbUserSid) {
-          revokeWindowsAcl({ sandboxUserSid: windowsFsSbUserSid, srtWin })
-          restoreWindowsAcl({ sandboxUserSid: windowsFsSbUserSid, srtWin })
-        }
-        windowsFsSbUserSid = undefined
-        config = undefined
-        throw e
-      }
-    }
-
-    // Initialize network infrastructure
     initializationPromise = (async () => {
       try {
-        // On Windows the WFP loopback permit covers a fixed port
-        // range, so the proxies must bind inside it. Other platforms
-        // bake the actual ephemeral port into the sandbox profile, so
-        // they keep using port 0.
+        config = runtimeConfig
+
+        parentProxy = resolveParentProxy(runtimeConfig.network.parentProxy)
+        if (parentProxy) {
+          logForDebugging(
+            `Parent proxy configured: http=${redactUrl(parentProxy.httpUrl)} ` +
+              `https=${redactUrl(parentProxy.httpsUrl)}`,
+          )
+        }
+
+        if (
+          runtimeConfig.network.tlsTerminate &&
+          runtimeConfig.network.mitmProxy
+        ) {
+          throw new Error(
+            'network.tlsTerminate and network.mitmProxy are mutually exclusive',
+          )
+        }
+        mitmCA = runtimeConfig.network.tlsTerminate
+          ? createMitmCA(runtimeConfig.network.tlsTerminate)
+          : undefined
+
+        const deps = checkDependencies()
+        if (deps.errors.length > 0) {
+          throw new Error(
+            `Sandbox dependencies not available: ${deps.errors.join(', ')}`,
+          )
+        }
+
+        if (enableLogMonitor && getPlatform() === 'macos') {
+          logMonitorShutdown = startMacOSSandboxLogMonitor(
+            sandboxViolationStore.addViolation.bind(sandboxViolationStore),
+            config.ignoreViolations,
+            macosSessionSuffix,
+          )
+          logForDebugging('Started macOS sandbox log monitor')
+        }
+        if (enableLogMonitor && getPlatform() === 'linux') {
+          linuxMonitor = startLinuxSandboxViolationMonitor(
+            sandboxViolationStore.addViolation.bind(sandboxViolationStore),
+            {
+              allowWritePaths: [
+                ...getDefaultWritePaths(),
+                ...config.filesystem.allowWrite,
+              ],
+              denyWritePaths: config.filesystem.denyWrite,
+              ignoreViolations: config.ignoreViolations,
+            },
+          )
+          await linuxMonitor.ready
+          logForDebugging('Started Linux seccomp violation monitor')
+        }
+
+        registerCleanup(reset, resetSession)
+
+        if (getPlatform() === 'windows') {
+          srtWinSpawn = resolveSrtWin(runtimeConfig.windows?.srtWin)
+          const srtWin = srtWinSpawn
+          const u = getWindowsSandboxUserStatus({ srtWin })
+          if (!u.provisioned || !u.credPresent) {
+            throw new Error(
+              `Windows sandbox user is not provisioned (user=` +
+                `${u.provisioned}, cred=${u.credPresent}). Run \`npx ` +
+                `sandbox-runtime windows-install\` (one UAC prompt) to ` +
+                `provision it.`,
+            )
+          }
+          if (!windowsWfpVerified) {
+            await verifyWindowsWfpEgress({
+              proxyPortRange: runtimeConfig.windows?.proxyPortRange,
+              srtWin,
+            })
+            windowsWfpVerified = true
+          }
+          if (runtimeConfig.network.tlsTerminate && mitmCA) {
+            const installed = getWindowsSandboxCaCert(u)
+            const sessionThumb = new X509Certificate(mitmCA.certPem).fingerprint
+              .replace(/:/g, '')
+              .toUpperCase()
+            if (!installed) {
+              throw new Error(
+                `tlsTerminate on Windows requires the sandbox to be ` +
+                  `installed with this CA (thumb=${sessionThumb}): run ` +
+                  `\`srt-win user trust-ca ${mitmCA.certPath}\`. Per-exec ` +
+                  `installs into the sandbox user's Root store are not ` +
+                  `supported.`,
+              )
+            }
+            if (installed.thumb !== sessionThumb) {
+              throw new Error(
+                `tlsTerminate on Windows: the sandbox's installed CA ` +
+                  `(thumb=${installed.thumb}) doesn't match this ` +
+                  `session's CA (thumb=${sessionThumb}). Run \`srt-win ` +
+                  `user trust-ca ${mitmCA.certPath}\` to update it.`,
+              )
+            }
+          }
+
+          const acc = computeWindowsFsAccessSet(runtimeConfig)
+          if (mitmCA) {
+            acc.grantRead.push(dirname(mitmCA.trustBundlePath))
+            acc.denyRead.push(mitmCA.keyPath)
+          }
+          if (!u.sid) {
+            throw new Error(
+              'sandbox user SID missing from `srt-win user status` ' +
+                '(provisioned but in an inconsistent state)',
+            )
+          }
+          const sb = u.sid
+          windowsFsSbUserSid = sb
+          if (acc.grantRead.length > 0 || acc.grantWrite.length > 0) {
+            grantWindowsAcl({
+              sandboxUserSid: sb,
+              read: acc.grantRead,
+              write: acc.grantWrite,
+              srtWin,
+            })
+          }
+          if (acc.denyRead.length > 0 || acc.denyWrite.length > 0) {
+            stampWindowsAcl({
+              sandboxUserSid: sb,
+              denyRead: acc.denyRead,
+              denyWrite: acc.denyWrite,
+              srtWin,
+            })
+          }
+          const anyApplied =
+            acc.grantRead.length > 0 ||
+            acc.grantWrite.length > 0 ||
+            acc.denyRead.length > 0 ||
+            acc.denyWrite.length > 0
+          if (anyApplied) {
+            windowsFsStampedSet = acc
+            logForDebugging(
+              `[Sandbox Windows] fs applied: ` +
+                `${acc.grantWrite.length} grantWrite, ` +
+                `${acc.grantRead.length} grantRead, ` +
+                `${acc.denyRead.length} denyRead, ` +
+                `${acc.denyWrite.length} denyWrite`,
+            )
+          }
+          windowsFsRawInputs = rawWindowsFsInputs(runtimeConfig)
+        }
+
         const portRange: readonly [number, number] | undefined =
           getPlatform() === 'windows'
             ? (config.windows?.proxyPortRange ??
               DEFAULT_WINDOWS_PROXY_PORT_RANGE)
             : undefined
 
-        // The auth token is only set when this process owns the proxy; an
-        // external proxy (config.network.httpProxyPort) handles its own auth,
-        // and embedding our token in its URL would be wrong.
         proxyAuthToken =
           config.network.httpProxyPort !== undefined
             ? undefined
             : randomBytes(16).toString('hex')
 
-        // The mux front-end serves both protocols on one port. Each side's
-        // reported port is the external override if configured, else the mux
-        // port — so the public config.network.{http,socks}ProxyPort contract
-        // is unchanged. The mux is skipped only when BOTH are external.
         const needLocalProxy =
           config.network.httpProxyPort === undefined ||
           config.network.socksProxyPort === undefined
@@ -729,15 +662,6 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           : undefined
         const httpProxyPort = config.network.httpProxyPort ?? muxPort!
         const socksProxyPort = config.network.socksProxyPort ?? muxPort!
-        // Leaves are minted lazily per-CONNECT (after this point), so setting
-        // the CDP URL now means every leaf carries it. See MitmCA.crlUrl.
-        // Windows-only: on Linux the child runs under bwrap --unshare-net and
-        // reaches the proxy via a socat bridge on a fixed netns port, so a
-        // host-namespace mux port would be unreachable — worse than no CDP,
-        // since a Schannel-analog client (Java, OpenSSL with CRL_CHECK) then
-        // hard-fails "CRL fetch error" instead of soft-passing "no CDP". macOS
-        // has no in-tree Schannel-analog client. Also gated on `muxPort`: an
-        // external `network.httpProxyPort` doesn't answer /srt.crl.
         if (mitmCA && muxPort !== undefined && getPlatform() === 'windows') {
           mitmCA.crlUrl = `http://127.0.0.1:${muxPort}${CRL_PATH}`
         }
@@ -750,7 +674,6 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           )
         }
 
-        // Initialize platform-specific infrastructure
         let linuxBridge: LinuxNetworkBridgeContext | undefined
         if (getPlatform() === 'linux') {
           linuxBridge = await initializeLinuxNetworkBridge(
@@ -760,19 +683,17 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           )
         }
 
-        const context: HostNetworkManagerContext = {
+        managerContext = {
           httpProxyPort,
           socksProxyPort,
           linuxBridge,
         }
-        managerContext = context
         logForDebugging('Network infrastructure initialized')
-        return context
       } catch (error) {
-        // Clear state on error so initialization can be retried
+        config = undefined
         initializationPromise = undefined
         managerContext = undefined
-        reset().catch(e => {
+        await resetSession().catch(e => {
           logForDebugging(`Cleanup failed in initializationPromise ${e}`, {
             level: 'error',
           })
@@ -865,18 +786,14 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       }
     }
 
-    const denyReadPaths = getCredentialDenyReadPaths(credentials)
+    const isWin = getPlatform() === 'windows'
+    const denyReadPaths = getCredentialDenyReadPaths(credentials, isWin)
 
     const unsetEnvVars: string[] = []
     for (const v of credentials.envVars ?? []) {
       if (v.mode === 'deny') unsetEnvVars.push(v.name)
     }
 
-    // Masked env vars: read the real value from the host environment,
-    // register sentinel(s), and set the variable to the fake value inside
-    // the sandbox. degradeToUnsetNames carries variables whose extract
-    // pattern matched nothing with onExtractNoMatch: "deny" — merged into
-    // unsetEnvVars below so the value is withheld rather than exposed.
     const { setEnvVars, degradeToUnsetNames } = buildMaskedEnvVars(
       credentials.envVars ?? [],
       allowedDomains ?? [],
@@ -884,19 +801,18 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     )
     unsetEnvVars.push(...degradeToUnsetNames)
 
-    // Masked files: read the real bytes on the host, register a sentinel,
-    // write it to a fake file in the manager-owned temp dir. Missing/unreadable
-    // entries are skipped (same posture as an unset masked env var).
-    // degradeToDenyPaths carries paths whose extract pattern matched
-    // nothing with onExtractNoMatch: "deny" — merged into denyReadPaths
-    // below so both the read-deny config and the platform builders see them.
+    // Windows ACLs cannot redirect reads, so masked files degrade directly to
+    // denyRead via getCredentialDenyReadPaths(..., true) without creating
+    // unused fake files in MaskedFileStore.
     const files = credentials.files ?? []
-    const { binds: maskedFileBinds, degradeToDenyPaths } = buildMaskedFileBinds(
-      files,
-      allowedDomains ?? [],
-      sentinelRegistry,
-      maskedFileStore,
-    )
+    const { binds: maskedFileBinds, degradeToDenyPaths } = isWin
+      ? { binds: [], degradeToDenyPaths: [] }
+      : buildMaskedFileBinds(
+          files,
+          allowedDomains ?? [],
+          sentinelRegistry,
+          maskedFileStore,
+        )
 
     return {
       denyReadPaths: [...new Set([...denyReadPaths, ...degradeToDenyPaths])],
@@ -907,18 +823,18 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     }
   }
 
-  /**
-   * Pure (side-effect-free) chokepoint for credential file-deny
-   * paths — `credentials.files` entries with `mode: 'deny'`. Any
-   * code that needs the credential→denyRead contribution routes
-   * through here so a comparison predicate can read it without
-   * touching {@link sentinelRegistry}.
-   */
   function getCredentialDenyReadPaths(
     credentials: CredentialsConfig | undefined,
+    includeMask = false,
   ): string[] {
     const files = credentials?.files ?? []
-    return [...new Set(files.filter(f => f.mode === 'deny').map(f => f.path))]
+    return [
+      ...new Set(
+        files
+          .filter(f => f.mode === 'deny' || (includeMask && f.mode === 'mask'))
+          .map(f => f.path),
+      ),
+    ]
   }
 
   /**
@@ -935,54 +851,50 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     return [...new Set([...denyRead, ...credentialRestrictions.denyReadPaths])]
   }
 
+  function expandLinuxReadPaths(paths: readonly string[]): string[] {
+    const out: string[] = []
+    for (const p of paths) {
+      const stripped = removeTrailingGlobSuffix(p)
+      if (getPlatform() === 'linux' && containsGlobChars(stripped)) {
+        out.push(...expandGlobPattern(p))
+      } else {
+        out.push(stripped)
+      }
+    }
+    return out
+  }
+
+  function stripLinuxWriteGlobs(paths: readonly string[]): string[] {
+    return paths
+      .map(p => removeTrailingGlobSuffix(p))
+      .filter(p => {
+        if (getPlatform() === 'linux' && containsGlobChars(p)) {
+          logForDebugging(`Skipping glob pattern on Linux/WSL: ${p}`)
+          return false
+        }
+        return true
+      })
+  }
+
   function getFsReadConfig(): FsReadRestrictionConfig {
     if (!config || config.filesystem.disabled) {
       return { denyOnly: [], allowWithinDeny: [] }
     }
 
-    // Credential deny paths are unioned with the caller's denyRead — never
-    // replacing it — so explicit filesystem restrictions always survive.
-    const rawDenyRead = unionDenyReadPaths(
-      config.filesystem.denyRead,
-      getCredentialRestrictions(
+    const rawDenyRead = unionDenyReadPaths(config.filesystem.denyRead, {
+      denyReadPaths: getCredentialDenyReadPaths(
         config.credentials,
-        config.network.allowedDomains,
+        getPlatform() === 'windows',
       ),
-    )
-
-    const denyPaths: string[] = []
-    for (const p of rawDenyRead) {
-      const stripped = removeTrailingGlobSuffix(p)
-      if (getPlatform() === 'linux' && containsGlobChars(stripped)) {
-        // Expand glob to concrete paths on Linux (bubblewrap doesn't support globs)
-        const expanded = expandGlobPattern(p)
-        logForDebugging(
-          `[Sandbox] Expanded glob pattern "${p}" to ${expanded.length} paths on Linux`,
-        )
-        denyPaths.push(...expanded)
-      } else {
-        denyPaths.push(stripped)
-      }
-    }
-
-    // Process allowRead paths (re-allow within denied regions)
-    const allowPaths: string[] = []
-    for (const p of config.filesystem.allowRead ?? []) {
-      const stripped = removeTrailingGlobSuffix(p)
-      if (getPlatform() === 'linux' && containsGlobChars(stripped)) {
-        const expanded = expandGlobPattern(p)
-        logForDebugging(
-          `[Sandbox] Expanded allowRead glob pattern "${p}" to ${expanded.length} paths on Linux`,
-        )
-        allowPaths.push(...expanded)
-      } else {
-        allowPaths.push(stripped)
-      }
-    }
+      unsetEnvVars: [],
+      setEnvVars: {},
+      maskedFileBinds: [],
+      maskedFileStoreDir: undefined,
+    })
 
     return {
-      denyOnly: denyPaths,
-      allowWithinDeny: allowPaths,
+      denyOnly: expandLinuxReadPaths(rawDenyRead),
+      allowWithinDeny: expandLinuxReadPaths(config.filesystem.allowRead ?? []),
     }
   }
 
@@ -995,34 +907,12 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       return { allowOnly: ['/'], denyWithinAllow: [] }
     }
 
-    // Filter out glob patterns on Linux/WSL for allowWrite (bubblewrap doesn't support globs)
-    const allowPaths = config.filesystem.allowWrite
-      .map(path => removeTrailingGlobSuffix(path))
-      .filter(path => {
-        if (getPlatform() === 'linux' && containsGlobChars(path)) {
-          logForDebugging(`Skipping glob pattern on Linux/WSL: ${path}`)
-          return false
-        }
-        return true
-      })
-
-    // Filter out glob patterns on Linux/WSL for denyWrite (bubblewrap doesn't support globs)
-    const denyPaths = config.filesystem.denyWrite
-      .map(path => removeTrailingGlobSuffix(path))
-      .filter(path => {
-        if (getPlatform() === 'linux' && containsGlobChars(path)) {
-          logForDebugging(`Skipping glob pattern on Linux/WSL: ${path}`)
-          return false
-        }
-        return true
-      })
-
-    // Build allowOnly list: default paths + configured allow paths
-    const allowOnly = [...getDefaultWritePaths(), ...allowPaths]
-
     return {
-      allowOnly,
-      denyWithinAllow: denyPaths,
+      allowOnly: [
+        ...getDefaultWritePaths(),
+        ...stripLinuxWriteGlobs(config.filesystem.allowWrite),
+      ],
+      denyWithinAllow: stripLinuxWriteGlobs(config.filesystem.denyWrite),
     }
   }
 
@@ -1061,7 +951,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     const denyRead = expand([
       ...new Set([
         ...(fs?.denyRead ?? []),
-        ...getCredentialDenyReadPaths(c.credentials),
+        ...getCredentialDenyReadPaths(c.credentials, true),
       ]),
     ])
     const denyWrite = expand(fs?.denyWrite ?? [])
@@ -1093,7 +983,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       denyWrite: [...c.filesystem.denyWrite],
       allowRead: [...(c.filesystem.allowRead ?? [])],
       allowWrite: [...c.filesystem.allowWrite],
-      credFiles: getCredentialDenyReadPaths(c.credentials),
+      credFiles: getCredentialDenyReadPaths(c.credentials, true),
     }
   }
 
@@ -1249,7 +1139,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         : (config?.filesystem.disabled ?? false)
 
     if (!fsDisabled && (platform === 'macos' || platform === 'linux')) {
-      ensureSandboxTempDirectory(DEFAULT_SANDBOX_TMPDIR)
+      ensureSandboxTempDirectory(resolveSandboxTmpdir())
     }
 
     // Credential env handling is independent of filesystem policy: unsetEnvVars /
@@ -1270,64 +1160,37 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     let writeConfig: FsWriteRestrictionConfig | undefined
     let readConfig: FsReadRestrictionConfig | undefined
     if (!fsDisabled) {
-      const stripWriteGlobs = (paths: string[]): string[] =>
-        paths
-          .map(p => removeTrailingGlobSuffix(p))
-          .filter(p => {
-            if (getPlatform() === 'linux' && containsGlobChars(p)) {
-              logForDebugging(
-                `[Sandbox] Skipping glob write pattern on Linux: ${p}`,
-              )
-              return false
-            }
-            return true
-          })
-      const userAllowWrite = stripWriteGlobs(
+      const userAllowWrite = stripLinuxWriteGlobs(
         customConfig?.filesystem?.allowWrite ??
           config?.filesystem.allowWrite ??
           [],
       )
       writeConfig = {
         allowOnly: [...getDefaultWritePaths(), ...userAllowWrite],
-        denyWithinAllow: stripWriteGlobs(
+        denyWithinAllow: stripLinuxWriteGlobs(
           customConfig?.filesystem?.denyWrite ??
             config?.filesystem.denyWrite ??
             [],
         ),
       }
 
-      // Credential deny paths are unioned with the caller's denyRead — never
-      // replacing it — so explicit filesystem restrictions always survive.
       const rawDenyRead = unionDenyReadPaths(
         customConfig?.filesystem?.denyRead ?? config?.filesystem.denyRead ?? [],
         credentialRestrictions,
       )
-      const expandedDenyRead: string[] = []
-      for (const p of rawDenyRead) {
-        const stripped = removeTrailingGlobSuffix(p)
-        if (getPlatform() === 'linux' && containsGlobChars(stripped)) {
-          expandedDenyRead.push(...expandGlobPattern(p))
-        } else {
-          expandedDenyRead.push(stripped)
-        }
-      }
-      const rawAllowRead =
+      const expandedDenyRead = expandLinuxReadPaths(rawDenyRead)
+      const expandedAllowRead = expandLinuxReadPaths(
         customConfig?.filesystem?.allowRead ??
-        config?.filesystem.allowRead ??
-        []
-      const expandedAllowRead: string[] = []
-      for (const p of rawAllowRead) {
-        const stripped = removeTrailingGlobSuffix(p)
-        if (getPlatform() === 'linux' && containsGlobChars(stripped)) {
-          expandedAllowRead.push(...expandGlobPattern(p))
-        } else {
-          expandedAllowRead.push(stripped)
-        }
-      }
-      // The TLS-termination CA cert and the trust bundle the env vars point at
-      // (NODE_EXTRA_CA_CERTS etc.) must be readable by the child, even if their
-      // paths fall under a user-configured denyRead.
+          config?.filesystem.allowRead ??
+          [],
+      )
+      // Keep the MITM CA private key unreadable from inside the sandbox even
+      // when its parent temp dir or user-supplied location is otherwise readable.
       if (mitmCA) {
+        expandedDenyRead.push(mitmCA.keyPath)
+        if (mitmCA.ephemeral) {
+          expandedDenyRead.push(dirname(mitmCA.keyPath))
+        }
         expandedAllowRead.push(mitmCA.certPath, mitmCA.trustBundlePath)
       }
       readConfig = {
@@ -1399,6 +1262,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           enableWeakerNetworkIsolation: getEnableWeakerNetworkIsolation(),
           allowAppleEvents: getAllowAppleEvents(),
           binShell,
+          sessionSuffix: macosSessionSuffix,
         })
 
       case 'linux':
@@ -1482,6 +1346,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     abortSignal?: AbortSignal,
     cwd?: string,
   ): Promise<{ argv: string[]; env: NodeJS.ProcessEnv }> {
+    abortSignal?.throwIfAborted()
     const platform = getPlatform()
 
     if (platform === 'windows') {
@@ -1535,7 +1400,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         }
         const rawRead = [
           ...(fsCfg?.denyRead ?? []),
-          ...getCredentialDenyReadPaths(customConfig?.credentials),
+          ...getCredentialDenyReadPaths(customConfig?.credentials, true),
         ]
         const rawWrite = fsCfg?.denyWrite ?? []
         // Skip on the dominant path (no per-exec fs or
@@ -1649,6 +1514,33 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     const { filterRequest, ...rest } = newConfig.network
     config = structuredClone({ ...newConfig, network: rest })
     config.network.filterRequest = filterRequest
+    // Prune removed/downgraded credentials so revoked sentinels cannot
+    // continue substituting on egress after updateConfig().
+    if (!newConfig.credentials) {
+      sentinelRegistry.clear()
+    } else {
+      const envNames = new Set(
+        (newConfig.credentials.envVars ?? [])
+          .filter(v => v.mode === 'mask')
+          .map(v => v.name),
+      )
+      const filePaths = new Set(
+        (newConfig.credentials.files ?? [])
+          .filter(f => f.mode === 'mask')
+          .map(f => normalizePathForSandbox(f.path)),
+      )
+      sentinelRegistry.prune(entryName => {
+        if (entryName.startsWith('env:')) {
+          const base = entryName.slice(4).split('#')[0]!
+          return envNames.has(base)
+        }
+        if (entryName.startsWith('file:')) {
+          const base = entryName.slice(5).split('#')[0]!
+          return filePaths.has(base)
+        }
+        return envNames.has(entryName)
+      })
+    }
     // Re-resolve parent proxy so hot-reload picks up changes. Note: the proxy
     // servers capture `parentProxy` by value at creation, so changes here take
     // effect only on re-initialize. This keeps the state consistent for the
@@ -1841,7 +1733,14 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     // Other managers may still have commands using these process-wide mounts.
     cleanupBwrapMountPoints({ completed: false })
 
-    // Stop log monitor
+    // Stop log monitors and dispose ephemeral temp stores synchronously before
+    // any awaits so process exit handlers still clean up secrets on disk.
+    sentinelRegistry.clear()
+    maskedFileStore.dispose()
+    if (mitmCA) {
+      disposeMitmCASync(mitmCA)
+      mitmCA = undefined
+    }
     if (logMonitorShutdown) {
       logMonitorShutdown()
       logMonitorShutdown = undefined
@@ -1859,13 +1758,11 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         socksBridgeProcess,
       } = managerContext.linuxBridge
 
-      // Kill both bridges and wait for them to exit
       await Promise.all([
         killBridgeProcess(httpBridgeProcess, 'HTTP'),
         killBridgeProcess(socksBridgeProcess, 'SOCKS'),
       ])
 
-      // Clean up sockets
       if (httpSocketPath) {
         try {
           fs.rmSync(httpSocketPath, { force: true })
@@ -1891,10 +1788,6 @@ function createManager(legacySingleton: boolean): ISandboxManager {
 
     // Close servers in parallel (only if they exist, i.e., were started by us)
     const closePromises: Promise<void>[] = []
-
-    if (mitmCA) {
-      closePromises.push(disposeMitmCA(mitmCA))
-    }
 
     if (muxProxyServer) {
       closePromises.push(
@@ -1930,9 +1823,6 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     managerContext = undefined
     initializationPromise = undefined
     parentProxy = undefined
-    mitmCA = undefined
-    sentinelRegistry.clear()
-    maskedFileStore.dispose()
   }
 
   function getSandboxViolationStore() {

@@ -107,14 +107,19 @@ export function extractAndSubstitute(
     }
     // Empty captures are skipped: a zero-width span has nothing to mask.
     if (cap.length === 0) continue
+    const [start, end] = m.indices[1]!
+    // Skip overlapping captures (e.g. from lookahead patterns) so splicing
+    // cannot go backwards and leak unmasked bytes.
+    if (spans.some(s => start < s.end && s.start < end)) continue
     let i = indexByCapture.get(cap)
     if (i === undefined) indexByCapture.set(cap, (i = indexByCapture.size))
-    const [start, end] = m.indices[1]!
     const sentinel = sentinelFor(cap, i)
     if (!sentinelByCapture.has(cap)) sentinelByCapture.set(cap, sentinel)
     spans.push({ start, end, sentinel })
   }
   if (indexByCapture.size === 0) return null
+
+  spans.sort((a, b) => a.start - b.start)
 
   if (options.maskDuplicates) {
     // Longest capture first: a shorter capture that is a substring of a
@@ -125,24 +130,29 @@ export function extractAndSubstitute(
     )
     for (const cap of byLength) {
       const sentinel = sentinelByCapture.get(cap)!
-      // The callback declines masking by returning the capture itself
-      // (decode verification failed). Replacing a value with itself is a
-      // no-op, and its spans must not block other captures' duplicates —
-      // skip declined captures entirely.
       if (sentinel === cap) continue
+      // Binary search / monotonic scan against sorted spans for O(N log S)
+      // overlap checks instead of O(N * S).
+      let cursor = 0
       for (
         let start = content.indexOf(cap);
         start !== -1;
-        start = content.indexOf(cap, start + 1)
+        start = content.indexOf(cap, start)
       ) {
         const end = start + cap.length
-        // Spans already collected (regex matches, then earlier — longer —
-        // captures' verbatim occurrences) win over this occurrence.
-        if (spans.some(s => start < s.end && s.start < end)) continue
+        while (cursor < spans.length && spans[cursor]!.end <= start) {
+          cursor++
+        }
+        const hit = spans[cursor]
+        if (hit && hit.start < end) {
+          start = hit.end
+          continue
+        }
         spans.push({ start, end, sentinel })
+        start = end
       }
+      spans.sort((a, b) => a.start - b.start)
     }
-    spans.sort((a, b) => a.start - b.start)
   }
 
   // Spans are non-overlapping and sorted by offset (matchAll yields

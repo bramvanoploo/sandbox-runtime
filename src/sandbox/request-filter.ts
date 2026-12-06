@@ -83,6 +83,9 @@ export async function decideAndRespond(
     const [a, b] = web.tee()
     forCallback = a
     forUpstream = Readable.fromWeb(b)
+    // Prevent client RST/abort during async filterRequest from triggering
+    // an unhandled 'error' event before the caller pipes forUpstream.
+    forUpstream.on('error', () => {})
   }
 
   let webReq: Request
@@ -99,7 +102,7 @@ export async function decideAndRespond(
       action: 'deny',
       reason: `malformed request: ${(err as Error).message}`,
     })
-    void forCallback?.cancel()
+    void forCallback?.cancel().catch(() => {})
     forUpstream.destroy()
     return null
   }
@@ -118,7 +121,7 @@ export async function decideAndRespond(
   // buffering bytes nobody will consume. If it did, the tee already buffered
   // whatever was read; the upstream branch sees the same bytes.
   if (forCallback && !webReq.bodyUsed) {
-    void forCallback.cancel()
+    void forCallback.cancel().catch(() => {})
   }
 
   if (decision.action === 'allow') {

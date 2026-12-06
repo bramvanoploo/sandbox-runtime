@@ -22,7 +22,7 @@ jobs:
             runner: ubuntu-24.04-arm
             os: linux
           - arch: x86-64
-            runner: macos-15-large
+            runner: macos-15-intel
             os: macos
           - arch: arm64
             runner: macos-14
@@ -213,7 +213,7 @@ jobs:
               apt-get install -y -qq bubblewrap socat python3 curl ca-certificates unzip gcc libseccomp-dev
               curl -fsSL https://bun.sh/install | bash
               export PATH="$HOME/.bun/bin:$PATH"
-              curl -fsSL https://deb.nodesource.com/setup_18.x | bash -
+              curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
               apt-get install -y -qq nodejs
               npm ci
               npm run build:seccomp

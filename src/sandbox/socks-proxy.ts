@@ -26,6 +26,13 @@ export interface SocksProxyServerOptions {
    * user "srt" with this token as the password.
    */
   proxyAuthToken?: string
+
+  /**
+   * Optional dynamic guard: when returning true (e.g. while `network.filterRequest`
+   * is active), SOCKS5 connections are rejected so clients cannot bypass
+   * HTTP request inspection via an opaque SOCKS tunnel.
+   */
+  isBlocked?: () => boolean
 }
 
 export interface SocksProxyWrapper {
@@ -60,6 +67,13 @@ export function createSocksProxyServer(
 
   socksServer.setRulesetValidator(async conn => {
     try {
+      if (options.isBlocked?.()) {
+        logForDebugging(
+          'SOCKS connection blocked while network.filterRequest is active',
+          { level: 'warn' },
+        )
+        return false
+      }
       const hostname = conn.destAddress
       const port = conn.destPort
 
@@ -106,11 +120,16 @@ export function createSocksProxyServer(
     // Track client liveness so we can abort the upstream dial if they bail.
     let clientGone = false
     let upstreamRef: Socket | undefined
+    const dialAc = new AbortController()
     conn.socket.once('close', () => {
       clientGone = true
+      dialAc.abort()
       upstreamRef?.destroy()
     })
-    conn.socket.on('error', () => upstreamRef?.destroy())
+    conn.socket.on('error', () => {
+      dialAc.abort()
+      upstreamRef?.destroy()
+    })
 
     // SOCKS is an opaque TCP tunnel — semantically identical to HTTP
     // CONNECT — so always prefer HTTPS_PROXY if set, regardless of dest port.
@@ -120,8 +139,8 @@ export function createSocksProxyServer(
         : undefined
 
     const open = parentUrl
-      ? connectViaParentProxy(parentUrl, host, port)
-      : dialDirect(host, port)
+      ? connectViaParentProxy(parentUrl, host, port, dialAc.signal)
+      : dialDirect(host, port, undefined, dialAc.signal)
 
     open
       .then(upstream => {

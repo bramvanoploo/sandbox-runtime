@@ -170,6 +170,21 @@ describe('CLI', () => {
         rmSync(dir, { recursive: true, force: true })
       }
     })
+
+    test('fails closed when default ~/.srt-settings.json is malformed', () => {
+      const fakeHome = mkdtempSync(join(tmpdir(), 'srt-cli-bad-home-'))
+      try {
+        writeFileSync(join(fakeHome, '.srt-settings.json'), '{not valid json')
+        const result = spawnSync('bun', ['run', getCliPath(), 'echo', 'ok'], {
+          encoding: 'utf-8',
+          env: { ...process.env, HOME: fakeHome },
+        })
+        expect(result.status).toBe(1)
+        expect(result.stderr).toContain('Could not load settings')
+      } finally {
+        rmSync(fakeHome, { recursive: true, force: true })
+      }
+    })
   })
 
   describe('debug output', () => {
@@ -201,6 +216,12 @@ describe('CLI', () => {
       const result = runCli(['--debug', 'echo', 'test'])
       expect(result.stderr).toContain('[SandboxDebug]')
       expect(result.status).toBe(0)
+    })
+
+    test('--version reads package.json version instead of falling back to 1.0.0', () => {
+      const result = runCli(['--version'])
+      expect(result.status).toBe(0)
+      expect(result.stdout.trim()).toBe('0.0.82')
     })
   })
 })

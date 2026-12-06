@@ -153,7 +153,7 @@ function parseNoProxy(raw: string): NoProxyRules {
     // Hostname suffix. Normalise: lowercase, strip brackets (handling the
     // `[v6]:port` form), strip leading `*.`, strip a trailing `:port` (unless
     // the entry is an IP literal — IPv6 addresses contain colons).
-    let v = entry.toLowerCase()
+    let v = entry.toLowerCase().replace(/\.$/, '')
     const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(v)
     if (bracketed) v = bracketed[1]!
     if (v.startsWith('*.')) v = v.slice(1)
@@ -190,7 +190,9 @@ export function shouldBypassParentProxy(
   resolved: ResolvedParentProxy,
   host: string,
 ): boolean {
-  const h = stripBrackets(host.toLowerCase().replace(/\.$/, ''))
+  const h =
+    canonicalizeHost(host) ??
+    stripBrackets(host.toLowerCase().replace(/\.$/, ''))
 
   // Always bypass loopback — chaining localhost through an upstream proxy is
   // never what you want. Covers the whole 127/8 block and IPv4-mapped forms.
@@ -253,6 +255,7 @@ export interface ConnectTunnelOptions {
   destPort: number
   authHeader?: string
   timeoutMs?: number
+  signal?: AbortSignal
 }
 
 /**
@@ -281,18 +284,28 @@ export function openConnectTunnel(opts: ConnectTunnelOptions): Promise<Socket> {
     isIP(bare) === 6 ? `[${bare}]:${destPort}` : `${bare}:${destPort}`
 
   return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new Error('CONNECT aborted'))
+      return
+    }
     const sock = opts.dial()
     let settled = false
+
+    const onAbort = () => fail(new Error('CONNECT aborted'))
+    const cleanupAbort = () =>
+      opts.signal?.removeEventListener('abort', onAbort)
 
     const fail = (err: Error) => {
       if (settled) return
       settled = true
+      cleanupAbort()
       sock.destroy()
       reject(err)
     }
     const onClose = () =>
       fail(new Error('Proxy closed during CONNECT handshake'))
 
+    opts.signal?.addEventListener('abort', onAbort, { once: true })
     sock.setTimeout(opts.timeoutMs ?? CONNECT_TIMEOUT_MS, () =>
       fail(new Error('CONNECT handshake timed out')),
     )
@@ -335,6 +348,7 @@ export function openConnectTunnel(opts: ConnectTunnelOptions): Promise<Socket> {
         if (rest.length) sock.unshift(Buffer.from(rest, 'latin1'))
 
         settled = true
+        cleanupAbort()
         sock.setTimeout(0)
         sock.removeListener('error', fail)
         sock.removeListener('close', onClose)
@@ -354,6 +368,7 @@ export function connectViaParentProxy(
   proxyUrl: URL,
   destHost: string,
   destPort: number,
+  signal?: AbortSignal,
 ): Promise<Socket> {
   const proxyHost = stripBrackets(proxyUrl.hostname)
   const proxyPort =
@@ -365,6 +380,7 @@ export function connectViaParentProxy(
     destPort,
     authHeader: proxyAuthHeader(proxyUrl),
     readyEvent: useTls ? 'secureConnect' : 'connect',
+    signal,
     dial: () =>
       useTls
         ? tlsConnect({
@@ -476,7 +492,22 @@ export function canonicalizeHost(h: string): string | undefined {
     // brackets from the output, so we do that ourselves.
     const bracketed = isIP(bare) === 6 ? `[${bare}]` : bare
     const out = new URL(`http://${bracketed}/`).hostname
-    return stripBrackets(out).replace(/\.$/, '')
+    const stripped = stripBrackets(out).replace(/\.$/, '')
+    // Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:a9fe:a9fe or
+    // ::ffff:169.254.169.254) so IPv4 deniedDomains / NO_PROXY rules apply.
+    const v4MappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(
+      stripped,
+    )
+    if (v4MappedHex) {
+      const hi = parseInt(v4MappedHex[1]!, 16)
+      const lo = parseInt(v4MappedHex[2]!, 16)
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+    }
+    const v4MappedDot = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(stripped)
+    if (v4MappedDot) {
+      return v4MappedDot[1]!
+    }
+    return stripped
   } catch {
     return undefined
   }
@@ -491,13 +522,20 @@ export function dialDirect(
   host: string,
   port: number,
   timeoutMs = CONNECT_TIMEOUT_MS,
+  signal?: AbortSignal,
 ): Promise<Socket> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('connect aborted'))
+      return
+    }
     const s = netConnect(port, host)
     let settled = false
+    const onAbort = () => done(new Error('connect aborted'))
     const done = (err?: Error) => {
       if (settled) return
       settled = true
+      signal?.removeEventListener('abort', onAbort)
       s.setTimeout(0)
       if (err) {
         s.destroy()
@@ -506,6 +544,7 @@ export function dialDirect(
         resolve(s)
       }
     }
+    signal?.addEventListener('abort', onAbort, { once: true })
     s.setTimeout(timeoutMs, () => done(new Error('connect timed out')))
     s.once('connect', () => done())
     s.once('error', done)

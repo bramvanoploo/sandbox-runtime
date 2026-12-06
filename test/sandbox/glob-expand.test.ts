@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll, afterAll } from 'bun:test'
 import {
+  chmodSync,
   mkdirSync,
   writeFileSync,
   rmSync,
@@ -9,15 +10,13 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
+  containsGlobCharsWin,
   expandGlobPattern,
   expandTilde,
   globToRegex,
-} from '../../src/sandbox/sandbox-utils.js'
-import {
-  containsGlobCharsWin,
-  expandWindowsFsPaths,
   stripExtendedPathPrefix,
-} from '../../src/sandbox/windows-sandbox-utils.js'
+} from '../../src/sandbox/sandbox-utils.js'
+import { expandWindowsFsPaths } from '../../src/sandbox/windows-sandbox-utils.js'
 import { isLinux, isWindows } from '../helpers/platform.js'
 import { spawnSync } from 'node:child_process'
 
@@ -87,6 +86,24 @@ describe('expandGlobPattern', () => {
     expect(results).not.toContain(join(TEST_DIR, 'config.json'))
     expect(results).not.toContain(join(TEST_DIR, 'subdir', 'nested.env'))
     expect(results.length).toBe(2)
+  })
+
+  it('continues past an unreadable sibling directory instead of dropping matches', () => {
+    const lockedDir = join(RAW_TEST_DIR, 'locked-sibling')
+    mkdirSync(lockedDir, { recursive: true })
+    chmodSync(lockedDir, 0o000)
+    try {
+      const results = expandGlobPattern(join(RAW_TEST_DIR, '**/*.env'))
+      expect(results).toContain(join(TEST_DIR, 'token.env'))
+      expect(results).toContain(join(TEST_DIR, 'subdir', 'nested.env'))
+    } finally {
+      chmodSync(lockedDir, 0o755)
+      rmSync(lockedDir, { recursive: true, force: true })
+    }
+  })
+
+  it('refuses overly broad root-level globs like /etc*', () => {
+    expect(expandGlobPattern('/etc*')).toEqual([])
   })
 
   it('should expand **/*.env to match .env files recursively', () => {
@@ -289,6 +306,19 @@ describe('globToRegex (shared)', () => {
     const regex = globToRegex('/tmp/test/**')
     expect(new RegExp(regex).test('/tmp/test/anything')).toBe(true)
     expect(new RegExp(regex).test('/tmp/test/sub/deep/file.txt')).toBe(true)
+  })
+
+  it('handles malformed/special brackets and literal __GLOBSTAR__ safely', () => {
+    // Unordered character range [z-a] must not throw Invalid regular expression
+    expect(() => new RegExp(globToRegex('/tmp/[z-a].txt'))).not.toThrow()
+    // [*] matches only literal [*] inside class or escaped, never arbitrary strings
+    const starClassRe = new RegExp(globToRegex('/tmp/[*]'))
+    expect(starClassRe.test('/tmp/*')).toBe(true)
+    expect(starClassRe.test('/tmp/other')).toBe(false)
+    // Literal __GLOBSTAR__ in path must stay literal
+    const tokenRe = new RegExp(globToRegex('/tmp/__GLOBSTAR__/file.txt'))
+    expect(tokenRe.test('/tmp/__GLOBSTAR__/file.txt')).toBe(true)
+    expect(tokenRe.test('/tmp/a/b/file.txt')).toBe(false)
   })
 })
 

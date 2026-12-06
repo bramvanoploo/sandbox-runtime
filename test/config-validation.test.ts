@@ -1785,4 +1785,68 @@ describe('Config Validation', () => {
       })
     })
   })
+
+  describe('audit hardening schema regressions', () => {
+    const base = {
+      network: { allowedDomains: ['api.example.com'], deniedDomains: [] },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    }
+
+    test('accepts deny-mode credential even if unreachable injectHosts is present', () => {
+      const result = SandboxRuntimeConfigSchema.safeParse({
+        ...base,
+        credentials: {
+          envVars: [
+            {
+              name: 'TOKEN',
+              mode: 'deny',
+              injectHosts: ['unreachable.other.test'],
+            },
+          ],
+        },
+      })
+      expect(result.success).toBe(true)
+    })
+
+    test('rejects tlsTerminate and mitmProxy set together', () => {
+      const result = SandboxRuntimeConfigSchema.safeParse({
+        ...base,
+        network: {
+          ...base.network,
+          tlsTerminate: {},
+          mitmProxy: {
+            socketPath: '/tmp/mitm.sock',
+            domains: ['api.example.com'],
+          },
+        },
+      })
+      expect(result.success).toBe(false)
+    })
+
+    test('rejects wildcard *.* domain pattern, non-http(s) parentProxy, and relative srtWin.path', () => {
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: { allowedDomains: ['*.*'], deniedDomains: [] },
+        }).success,
+      ).toBe(false)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: {
+            ...base.network,
+            parentProxy: { http: 'socks5://127.0.0.1:1080' },
+          },
+        }).success,
+      ).toBe(false)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          windows: { srtWin: { path: 'relative/srt-win.exe' } },
+        }).success,
+      ).toBe(false)
+    })
+  })
 })

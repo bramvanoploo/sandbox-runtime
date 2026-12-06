@@ -989,3 +989,43 @@ describe.if(isSupportedPlatform)(
     )
   },
 )
+
+describe.if(isLinux)('Linux bwrap hardening regression tests', () => {
+  it('emits --cap-drop ALL when enableWeakerNestedSandbox is true', async () => {
+    const wrapped = await wrapCommandWithSandboxLinux({
+      command: 'true',
+      needsNetworkRestriction: false,
+      enableWeakerNestedSandbox: true,
+      readConfig: { denyOnly: [] },
+      writeConfig: { allowOnly: [], denyWithinAllow: [] },
+    })
+    expect(wrapped).toContain('--cap-drop ALL')
+  })
+
+  it('places proxy socket --bind after fsArgs when denyRead masks /tmp and cleans empty ro dir', async () => {
+    const scratch = join(tmpdir(), `srt-sock-order-${Date.now()}`)
+    mkdirSync(scratch, { recursive: true })
+    const httpSock = join(scratch, 'http.sock')
+    const socksSock = join(scratch, 'socks.sock')
+    writeFileSync(httpSock, '')
+    writeFileSync(socksSock, '')
+    try {
+      const wrapped = await wrapCommandWithSandboxLinux({
+        command: 'true',
+        needsNetworkRestriction: true,
+        httpSocketPath: httpSock,
+        socksSocketPath: socksSock,
+        readConfig: { denyOnly: ['/tmp'] },
+        writeConfig: { allowOnly: [], denyWithinAllow: [] },
+      })
+      const roIdx = wrapped.indexOf('--ro-bind')
+      const sockIdx = wrapped.indexOf(`--bind ${httpSock}`)
+      expect(roIdx).toBeGreaterThan(-1)
+      expect(sockIdx).toBeGreaterThan(roIdx)
+      cleanupBwrapMountPoints({ force: true })
+      expect(existsSync(join(tmpdir(), 'srt-empty-ro'))).toBe(false)
+    } finally {
+      rmSync(scratch, { recursive: true, force: true })
+    }
+  })
+})

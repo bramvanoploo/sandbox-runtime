@@ -33,7 +33,7 @@
   "devDependencies": {
     "@eslint/js": "^9.14.0",
     "@types/bun": "^1.3.2",
-    "@types/node": "^18",
+    "@types/node": "^20.11.0",
     "@types/node-forge": "^1.3.14",
     "eslint": "^9.14.0",
     "eslint-config-prettier": "^8.10.0",
@@ -53,6 +53,7 @@
     "dist",
     "vendor/seccomp",
     "vendor/srt-win",
+    "!vendor/**/build.ts",
     "README.md",
     "LICENSE"
   ],

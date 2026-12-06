@@ -15,7 +15,6 @@ import { isWindows } from '../helpers/platform.js'
 import { spawnAsync } from '../helpers/spawn.js'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
-import { WindowsConfigSchema } from '../../src/sandbox/sandbox-config.js'
 import { CA_TRUST_VARS } from '../../src/sandbox/sandbox-utils.js'
 import {
   getSrtWinPath,
@@ -342,10 +341,13 @@ describe('parseWindowsBinShell (pure, all platforms)', () => {
     expect(cmd.exe).toMatch(/System32[\\/]cmd\.exe$/)
     expect(cmd.args).toEqual(['/d', '/s', '/c'])
     expect(parseWindowsBinShell('cmd')).toEqual(cmd)
-    expect(parseWindowsBinShell('pwsh')).toEqual({
-      exe: 'pwsh.exe',
-      args: ['-NoProfile', '-Command'],
-    })
+    expect(parseWindowsBinShell('pwsh').exe).toMatch(
+      /PowerShell[\\/]7[\\/]pwsh\.exe$/,
+    )
+    expect(parseWindowsBinShell('pwsh').args).toEqual([
+      '-NoProfile',
+      '-Command',
+    ])
     expect(parseWindowsBinShell('PowerShell').exe).toMatch(
       /System32[\\/]WindowsPowerShell[\\/]v1\.0[\\/]powershell\.exe$/,
     )
@@ -382,22 +384,6 @@ describe('parseWindowsBinShell (pure, all platforms)', () => {
     expect(() =>
       parseWindowsBinShell('C:\\Program Files\\Git\\git-bash.exe'),
     ).toThrow(/unrecognised binShell/)
-  })
-})
-
-describe('WindowsConfigSchema.sandboxUser (pure, all platforms)', () => {
-  it('accepts a valid name and rejects empty / >20 chars', () => {
-    expect(
-      WindowsConfigSchema.safeParse({ sandboxUser: 'srt-sb-custom' }).success,
-    ).toBe(true)
-    expect(WindowsConfigSchema.safeParse({}).success).toBe(true)
-    // Windows local usernames are capped at 20 (LM20_UNLEN).
-    expect(
-      WindowsConfigSchema.safeParse({ sandboxUser: 'a'.repeat(21) }).success,
-    ).toBe(false)
-    expect(WindowsConfigSchema.safeParse({ sandboxUser: '' }).success).toBe(
-      false,
-    )
   })
 })
 
@@ -475,7 +461,7 @@ describe('buildGitConfigEnv (pure, all platforms)', () => {
     const env = buildGitConfigEnv({ safeDirs: ['C:\\'], schannelCa: false })
     // `C:` alone is drive-relative-cwd, not the root — git wants `C:/`.
     expect(env.GIT_CONFIG_VALUE_0).toBe('C:/')
-    expect(env.GIT_CONFIG_VALUE_1).toBe('C://*')
+    expect(env.GIT_CONFIG_VALUE_1).toBe('C:/*')
     // Explicit GIT_CONFIG_COUNT=0 in baseEnv → respect the opt-out.
     expect(
       buildGitConfigEnv({
@@ -484,6 +470,10 @@ describe('buildGitConfigEnv (pure, all platforms)', () => {
         baseEnv: { GIT_CONFIG_COUNT: '0' },
       }),
     ).toEqual({})
+  })
+
+  it('resolveSrtWin rejects relative configured paths cleanly', () => {
+    expect(() => resolveSrtWin({ path: 'relative\\srt-win.exe' })).toThrow()
   })
 })
 

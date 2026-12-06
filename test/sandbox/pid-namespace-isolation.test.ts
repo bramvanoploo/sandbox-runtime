@@ -357,5 +357,27 @@ describe.if(isLinux)(
       expect(out).toContain('BLOCKED')
       expect(out.toLowerCase()).toMatch(/permission denied/)
     })
+
+    it('drops bounding/permitted/effective caps when running as UID 0 via unshare -r', () => {
+      if (spawnSync('unshare', ['-r', 'true']).status !== 0) {
+        return
+      }
+      const r = spawnSync(
+        'unshare',
+        [
+          '-r',
+          applySeccomp!,
+          'sh',
+          '-c',
+          'grep -E "^Cap(Prm|Eff|Bnd):" /proc/self/status',
+        ],
+        { stdio: 'pipe', timeout: 10000 },
+      )
+      expect(r.status).toBe(0)
+      const out = r.stdout?.toString() ?? ''
+      expect(out).toMatch(/CapPrm:\s+0{16}/)
+      expect(out).toMatch(/CapEff:\s+0{16}/)
+      expect(out).toMatch(/CapBnd:\s+0{16}/)
+    })
   },
 )

@@ -3,7 +3,10 @@ import * as path from 'path'
 import * as fs from 'fs'
 import { getPlatform } from '../utils/platform.js'
 import { logForDebugging } from '../utils/debug.js'
-import { DEFAULT_SANDBOX_TMPDIR } from './sandbox-temp-dir.js'
+import {
+  DEFAULT_SANDBOX_TMPDIR,
+  resolveSandboxTmpdir,
+} from './sandbox-temp-dir.js'
 
 /**
  * Check if a path pattern contains glob characters
@@ -51,12 +54,54 @@ export function stripExtendedPathPrefix(p: string): string {
 }
 
 /**
- * Remove trailing /** glob suffix from a path pattern
- * Used to normalize path patterns since /** just means "directory and everything under it"
+ * Remove trailing /** (or \** on Windows) glob suffix from a path pattern
+ * when no earlier glob metacharacters remain, since dir/** just means
+ * "directory and everything under it". If earlier glob characters are present
+ * (e.g. /Users/*\/.ssh/**), keep the suffix so regex/expansion still matches
+ * descendants.
  */
 export function removeTrailingGlobSuffix(pathPattern: string): string {
-  const stripped = pathPattern.replace(/\/\*\*$/, '')
+  const stripped =
+    getPlatform() === 'windows'
+      ? pathPattern.replace(/[/\\]\*\*$/, '')
+      : pathPattern.replace(/\/\*\*$/, '')
+  if (stripped === pathPattern) return pathPattern || '/'
+  if (containsGlobCharsForPlatform(stripped)) return pathPattern
   return stripped || '/'
+}
+
+/**
+ * Extract the static base directory before any glob characters, or undefined
+ * if the glob starts at the filesystem root (or Windows drive root).
+ */
+export function globBaseDir(
+  normalizedPattern: string,
+  isWindows = getPlatform() === 'windows',
+): string | undefined {
+  const splitRe = isWindows ? /[*?]/ : /[*?[\]]/
+  const staticPrefix = normalizedPattern.split(splitRe)[0]
+  if (!staticPrefix || staticPrefix === '/') return undefined
+  let baseDir: string
+  if (
+    staticPrefix.endsWith('/') ||
+    (isWindows && staticPrefix.endsWith('\\'))
+  ) {
+    baseDir = /^[A-Za-z]:[/\\]$/.test(staticPrefix)
+      ? staticPrefix
+      : staticPrefix.slice(0, -1)
+  } else {
+    baseDir = isWindows
+      ? path.win32.dirname(staticPrefix)
+      : path.dirname(staticPrefix)
+  }
+  if (
+    !baseDir ||
+    baseDir === '/' ||
+    (isWindows && /^[A-Za-z]:[/\\]?$/.test(baseDir))
+  ) {
+    return undefined
+  }
+  return baseDir
 }
 
 /**
@@ -76,18 +121,17 @@ export function isSymlinkOutsideBoundary(
   originalPath: string,
   resolvedPath: string,
 ): boolean {
-  const normalizedOriginal = path.normalize(originalPath)
-  const normalizedResolved = path.normalize(resolvedPath)
+  const toSlash = (p: string) =>
+    getPlatform() === 'windows' ? p.replace(/\\/g, '/') : p
+  const normalizedOriginal = toSlash(path.normalize(originalPath))
+  const normalizedResolved = toSlash(path.normalize(resolvedPath))
 
   // Same path after normalization - OK
   if (normalizedResolved === normalizedOriginal) {
     return false
   }
 
-  // Handle macOS /tmp -> /private/tmp canonical resolution
-  // This is a legitimate system symlink that should be allowed
-  // /tmp/claude -> /private/tmp/claude is OK
-  // /var/folders/... -> /private/var/folders/... is OK
+  // Handle macOS /tmp -> /private/tmp and /var -> /private/var canonical resolution
   if (
     normalizedOriginal.startsWith('/tmp/') &&
     normalizedResolved === '/private' + normalizedOriginal
@@ -100,35 +144,26 @@ export function isSymlinkOutsideBoundary(
   ) {
     return false
   }
-  // Also handle the reverse: /private/tmp/... resolving to itself
-  if (
-    normalizedOriginal.startsWith('/private/tmp/') &&
-    normalizedResolved === normalizedOriginal
-  ) {
-    return false
-  }
-  if (
-    normalizedOriginal.startsWith('/private/var/') &&
-    normalizedResolved === normalizedOriginal
-  ) {
-    return false
-  }
 
-  // If resolved path is "/" it's outside expected boundaries
-  if (normalizedResolved === '/') {
+  // If resolved path is root ("/" or "C:/") it's outside expected boundaries
+  if (normalizedResolved === '/' || /^[A-Za-z]:\/?$/.test(normalizedResolved)) {
     return true
   }
 
-  // If resolved path is very short (single component like /tmp, /usr, /var),
+  // If resolved path is very short (single component like /tmp, /usr, /var, or C:/Windows),
   // it's likely outside expected boundaries
   const resolvedParts = normalizedResolved.split('/').filter(Boolean)
-  if (resolvedParts.length <= 1) {
+  const minDepth = /^[A-Za-z]:/.test(normalizedResolved) ? 2 : 1
+  if (resolvedParts.length <= minDepth) {
     return true
   }
 
   // If original path starts with resolved path, the resolved path is an ancestor
   // e.g., /tmp/claude -> /tmp means the symlink points to a broader scope
-  if (normalizedOriginal.startsWith(normalizedResolved + '/')) {
+  const resolvedPrefix = normalizedResolved.endsWith('/')
+    ? normalizedResolved
+    : normalizedResolved + '/'
+  if (normalizedOriginal.startsWith(resolvedPrefix)) {
     return true
   }
 
@@ -143,40 +178,30 @@ export function isSymlinkOutsideBoundary(
 
   if (
     canonicalOriginal !== normalizedOriginal &&
-    canonicalOriginal.startsWith(normalizedResolved + '/')
+    canonicalOriginal.startsWith(resolvedPrefix)
   ) {
     return true
   }
 
   // STRICT CHECK: Only allow resolutions that stay within the expected path tree
-  // The resolved path must either:
-  // 1. Start with the original path (deeper/same) - already covered by returning false below
-  // 2. Start with the canonical original (deeper/same under canonical form)
-  // 3. BE the canonical form of the original (e.g., /tmp/x -> /private/tmp/x)
-  // Any other resolution (e.g., /tmp/claude -> /Users/dworken) is outside expected bounds
-
-  const resolvedStartsWithOriginal = normalizedResolved.startsWith(
-    normalizedOriginal + '/',
-  )
+  // (deeper under the original or canonical original path).
+  const originalPrefix = normalizedOriginal.endsWith('/')
+    ? normalizedOriginal
+    : normalizedOriginal + '/'
+  const resolvedStartsWithOriginal =
+    normalizedResolved.startsWith(originalPrefix)
   const resolvedStartsWithCanonical =
     canonicalOriginal !== normalizedOriginal &&
-    normalizedResolved.startsWith(canonicalOriginal + '/')
-  const resolvedIsCanonical =
-    canonicalOriginal !== normalizedOriginal &&
-    normalizedResolved === canonicalOriginal
-  const resolvedIsSame = normalizedResolved === normalizedOriginal
+    normalizedResolved.startsWith(
+      canonicalOriginal.endsWith('/')
+        ? canonicalOriginal
+        : canonicalOriginal + '/',
+    )
 
-  // If resolved path is not within expected tree, it's outside boundary
-  if (
-    !resolvedIsSame &&
-    !resolvedIsCanonical &&
-    !resolvedStartsWithOriginal &&
-    !resolvedStartsWithCanonical
-  ) {
+  if (!resolvedStartsWithOriginal && !resolvedStartsWithCanonical) {
     return true
   }
 
-  // Allow resolution to same directory level or deeper within expected tree
   return false
 }
 
@@ -210,7 +235,7 @@ export function expandTilde(p: string): string {
  * the drive-only (`C:`) — the split matches how cmd.exe defines them,
  * so `%HOMEDRIVE%%HOMEPATH%` composes to the full home path.
  */
-export function expandWindowsEnvRefs(p: string): string {
+function expandWindowsEnvRefs(p: string): string {
   const home = homedir()
   const drive = /^[A-Za-z]:/.test(home) ? home.slice(0, 2) : ''
   const homePath = drive ? home.slice(2) : home
@@ -254,20 +279,12 @@ export function normalizePathForSandbox(pathPattern: string): string {
     // Handle other relative paths (e.g., ".", "..", "foo/bar")
     normalizedPath = path.resolve(cwd, pathPattern)
   }
+  normalizedPath = path.normalize(normalizedPath)
 
   // For glob patterns, resolve symlinks for the directory portion only
   if (containsGlobCharsForPlatform(normalizedPath)) {
-    // Extract the static directory prefix before glob characters
-    // (on Windows, `[`/`]` are literal so only split on `*`/`?`).
-    const splitRe = getPlatform() === 'windows' ? /[*?]/ : /[*?[\]]/
-    const staticPrefix = normalizedPath.split(splitRe)[0]
-    if (staticPrefix && staticPrefix !== '/') {
-      // Get the directory containing the glob pattern
-      // If staticPrefix ends with /, remove it to get the directory
-      const baseDir = staticPrefix.endsWith('/')
-        ? staticPrefix.slice(0, -1)
-        : path.dirname(staticPrefix)
-
+    const baseDir = globBaseDir(normalizedPath)
+    if (baseDir) {
       // Try to resolve symlinks for the base directory
       try {
         const resolvedBaseDir = fs.realpathSync(baseDir)
@@ -312,6 +329,7 @@ export function normalizePathForSandbox(pathPattern: string): string {
  */
 export function getDefaultWritePaths(): string[] {
   const homeDir = homedir()
+  const activeTmpdir = resolveSandboxTmpdir()
   const recommendedPaths = [
     '/dev/stdout',
     '/dev/stderr',
@@ -321,6 +339,9 @@ export function getDefaultWritePaths(): string[] {
     '/dev/autofs_nowait',
     DEFAULT_SANDBOX_TMPDIR,
     `/private${DEFAULT_SANDBOX_TMPDIR}`,
+    ...(activeTmpdir !== DEFAULT_SANDBOX_TMPDIR
+      ? [activeTmpdir, `/private${activeTmpdir}`]
+      : []),
     path.join(homeDir, '.npm/_logs'),
     path.join(homeDir, '.claude/debug'),
   ]
@@ -373,11 +394,7 @@ export function generateProxyEnvVars(
   // CLAUDE_CODE_TMPDIR is the current name; CLAUDE_TMPDIR is kept for
   // backwards compatibility (#141).
   if (!skipTmpdir) {
-    const tmpdir =
-      process.env.CLAUDE_CODE_TMPDIR ||
-      process.env.CLAUDE_TMPDIR ||
-      DEFAULT_SANDBOX_TMPDIR
-    envVars.push(`TMPDIR=${tmpdir}`)
+    envVars.push(`TMPDIR=${resolveSandboxTmpdir()}`)
   }
 
   // When TLS termination is configured, the child only ever sees proxy-minted
@@ -560,27 +577,83 @@ export function decodeSandboxedCommand(encodedCommand: string): string {
  *
  * Exported for testing and shared between macOS sandbox profiles and Linux glob expansion.
  */
-export function globToRegex(globPattern: string): string {
-  return (
-    '^' +
-    globPattern
-      // Escape regex special characters (except glob chars * ? [ ])
-      .replace(/[.^$+{}()|\\]/g, '\\$&')
-      // Escape unclosed brackets (no matching ])
-      .replace(/\[([^\]]*?)$/g, '\\[$1')
-      // Convert glob patterns to regex (order matters - ** before *)
-      .replace(/\*\*\//g, '__GLOBSTAR_SLASH__') // Placeholder for **/
-      .replace(/\*\*/g, '__GLOBSTAR__') // Placeholder for **
-      .replace(/\*/g, '[^/]*') // * matches anything except /
-      .replace(/\?/g, '[^/]') // ? matches single character except /
-      // Restore placeholders
-      .replace(/__GLOBSTAR_SLASH__/g, '(.*/)?') // **/ matches zero or more dirs
-      .replace(/__GLOBSTAR__/g, '.*') + // ** matches anything including /
-    '$'
-  )
+function isValidCharClassBody(body: string): boolean {
+  if (!body) return false
+  let idx = 0
+  if (body[0] === '!' || body[0] === '^') idx++
+  if (idx >= body.length) return false
+  // Check for reversed ranges like [z-a] (ignoring leading/trailing '-')
+  for (let k = idx + 1; k < body.length - 1; k++) {
+    if (body[k] === '-') {
+      const lo = body.charCodeAt(k - 1)
+      const hi = body.charCodeAt(k + 1)
+      if (lo > hi) return false
+      k++
+    }
+  }
+  return true
 }
 
-export interface ExpandGlobOptions {
+export function globToRegex(
+  globPattern: string,
+  opts: { literalBrackets?: boolean } = {},
+): string {
+  let out = '^'
+  for (let i = 0; i < globPattern.length; i++) {
+    const ch = globPattern[i]!
+    if (ch === '*') {
+      if (globPattern[i + 1] === '*') {
+        if (globPattern[i + 2] === '/') {
+          out += '(.*/)?'
+          i += 2
+        } else {
+          out += '.*'
+          i += 1
+        }
+      } else {
+        out += '[^/]*'
+      }
+      continue
+    }
+    if (ch === '?') {
+      out += '[^/]'
+      continue
+    }
+    if (ch === '[') {
+      if (opts.literalBrackets) {
+        out += '\\['
+        continue
+      }
+      const slashIdx = globPattern.indexOf('/', i + 1)
+      const closeIdx = globPattern.indexOf(']', i + 1)
+      if (
+        closeIdx !== -1 &&
+        (slashIdx === -1 || closeIdx < slashIdx) &&
+        isValidCharClassBody(globPattern.slice(i + 1, closeIdx))
+      ) {
+        const rawBody = globPattern.slice(i + 1, closeIdx)
+        const neg = rawBody[0] === '!' ? '^' + rawBody.slice(1) : rawBody
+        out += `[${neg.replace(/\\/g, '\\\\')}]`
+        i = closeIdx
+      } else {
+        out += '\\['
+      }
+      continue
+    }
+    if (ch === ']' && opts.literalBrackets) {
+      out += '\\]'
+      continue
+    }
+    if ('.^$+{}()|\\'.includes(ch)) {
+      out += '\\' + ch
+    } else {
+      out += ch
+    }
+  }
+  return out + '$'
+}
+
+interface ExpandGlobOptions {
   /**
    * Match case-insensitively. Set this on Windows where the
    * pattern's static prefix may differ in case from what
@@ -595,8 +668,8 @@ export interface ExpandGlobOptions {
  *
  * Used on Linux (where bubblewrap doesn't support glob patterns
  * natively) and Windows (point-in-time expansion before `srt-win
- * acl stamp`). Resolves the static directory prefix, lists files
- * recursively, and filters using {@link globToRegex}.
+ * acl stamp`). Resolves the static directory prefix, lists matching
+ * directories, and filters using {@link globToRegex}.
  *
  * @param globPath - A path pattern containing glob characters (e.g., ~/test/*.env)
  * @returns Array of absolute paths matching the glob pattern
@@ -605,26 +678,20 @@ export function expandGlobPattern(
   globPath: string,
   opts: ExpandGlobOptions = {},
 ): string[] {
+  const isWin = process.platform === 'win32'
   // Normalize to `/` separators throughout so {@link globToRegex}
   // (which treats `/` as the segment boundary) and the static-prefix
   // split work on Windows paths. Gated to win32: `\` is a valid
   // filename byte on POSIX, so rewriting it there would change the
   // path (e.g. a Linux directory literally named `app\creds`).
-  const toFwd = (s: string) =>
-    process.platform === 'win32' ? s.replace(/\\/g, '/') : s
+  const toFwd = (s: string) => (isWin ? s.replace(/\\/g, '/') : s)
   const normalizedPattern = toFwd(normalizePathForSandbox(globPath))
 
-  // Extract the static directory prefix before any glob characters
-  const staticPrefix = normalizedPattern.split(/[*?[\]]/)[0]
-  if (!staticPrefix || staticPrefix === '/') {
+  const baseDir = globBaseDir(normalizedPattern, isWin)
+  if (!baseDir) {
     logForDebugging(`[Sandbox] Glob pattern too broad, skipping: ${globPath}`)
     return []
   }
-
-  // Get the base directory from the static prefix
-  const baseDir = staticPrefix.endsWith('/')
-    ? staticPrefix.slice(0, -1)
-    : path.dirname(staticPrefix)
 
   if (!fs.existsSync(baseDir)) {
     logForDebugging(
@@ -633,32 +700,38 @@ export function expandGlobPattern(
     return []
   }
 
-  // Build regex from the normalized glob pattern
-  const regex = new RegExp(
-    globToRegex(normalizedPattern),
-    opts.caseInsensitive ? 'i' : '',
-  )
-
-  // List all entries recursively under the base directory
   const results: string[] = []
   try {
-    const entries = fs.readdirSync(baseDir, {
-      recursive: true,
-      withFileTypes: true,
-    })
+    const regex = new RegExp(
+      globToRegex(normalizedPattern, { literalBrackets: isWin }),
+      opts.caseInsensitive ? 'i' : '',
+    )
+    const suffix = normalizedPattern.slice(baseDir.length).replace(/^\/+/, '')
+    const recursive = suffix.includes('**') || suffix.includes('/')
 
-    for (const entry of entries) {
-      // Build the full path for this entry
-      // entry.parentPath is the directory containing this entry (available in Node 20+/Bun)
-      // For compatibility, fall back to entry.path if parentPath is not available
-      const parentDir =
-        (entry as { parentPath?: string }).parentPath ??
-        (entry as { path?: string }).path ??
-        baseDir
-      const fullPath = path.join(parentDir, entry.name)
-
-      if (regex.test(toFwd(fullPath))) {
-        results.push(fullPath)
+    // Walk iteratively with per-directory try/catch so a single unreadable
+    // subdirectory (e.g., EACCES junction) skips only itself instead of
+    // dropping all matches across the pattern.
+    const stack: string[] = [baseDir]
+    while (stack.length > 0) {
+      const dir = stack.pop()!
+      let entries: fs.Dirent[]
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true })
+      } catch (err) {
+        logForDebugging(
+          `[Sandbox] Skipping unreadable dir during glob expansion ${dir}: ${err}`,
+        )
+        continue
+      }
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name)
+        if (regex.test(toFwd(fullPath))) {
+          results.push(fullPath)
+        }
+        if (recursive && entry.isDirectory()) {
+          stack.push(fullPath)
+        }
       }
     }
   } catch (err) {
