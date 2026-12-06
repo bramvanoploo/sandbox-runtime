@@ -23,13 +23,13 @@ Lightweight OS-level sandboxing for enforcing filesystem and network restriction
 ## Installation
 
 ```bash
-npm install -g @carderne/sandbox-runtime
+npm install -g @bramvanoploo/sandbox-runtime
 ```
 
 Or install as a library dependency in your project:
 
 ```bash
-npm install @carderne/sandbox-runtime
+npm install @bramvanoploo/sandbox-runtime
 ```
 
 ## Quick Start
@@ -50,7 +50,7 @@ srt "cat ~/.ssh/id_rsa"
 import {
   SandboxManager,
   type SandboxRuntimeConfig,
-} from '@carderne/sandbox-runtime'
+} from '@bramvanoploo/sandbox-runtime'
 import { spawn } from 'child_process'
 
 const config: SandboxRuntimeConfig = {

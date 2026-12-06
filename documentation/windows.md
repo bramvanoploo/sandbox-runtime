@@ -7,7 +7,7 @@ Windows support is **alpha**. Sandboxed processes run under a dedicated `srt-san
 Run once per machine (self-elevates; triggers one UAC prompt, no logout required):
 
 ```powershell
-npx @carderne/sandbox-runtime windows-install
+npx @bramvanoploo/sandbox-runtime windows-install
 ```
 
 This provisions the `srt-sandbox` local account (password stored DPAPI-encrypted in `%LOCALAPPDATA%\sandbox-runtime\state.db`), the `sandbox-runtime-users` local group, and the machine-wide WFP filter set. Re-running is idempotent and rotates the account password.
@@ -25,7 +25,7 @@ Programmatic helpers `installWindowsSandbox()` and `uninstallWindowsSandbox()` a
 `network.tlsTerminate` requires the MITM CA in the sandbox user's `CurrentUser\Root` store (used by `schannel` clients such as `System32\curl.exe`, PowerShell `Invoke-WebRequest`, .NET, and default-backend `git`):
 
 ```typescript
-import { windowsTrustCa } from '@carderne/sandbox-runtime'
+import { windowsTrustCa } from '@bramvanoploo/sandbox-runtime'
 windowsTrustCa('/path/to/mitm-ca.crt') // or: srt-win user trust-ca <path>
 ```
 
@@ -50,7 +50,7 @@ Configure under the `windows` key:
 ## Uninstall
 
 ```powershell
-npx @carderne/sandbox-runtime windows-uninstall
+npx @bramvanoploo/sandbox-runtime windows-uninstall
 ```
 
 Removes the WFP filters, `srt-sandbox` account/profile, `sandbox-runtime-users` group, and setup state. Delete `%LOCALAPPDATA%\sandbox-runtime` manually if you want a full sweep.

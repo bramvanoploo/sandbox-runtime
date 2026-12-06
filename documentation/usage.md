@@ -40,7 +40,7 @@ Configure restrictions in `~/.srt-settings.json` (for example, denying writes to
 import {
   SandboxManager,
   type SandboxRuntimeConfig,
-} from '@carderne/sandbox-runtime'
+} from '@bramvanoploo/sandbox-runtime'
 import { spawn } from 'child_process'
 
 const config: SandboxRuntimeConfig = {
@@ -72,7 +72,7 @@ child.on('exit', async code => {
 When multiple agents or sessions run in the same process, create one manager per session:
 
 ```typescript
-import { createSandboxManager } from '@carderne/sandbox-runtime'
+import { createSandboxManager } from '@bramvanoploo/sandbox-runtime'
 
 const sandbox = createSandboxManager()
 await sandbox.initialize(config)
