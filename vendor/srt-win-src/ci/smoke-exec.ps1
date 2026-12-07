@@ -330,7 +330,7 @@ $probeR9 = @"
 `$sig += '[DllImport("kernel32.dll",EntryPoint="CreateToolhelp32Snapshot",SetLastError=true)]public static extern System.IntPtr CreateToolhelp32Snapshot(uint f,uint p);'
 `$sig += '[DllImport("kernel32.dll",EntryPoint="Process32FirstW",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool Process32First(System.IntPtr h,ref PROCESSENTRY32 e);'
 `$sig += '[DllImport("kernel32.dll",EntryPoint="Process32NextW",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool Process32Next(System.IntPtr h,ref PROCESSENTRY32 e);'
-`$sig += '[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct PROCESSENTRY32 { public uint dwSize; public uint cntUsage; public uint th32ProcessID; public System.IntPtr th32DefaultHeapID; public uint th32ModuleID; public uint th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string szExeFile; }'
+`$sig += '[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct PROCESSENTRY32 { public uint dwSize; public uint cntUsage; public uint th32ProcessID; public System.IntPtr th32DefaultHeapID; public uint th32ModuleID; public uint cntThreads; public uint th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string szExeFile; }'
 Add-Type -MemberDefinition `$sig -Name K32R -Namespace W
 # Resolve by type literal: -PassThru returned an Object[] (not the Type)
 # once the member definition grew past a single DllImport, and :: calls
@@ -353,15 +353,6 @@ if (`$h.ToInt64() -ne -1) {
   # Resolve the nested struct via reflection - exact, no string type
   # parsing (Windows PowerShell 5.1-safe).
   `$t = [W.K32R].GetNestedType('PROCESSENTRY32')
-  # DIAG: prove Process32First + [ref] write-back on the real P/Invoke.
-  `$e0 = [Activator]::CreateInstance(`$t)
-  `$e0.dwSize = [Runtime.InteropServices.Marshal]::SizeOf(`$e0)
-  `$ok0 = `$k32::Process32First(`$h, [ref]`$e0)
-  `$le0 = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  Write-Host "S3: first=`$ok0 le=`$le0 pid=`$(`$e0.th32ProcessID) name=`$(`$e0.szExeFile)"
-  `$n = 0
-  if (`$ok0) { `$n = 1; `$o = `$k32::Process32Next(`$h, [ref]`$e0); while (`$o) { `$n++; `$o = `$k32::Process32Next(`$h, [ref]`$e0) } }
-  Write-Host "S4: count=`$n"
   for (`$i = 0; `$i -lt 8 -and `$cur -ne 0; `$i++) {
     `$e = [Activator]::CreateInstance(`$t)
     `$e.dwSize = [Runtime.InteropServices.Marshal]::SizeOf(`$e)
@@ -370,8 +361,7 @@ if (`$h.ToInt64() -ne -1) {
       if (`$e.th32ProcessID -eq `$cur) { break }
       `$ok = `$k32::Process32Next(`$h, [ref]`$e)
     }
-    if (-not `$ok) { Write-Host "S5: hop `$i pid=`$cur NOTFOUND"; break }
-    Write-Host "S5: hop `$i pid=`$cur name=`$(`$e.szExeFile) parent=`$(`$e.th32ParentProcessID)"
+    if (-not `$ok) { break }
     if (`$e.szExeFile -eq 'srt-win.exe') { `$rp = `$cur; break }
     `$cur = `$e.th32ParentProcessID
   }
