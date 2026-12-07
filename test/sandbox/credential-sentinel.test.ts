@@ -1,0 +1,89 @@
+import { describe, test, expect } from 'bun:test'
+import { SentinelRegistry } from '../../src/sandbox/credential-sentinel.js'
+import { mintFakeJwt } from '../../src/sandbox/credential-decode.js'
+
+/**
+ * Unit tests for the registry helpers that the proxy layer does not exercise
+ * in its own tests: namesInjectableAt (diagnostic listing) and prune
+ * (session-teardown entry dropping, including the fast-path flag recompute).
+ */
+
+const eq = (h: string, p: string) => h === p
+const REAL_JWT =
+  'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.' +
+  'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.' +
+  'SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c'
+
+describe('SentinelRegistry.namesInjectableAt', () => {
+  test('lists names whose injectHosts cover the destination host', () => {
+    const reg = new SentinelRegistry()
+    reg.register('a', 'real-a', ['api.x.com'])
+    reg.register('b', 'real-b', ['other.com', 'api.x.com'])
+    reg.register('c', 'real-c', ['evil.com'])
+
+    expect(reg.namesInjectableAt('api.x.com', eq)).toEqual(['a', 'b'])
+    expect(reg.namesInjectableAt('evil.com', eq)).toEqual(['c'])
+    expect(reg.namesInjectableAt('nobody.com', eq)).toEqual([])
+  })
+})
+
+describe('SentinelRegistry.prune', () => {
+  test('no-op when every entry is kept', () => {
+    const reg = new SentinelRegistry()
+    const s1 = reg.register('a', 'real-a', [])
+    const s2 = reg.register('b', 'real-b', [])
+
+    reg.prune(() => true)
+
+    expect(reg.size).toBe(2)
+    expect(reg.lookupReal(s1)).toBe('real-a')
+    expect(reg.lookupReal(s2)).toBe('real-b')
+  })
+
+  test('drops non-kept entries from both maps', () => {
+    const reg = new SentinelRegistry()
+    const keep = reg.register('keep', 'real-keep', ['api.x.com'])
+    const drop = reg.register('drop', 'real-drop', ['api.x.com'])
+
+    reg.prune(name => name === 'keep')
+
+    expect(reg.size).toBe(1)
+    expect(reg.lookupReal(keep)).toBe('real-keep')
+    expect(reg.lookupReal(drop)).toBeUndefined()
+    expect(reg.namesInjectableAt('api.x.com', eq)).toEqual(['keep'])
+  })
+
+  test('recomputes the fast-path flag when only a JWT sentinel remains', () => {
+    const reg = new SentinelRegistry()
+    reg.register('plain', 'real-plain', ['api.x.com'])
+    const jwt = mintFakeJwt('u')
+    reg.registerWithSentinel('jwtcred', jwt, REAL_JWT, ['api.x.com'])
+
+    // Prune away the prefixed entry: only the non-prefixed JWT sentinel is
+    // left, so the recompute must walk the remaining sentinels, find the
+    // unprefixed one and keep allSentinelsPrefixed false…
+    reg.prune(name => name === 'jwtcred')
+    expect(reg.size).toBe(1)
+
+    // …and the slow per-entry path still substitutes it correctly.
+    const headers = { authorization: `Bearer ${jwt}` }
+    reg.substituteInHeaders(headers, 'api.x.com', eq)
+    expect(headers.authorization).toBe(`Bearer ${REAL_JWT}`)
+  })
+
+  test('recompute keeps the fast path when only prefixed sentinels remain', () => {
+    const reg = new SentinelRegistry()
+    const jwt = mintFakeJwt('u')
+    reg.registerWithSentinel('jwtcred', jwt, REAL_JWT, ['api.x.com'])
+    const plain = reg.register('plain', 'real-plain', ['api.x.com'])
+
+    // Prune away the unprefixed entry: the recompute walks the remaining
+    // sentinels, finds none unprefixed, and the fast path stays enabled.
+    reg.prune(name => name === 'plain')
+    expect(reg.size).toBe(1)
+
+    const headers = { authorization: `Bearer ${plain}` }
+    reg.substituteInHeaders(headers, 'api.x.com', eq)
+    expect(headers.authorization).toBe('Bearer real-plain')
+  })
+})

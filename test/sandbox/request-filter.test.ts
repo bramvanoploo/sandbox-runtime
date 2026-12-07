@@ -69,7 +69,7 @@ describe('network.filterRequest', () => {
     const proxy = createHttpProxyServer({
       filter: () => true,
       mitmCA: ca,
-      filterRequest,
+      getFilterRequest: () => filterRequest,
       tlsTerminateUpstreamCA: CA_PEM,
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', () => r()))
@@ -350,7 +350,7 @@ describe('network.filterRequest', () => {
         filter: () => true,
         mitmCA: ca,
         tlsTerminateUpstreamCA: CA_PEM,
-        filterRequest: async req => {
+        getFilterRequest: () => async req => {
           // Ensure trailing dot on host is stripped before filter sees req.url
           expect(new URL(req.url).hostname).not.toMatch(/\.$/)
           return { action: 'allow' }
@@ -478,6 +478,10 @@ async function curl(
 ): Promise<CurlResult> {
   const args = [
     '-sS',
+    // Dev machines (and CI shards) may export no_proxy=127.0.0.1,localhost,
+    // which would make curl bypass the proxy under test entirely.
+    '--noproxy',
+    '',
     '--proxy',
     `http://127.0.0.1:${proxyPort}`,
     '--cacert',

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { X509Certificate } from 'node:crypto'
 import { createSecureContext } from 'node:tls'
 import forge from 'node-forge'
-import { createMitmCA, disposeMitmCA } from '../../src/sandbox/mitm-ca.js'
+import { createMitmCA, disposeMitmCASync } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert, secureContextFor } from '../../src/sandbox/mitm-leaf.js'
 import { whichSync } from '../../src/utils/which.js'
 
@@ -57,7 +57,7 @@ describe('mitm-leaf: mintLeafCert', () => {
       const caSki = c.cert.generateSubjectKeyIdentifier().toHex()
       expect(forge.util.bytesToHex(aki.value)).toMatch(new RegExp(`${caSki}$`))
     }
-    await disposeMitmCA(ephemeral)
+    disposeMitmCASync(ephemeral)
   })
 
   test('carries a cRLDistributionPoints URI when ca.crlUrl is set (Schannel revocation)', async () => {
@@ -89,7 +89,7 @@ describe('mitm-leaf: mintLeafCert', () => {
       // GeneralName IA5String inside it.
       expect(cdp.value).toContain('http://127.0.0.1:60080/srt.crl')
     } finally {
-      await disposeMitmCA(withUrl)
+      disposeMitmCASync(withUrl)
     }
   })
 
@@ -182,7 +182,7 @@ describe('mitm-leaf: mintLeafCert', () => {
         }
       } finally {
         rmSync(dir, { recursive: true, force: true })
-        await disposeMitmCA(ephemeral)
+        disposeMitmCASync(ephemeral)
       }
     },
   )

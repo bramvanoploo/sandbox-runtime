@@ -70,6 +70,14 @@ describe('verifyJwt', () => {
       verifyJwt(`${b64u('{"alg":"HS256"}')}.${b64u('not json')}.c2ln`),
     ).toBe(false)
   })
+
+  test('a candidate with invalid base64url characters fails', () => {
+    // Space and '!' are outside the base64url charset — rejected before any
+    // decoding attempt, for any of the three segments.
+    expect(verifyJwt('a b.c.d')).toBe(false)
+    expect(verifyJwt('aa!.bb.cc')).toBe(false)
+    expect(verifyJwt('eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2ln!')).toBe(false)
+  })
 })
 
 describe('mintFakeJwt', () => {

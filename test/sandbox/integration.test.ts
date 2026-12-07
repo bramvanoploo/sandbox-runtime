@@ -128,9 +128,13 @@ describe.if(isLinux)('Sandbox Integration Tests', () => {
 
     describe('Unix Socket Restrictions', () => {
       it('should block Unix socket connections with seccomp', async () => {
-        // Wrap command with sandbox
+        // nc/netcat is not guaranteed to exist (CI installs socat, not
+        // netcat), so attempt the connection with node — a hard dependency
+        // of the CI test job — instead.
         const command = await SandboxManager.wrapWithSandbox(
-          `echo "Test message" | nc -U ${TEST_SOCKET_PATH}`,
+          `node -e "const s=require('net').connect({path:'${TEST_SOCKET_PATH}'});` +
+            `s.on('error',e=>{console.error(e.message);process.exit(1)});` +
+            `s.on('connect',()=>{process.exit(2)})"`,
         )
 
         const result = await spawnAsync(command, {
@@ -139,12 +143,12 @@ describe.if(isLinux)('Sandbox Integration Tests', () => {
           timeout: 5000,
         })
 
-        // Should fail due to seccomp filter blocking socket creation
+        // The seccomp filter rejects socket(AF_UNIX, …) with EPERM; node
+        // surfaces that as "connect EPERM <path>". Some libuv builds phrase
+        // the same errno as "operation not permitted".
         const output = (result.stderr || result.stdout || '').toLowerCase()
-        // Different netcat versions report the error differently
         const hasExpectedError =
-          output.includes('operation not permitted') ||
-          output.includes('create unix socket failed')
+          output.includes('eperm') || output.includes('operation not permitted')
         expect(hasExpectedError).toBe(true)
         expect(result.status).not.toBe(0)
       })
@@ -1301,7 +1305,7 @@ describe.if(isLinux)('Git over SSH through sandbox proxy', () => {
     // GIT_SSH_COMMAND is already set by the sandbox; these options stack on top.
     const command = await SandboxManager.wrapWithSandbox(
       'GIT_SSH_COMMAND="$GIT_SSH_COMMAND -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i /dev/null" ' +
-        'git ls-remote ssh://git@github.com/anthropic-experimental/sandbox-runtime.git HEAD 2>&1',
+        'git ls-remote ssh://git@github.com/bramvanoploo/sandbox-runtime.git HEAD 2>&1',
     )
 
     const result = await spawnAsync(command, {
@@ -1338,7 +1342,7 @@ describe.if(isLinux)('Git over SSH through sandbox proxy', () => {
 
     const command = await SandboxManager.wrapWithSandbox(
       `GIT_SSH_COMMAND="$GIT_SSH_COMMAND -F ${sshConfigPath} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentitiesOnly=yes -i /dev/null" ` +
-        'git ls-remote ssh://git@github.com/anthropic-experimental/sandbox-runtime.git HEAD 2>&1',
+        'git ls-remote ssh://git@github.com/bramvanoploo/sandbox-runtime.git HEAD 2>&1',
     )
 
     const result = await spawnAsync(command, {

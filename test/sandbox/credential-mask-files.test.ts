@@ -1,5 +1,6 @@
 import { describe, test, expect, beforeAll, afterAll, spyOn } from 'bun:test'
 import { spawn, spawnSync } from 'node:child_process'
+import * as fs from 'node:fs'
 import {
   existsSync,
   lstatSync,
@@ -113,6 +114,24 @@ describe('MaskedFileStore', () => {
     expect(existsSync(dir)).toBe(false)
     expect(store.dirPath).toBeUndefined()
     store.dispose() // no-op, no throw
+  })
+
+  test('dispose swallows rmSync failures (best-effort cleanup)', () => {
+    const store = new MaskedFileStore()
+    store.write('k', 'x')
+    const dir = store.dirPath!
+    const rmSpy = spyOn(fs, 'rmSync').mockImplementation((() => {
+      throw new Error('boom')
+    }) as never)
+    try {
+      // Host-side cleanup failed — dispose must not propagate it.
+      expect(() => store.dispose()).not.toThrow()
+    } finally {
+      rmSpy.mockRestore()
+    }
+    // State is still reset, so a later dispose is a no-op.
+    expect(store.dirPath).toBeUndefined()
+    rmSync(dir, { recursive: true, force: true }) // clean up the leaked dir
   })
 })
 
@@ -338,6 +357,28 @@ describe('buildMaskedFileBinds', () => {
     expect(fakeContent).not.toContain(TOKEN_CONTENT)
     // The registry maps that sentinel back to the real file content.
     expect(reg.lookupReal(fakeContent)).toBe(TOKEN_CONTENT)
+    store.dispose()
+  })
+
+  test('whole-file mask of a newline-only file registers the raw content', () => {
+    // A file whose entire content is line endings has an empty body after
+    // the trailing-newline split: there is nothing to sentinel-ize, so the
+    // whole content (newlines included) becomes the registered real value.
+    const file = join(FIXTURE_DIR, 'empty-lines')
+    writeFileSync(file, '\n\n')
+    const reg = new SentinelRegistry()
+    const store = new MaskedFileStore()
+    const { binds } = buildMaskedFileBinds(
+      [{ path: file, mode: 'mask' }],
+      [],
+      reg,
+      store,
+    )
+    expect(binds).toHaveLength(1)
+    expect(binds[0]!.realPath).toBe(realpathSync(file))
+    const fakeContent = readFileSync(binds[0]!.fakePath, 'utf8')
+    expect(fakeContent.startsWith(SENTINEL_PREFIX)).toBe(true)
+    expect(reg.lookupReal(fakeContent)).toBe('\n\n')
     store.dispose()
   })
 
@@ -1569,6 +1610,10 @@ describe.if(isLinux)('end-to-end file masking via SandboxManager', () => {
     const authToken = SandboxManager.getProxyAuthToken()!
     const args = [
       '-sS',
+      // Dev machines (and CI shards) may export no_proxy=127.0.0.1,localhost,
+      // which would make curl bypass the proxy under test entirely.
+      '--noproxy',
+      '',
       '--max-time',
       '10',
       '--proxy',
@@ -1727,6 +1772,10 @@ describe.if(isLinux)(
       const authToken = SandboxManager.getProxyAuthToken()!
       const args = [
         '-sS',
+        // Dev machines (and CI shards) may export no_proxy=127.0.0.1,localhost,
+        // which would make curl bypass the proxy under test entirely.
+        '--noproxy',
+        '',
         '--max-time',
         '10',
         '--proxy',
@@ -1881,6 +1930,10 @@ describe.if(isLinux)('end-to-end JWT decode masking via SandboxManager', () => {
     const authToken = SandboxManager.getProxyAuthToken()!
     const args = [
       '-sS',
+      // Dev machines (and CI shards) may export no_proxy=127.0.0.1,localhost,
+      // which would make curl bypass the proxy under test entirely.
+      '--noproxy',
+      '',
       '--max-time',
       '10',
       '--proxy',
@@ -2011,6 +2064,10 @@ describe.if(isLinux)('end-to-end maskClaims via SandboxManager', () => {
     const authToken = SandboxManager.getProxyAuthToken()!
     const args = [
       '-sS',
+      // Dev machines (and CI shards) may export no_proxy=127.0.0.1,localhost,
+      // which would make curl bypass the proxy under test entirely.
+      '--noproxy',
+      '',
       '--max-time',
       '10',
       '--proxy',

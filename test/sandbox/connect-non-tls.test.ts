@@ -2,7 +2,7 @@ import { connect, createServer, type Server, type Socket } from 'node:net'
 import { once } from 'node:events'
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
-import { createMitmCA, disposeMitmCA } from '../../src/sandbox/mitm-ca.js'
+import { createMitmCA, disposeMitmCASync } from '../../src/sandbox/mitm-ca.js'
 import { looksLikeClientHello } from '../../src/sandbox/tls-terminate-proxy.js'
 
 /**
@@ -127,7 +127,7 @@ describe('CONNECT carrying non-TLS bytes with mitmCA configured', () => {
       expect(r.buf).toContain('SSH-2.0-FakeUpstream')
       expect(r.upstreamSaw).toContain('SSH-2.0-OpenSSH')
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 
@@ -158,7 +158,7 @@ describe('CONNECT carrying non-TLS bytes with mitmCA configured', () => {
       expect(filterCalled).toBe(true)
       expect(buf).toContain('403 Forbidden')
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 })

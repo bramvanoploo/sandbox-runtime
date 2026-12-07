@@ -586,6 +586,10 @@ describe('SandboxManager.updateConfig integration (wrapWithSandbox)', () => {
             '-',
             '-w',
             ' %{http_code}',
+            // Dev machines (and CI shards) may export no_proxy=127.0.0.1,localhost,
+            // which would make curl bypass the proxy under test entirely.
+            '--noproxy',
+            '',
             '--proxy',
             `http://srt:${token}@127.0.0.1:${proxyPort}`,
             `http://localhost:${upPort}/test`,

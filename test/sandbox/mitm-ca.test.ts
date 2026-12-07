@@ -1,5 +1,14 @@
-import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
+import {
+  describe,
+  test,
+  expect,
+  beforeAll,
+  afterAll,
+  afterEach,
+  spyOn,
+} from 'bun:test'
 import { spawnSync } from 'node:child_process'
+import * as fs from 'node:fs'
 import {
   existsSync,
   mkdtempSync,
@@ -12,8 +21,9 @@ import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import forge from 'node-forge'
 import {
+  caSubjectKeyId,
   createMitmCA,
-  disposeMitmCA,
+  disposeMitmCASync,
   signCertificateNative,
 } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
@@ -87,6 +97,35 @@ describe('mitm-ca: createMitmCA', () => {
       createMitmCA({ caCertPath: keyPath, caKeyPath: certPath }),
     ).toThrow(/is not a PEM CERTIFICATE/)
   })
+
+  test('throws "failed to parse CA" when the cert PEM body is corrupt', () => {
+    // The PEM header matches the CERTIFICATE regex, but the body is not
+    // valid base64 — forge throws inside the parse try/catch.
+    const corruptCert = join(scratch, 'corrupt-cert.crt')
+    writeFileSync(
+      corruptCert,
+      '-----BEGIN CERTIFICATE-----\n!!!not base64 at all!!!\n-----END CERTIFICATE-----\n',
+    )
+    expect(() =>
+      createMitmCA({ caCertPath: corruptCert, caKeyPath: keyPath }),
+    ).toThrow(/failed to parse CA from/)
+  })
+
+  test('throws "must be RSA" when the parsed key is not an RSA private key', () => {
+    // node-forge only parses RSA keys, so the non-RSA guard is unreachable
+    // with a real key file on disk — stub the parser to return a key object
+    // without the RSA `n`/`d` components.
+    const pemSpy = spyOn(forge.pki, 'privateKeyFromPem').mockReturnValue(
+      {} as never,
+    )
+    try {
+      expect(() =>
+        createMitmCA({ caCertPath: certPath, caKeyPath: keyPath }),
+      ).toThrow(/must be RSA/)
+    } finally {
+      pemSpy.mockRestore()
+    }
+  })
 })
 
 describe('mitm-ca: ephemeral generation', () => {
@@ -106,20 +145,20 @@ describe('mitm-ca: ephemeral generation', () => {
       const leaf = mintLeafCert(ca, 'example.com')
       expect(leaf.certPem).toContain('-----BEGIN CERTIFICATE-----')
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 
-  test('disposeMitmCA removes the temp dir for ephemeral, no-ops for user CA', async () => {
+  test('disposeMitmCASync removes the temp dir for ephemeral, no-ops for user CA', async () => {
     const eph = createMitmCA({})
     const dir = dirname(eph.certPath)
     expect(existsSync(dir)).toBe(true)
-    await disposeMitmCA(eph)
+    disposeMitmCASync(eph)
     expect(existsSync(dir)).toBe(false)
 
     const user = createMitmCA({ caCertPath: certPath, caKeyPath: keyPath })
     expect(user.ephemeral).toBe(false)
-    await disposeMitmCA(user) // must not delete the fixture
+    disposeMitmCASync(user) // must not delete the fixture
     expect(existsSync(certPath)).toBe(true)
   })
 
@@ -135,16 +174,16 @@ describe('mitm-ca: ephemeral generation', () => {
       const certCount = bundle.match(/-----BEGIN CERTIFICATE-----/g)!.length
       expect(certCount).toBeGreaterThan(1)
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 
-  test('disposeMitmCA removes the trust-bundle dir of a user-supplied CA', async () => {
+  test('disposeMitmCASync removes the trust-bundle dir of a user-supplied CA', async () => {
     const user = createMitmCA({ caCertPath: certPath, caKeyPath: keyPath })
     const bundleDir = dirname(user.trustBundlePath)
     expect(bundleDir).not.toBe(dirname(certPath))
     expect(existsSync(user.trustBundlePath)).toBe(true)
-    await disposeMitmCA(user)
+    disposeMitmCASync(user)
     expect(existsSync(bundleDir)).toBe(false)
     expect(existsSync(certPath)).toBe(true) // fixture untouched
   })
@@ -182,7 +221,7 @@ describe('mitm-ca: ephemeral generation', () => {
       // And node-forge's own verifier accepts the native-signed cert.
       expect(ref.verify(ca.cert)).toBe(true)
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 
@@ -206,7 +245,7 @@ describe('mitm-ca: generateEmptyCrl', () => {
     ca = createMitmCA({})
   })
   afterAll(async () => {
-    await disposeMitmCA(ca)
+    disposeMitmCASync(ca)
   })
 
   test('createMitmCA populates crlDer on both load paths', async () => {
@@ -217,7 +256,7 @@ describe('mitm-ca: generateEmptyCrl', () => {
         expect(c.crlDer.length).toBeGreaterThan(0)
       }
     } finally {
-      await disposeMitmCA(user)
+      disposeMitmCASync(user)
     }
   })
 
@@ -303,7 +342,7 @@ describe('mitm-ca: extraCaCertPaths', () => {
       expect(bundle.startsWith(ca.certPem.trim())).toBe(true)
       expect(bundle).toContain(certPem.trim())
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 
@@ -320,7 +359,7 @@ describe('mitm-ca: extraCaCertPaths', () => {
       const occurrences = bundle.split(certPem.trim()).length - 1
       expect(occurrences).toBe(2)
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 
@@ -333,7 +372,7 @@ describe('mitm-ca: extraCaCertPaths', () => {
       // The missing path is skipped; later entries are still appended.
       expect(bundle).toContain(certPem.trim())
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 
@@ -344,7 +383,7 @@ describe('mitm-ca: extraCaCertPaths', () => {
         'PRIVATE KEY',
       )
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 
@@ -357,7 +396,7 @@ describe('mitm-ca: extraCaCertPaths', () => {
       expect(bundle).toContain(certPem.trim())
       expect(bundle).not.toContain('PRIVATE KEY')
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 
@@ -369,7 +408,89 @@ describe('mitm-ca: extraCaCertPaths', () => {
       expect(keyDir).not.toBe(bundleDir)
       expect(statSync(keyDir).mode & 0o777).toBe(0o700)
     } finally {
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
+    }
+  })
+})
+
+describe('mitm-ca: caSubjectKeyId', () => {
+  test('falls back to generateSubjectKeyIdentifier for a cert without the SKI extension', () => {
+    // A v1-style user-supplied CA has no subjectKeyIdentifier extension; the
+    // loader must derive the RFC 5280 method-1 value from the public key.
+    const keys = forge.pki.rsa.generateKeyPair({ bits: 512 })
+    const cert = forge.pki.createCertificate()
+    cert.publicKey = keys.publicKey
+    cert.serialNumber = '01'
+    cert.validity.notBefore = new Date()
+    cert.validity.notAfter = new Date(Date.now() + 86400000)
+    cert.setSubject([{ name: 'commonName', value: 'bare-ca' }])
+    cert.setIssuer([{ name: 'commonName', value: 'bare-ca' }])
+    expect(cert.getExtension('subjectKeyIdentifier')).toBeNull()
+
+    const ski = caSubjectKeyId(cert)
+    expect(ski).toBe(cert.generateSubjectKeyIdentifier().getBytes())
+    expect(ski.length).toBe(20) // SHA-1 of the public key bit string
+  })
+})
+
+describe('mitm-ca: disposeMitmCASync', () => {
+  test('swallows rmSync failures (best-effort cleanup)', () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'srt-mitm-dispose-'))
+    afterAll(() => {
+      rmSync(scratch, { recursive: true, force: true })
+    })
+    const fake = {
+      trustBundlePath: join(scratch, 'bundle', 'trust-bundle.crt'),
+      certPath: join(scratch, 'cert', 'ca.crt'),
+      keyPath: join(scratch, 'key', 'ca.key'),
+      ephemeral: true,
+    } as never
+    const rmSpy = spyOn(fs, 'rmSync').mockImplementation((() => {
+      throw new Error('boom')
+    }) as never)
+    try {
+      expect(() => disposeMitmCASync(fake)).not.toThrow()
+    } finally {
+      rmSpy.mockRestore()
+    }
+  })
+})
+
+describe('mitm-ca: NODE_EXTRA_CA_CERTS in trust bundle', () => {
+  const saved = process.env.NODE_EXTRA_CA_CERTS
+  afterEach(() => {
+    if (saved === undefined) {
+      delete process.env.NODE_EXTRA_CA_CERTS
+    } else {
+      process.env.NODE_EXTRA_CA_CERTS = saved
+    }
+  })
+
+  test('a missing extra-CA file is skipped without failing', () => {
+    process.env.NODE_EXTRA_CA_CERTS = join(tmpdir(), 'srt-no-such-extra-ca.pem')
+    const ca = createMitmCA({})
+    try {
+      expect(existsSync(ca.trustBundlePath)).toBe(true)
+    } finally {
+      disposeMitmCASync(ca)
+    }
+  })
+
+  test('an existing extra-CA file is appended to the bundle', () => {
+    const scratch = mkdtempSync(join(tmpdir(), 'srt-mitm-extra-'))
+    const extraCert = join(scratch, 'extra-ca.pem')
+    writeFileSync(extraCert, certPem)
+    process.env.NODE_EXTRA_CA_CERTS = extraCert
+
+    const ca = createMitmCA({})
+    try {
+      const bundle = readFileSync(ca.trustBundlePath, 'utf8')
+      // The MITM CA is a fresh ephemeral one; the fixture cert only appears
+      // via the NODE_EXTRA_CA_CERTS leg.
+      expect(bundle).toContain(certPem.trim())
+    } finally {
+      disposeMitmCASync(ca)
+      rmSync(scratch, { recursive: true, force: true })
     }
   })
 })

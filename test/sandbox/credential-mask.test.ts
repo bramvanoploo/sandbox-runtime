@@ -14,7 +14,7 @@ import {
 } from '../../src/sandbox/credential-sentinel.js'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
 import { verifyJwt } from '../../src/sandbox/credential-decode.js'
-import { createMitmCA, disposeMitmCA } from '../../src/sandbox/mitm-ca.js'
+import { createMitmCA, disposeMitmCASync } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
@@ -227,7 +227,7 @@ describe('header injection through the TLS-terminating proxy', () => {
       tlsTerminateUpstreamCA: CA_PEM,
       // Per-sentinel host gating lives in the registry now; the closure
       // just forwards destHost.
-      mutateHeaders: (headers, destHost) =>
+      getMutateHeaders: () => (headers, destHost) =>
         reg.substituteInHeaders(headers, destHost, eq),
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', () => r()))
@@ -237,7 +237,7 @@ describe('header injection through the TLS-terminating proxy', () => {
   afterAll(async () => {
     await new Promise<void>(r => proxy.close(() => r()))
     await new Promise<void>(r => upstream.close(() => r()))
-    await disposeMitmCA(ca)
+    disposeMitmCASync(ca)
   })
 
   test('upstream receives the real value when the client sends the sentinel', async () => {
@@ -323,10 +323,10 @@ describe('header injection on the plain-HTTP path', () => {
     await new Promise<void>(r => upstream.close(() => r()))
   })
 
-  test('without mutateHeadersPlaintext the sentinel passes through unchanged', async () => {
+  test('without getMutateHeadersPlaintext the sentinel passes through unchanged', async () => {
     const proxy = createHttpProxyServer({
       filter: () => true,
-      mutateHeaders: mutate,
+      getMutateHeaders: () => mutate,
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', () => r()))
     const port = (proxy.address() as AddressInfo).port
@@ -343,10 +343,10 @@ describe('header injection on the plain-HTTP path', () => {
     }
   })
 
-  test('with mutateHeadersPlaintext the real value is substituted', async () => {
+  test('with getMutateHeadersPlaintext the real value is substituted', async () => {
     const proxy = createHttpProxyServer({
       filter: () => true,
-      mutateHeadersPlaintext: mutate,
+      getMutateHeadersPlaintext: () => mutate,
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', () => r()))
     const port = (proxy.address() as AddressInfo).port
@@ -1376,6 +1376,10 @@ async function curlViaProxy(
   const auth = opts.proxyAuth ? `${opts.proxyAuth}@` : ''
   const args = [
     '-sS',
+    // Dev machines (and CI shards) may export no_proxy=127.0.0.1,localhost,
+    // which would make curl bypass the proxy under test entirely.
+    '--noproxy',
+    '',
     '--proxy',
     `http://${auth}127.0.0.1:${proxyPort}`,
     '--max-time',

@@ -13,7 +13,7 @@ import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
 import { normalizePathForSandbox } from '../../src/sandbox/sandbox-utils.js'
-import { loadConfig } from '../../src/utils/config-loader.js'
+import { loadConfigWithStatus } from '../../src/utils/config-loader.js'
 import { isLinux, isMacOS, isSupportedPlatform } from '../helpers/platform.js'
 
 /**
@@ -177,7 +177,7 @@ describe('macOS env -u preamble generation', () => {
 })
 
 /**
- * Drive the same pipeline the CLI uses on macOS — settings file → loadConfig →
+ * Drive the same pipeline the CLI uses on macOS — settings file → loadConfigWithStatus →
  * SandboxManager.initialize → wrapWithSandbox — with process.platform forced
  * to 'darwin' so the macOS branch is exercised on Linux CI too. Asserts the
  * credential restrictions actually reach the final wrapped command.
@@ -215,10 +215,11 @@ describe.if(isSupportedPlatform)(
       platformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform')
       Object.defineProperty(process, 'platform', { value: 'darwin' })
 
-      const config = loadConfig(SETTINGS_FILE)
-      if (!config) {
+      const loaded = loadConfigWithStatus(SETTINGS_FILE)
+      if (loaded.status !== 'ok') {
         throw new Error(`Settings file failed to load: ${SETTINGS_FILE}`)
       }
+      const config = loaded.config
       await SandboxManager.reset()
       await SandboxManager.initialize(config)
     })
@@ -314,10 +315,11 @@ describe.if(isMacOS)('credential deny on macOS (sandbox-exec)', () => {
       }),
     )
 
-    const config = loadConfig(SETTINGS_FILE)
-    if (!config) {
+    const loaded = loadConfigWithStatus(SETTINGS_FILE)
+    if (loaded.status !== 'ok') {
       throw new Error(`Settings file failed to load: ${SETTINGS_FILE}`)
     }
+    const config = loaded.config
     await SandboxManager.reset()
     await SandboxManager.initialize(config)
   })

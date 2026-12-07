@@ -60,4 +60,28 @@ describe('listenInRange', () => {
       server.close()
     }
   })
+
+  test('rejects with a synthetic error when "error" fires without an Error', async () => {
+    // A fake server lets us drive the error callback directly with `undefined`,
+    // which a real net.Server never does. That exercises the `err ?? new
+    // Error('listen error')` fallback on the non-EADDRINUSE reject path.
+    let errorCb: ((e?: Error) => void) | undefined
+    const fakeServer = {
+      once(ev: 'error' | 'listening', cb: (e?: Error) => void): void {
+        if (ev === 'error') errorCb = cb
+      },
+      removeListener(): void {},
+    }
+    const pending = listenInRange(
+      fakeServer,
+      () => {},
+      [50000, 50001],
+      new Set(),
+    )
+    // Fire BEFORE building the matcher: bun's `.rejects` blocks synchronously
+    // until the promise settles, so a trigger scheduled after it would deadlock.
+    errorCb?.(undefined)
+    // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+    await expect(pending).rejects.toThrow('listen error')
+  })
 })

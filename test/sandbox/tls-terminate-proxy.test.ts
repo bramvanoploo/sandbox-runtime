@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import forge from 'node-forge'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
-import { createMitmCA, disposeMitmCA } from '../../src/sandbox/mitm-ca.js'
+import { createMitmCA, disposeMitmCASync } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
 
 // Committed test-only CA — see test/fixtures/tls-terminate/README.md.
@@ -126,7 +126,7 @@ describe('tls-terminate-proxy: end-to-end through createHttpProxyServer', () => 
     const seen: string[] = []
     const p = createHttpProxyServer({
       filter: () => true,
-      filterRequest: async r => {
+      getFilterRequest: () => async r => {
         seen.push(r.url)
         return { action: 'allow' }
       },
@@ -248,7 +248,7 @@ describe('tls-terminate-proxy: end-to-end with ephemeral CA', () => {
     } finally {
       await new Promise<void>(r => proxy.close(() => r()))
       await new Promise<void>(r => upstream.close(() => r()))
-      await disposeMitmCA(ca)
+      disposeMitmCASync(ca)
     }
   })
 })
@@ -317,7 +317,7 @@ describe('tls-terminate-proxy: per-host termination opt-out (mTLS upstream)', ()
 
   afterAll(async () => {
     await new Promise<void>(r => upstream.close(() => r()))
-    await disposeMitmCA(proxyCA)
+    disposeMitmCASync(proxyCA)
     rmSync(tmpDir, { recursive: true, force: true })
   })
 
@@ -482,7 +482,7 @@ describe('tls-terminate-proxy: extraCaCertPaths lets the client verify an exclud
 
   afterAll(async () => {
     await new Promise<void>(r => upstream.close(() => r()))
-    await disposeMitmCA(realCA)
+    disposeMitmCASync(realCA)
   })
 
   const url = () => `https://127.0.0.1:${upstreamPort}/extra-ca`
@@ -510,7 +510,7 @@ describe('tls-terminate-proxy: extraCaCertPaths lets the client verify an exclud
       expect(r.stderr).toMatch(/certificate|issuer/i)
     } finally {
       await new Promise<void>(r => proxy.close(() => r()))
-      await disposeMitmCA(mitmCA)
+      disposeMitmCASync(mitmCA)
     }
   })
 
@@ -535,7 +535,7 @@ describe('tls-terminate-proxy: extraCaCertPaths lets the client verify an exclud
       expect(r.stderr).not.toMatch(/sandbox-runtime ephemeral CA/)
     } finally {
       await new Promise<void>(r => proxy.close(() => r()))
-      await disposeMitmCA(mitmCA)
+      disposeMitmCASync(mitmCA)
     }
   })
 
@@ -558,7 +558,7 @@ describe('tls-terminate-proxy: extraCaCertPaths lets the client verify an exclud
       expect(r.stderr).toMatch(/sandbox-runtime ephemeral CA/)
     } finally {
       await new Promise<void>(r => proxy.close(() => r()))
-      await disposeMitmCA(mitmCA)
+      disposeMitmCASync(mitmCA)
     }
   })
 })
@@ -623,6 +623,10 @@ async function curlViaProxy(
 ): Promise<CurlResult> {
   const args = [
     '-sS',
+    // Dev machines (and CI shards) may export no_proxy=127.0.0.1,localhost,
+    // which would make curl bypass the proxy under test entirely.
+    '--noproxy',
+    '',
     '-v', // TLS issuer line goes to stderr
     '--proxy',
     `http://127.0.0.1:${proxyPort}`,

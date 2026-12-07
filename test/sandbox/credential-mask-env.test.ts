@@ -315,6 +315,51 @@ describe('buildMaskedEnvVars', () => {
         ),
       ).toThrow(/verify as a JWT/)
     })
+
+    test('decode "jwt" + extract no-match names the JWT path in the error', () => {
+      const reg = new SentinelRegistry()
+      expect(() =>
+        buildMaskedEnvVars(
+          [
+            {
+              name: 'TOK',
+              mode: 'mask',
+              decode: 'jwt',
+              extract: 'nope=(\\S+)',
+              onExtractNoMatch: 'error',
+            },
+          ],
+          [],
+          reg,
+          { TOK: 'plain-value-with-no-jwt' },
+        ),
+      ).toThrow(
+        'decode "jwt" with extract "nope=(\\S+)" that matched no verified JWT',
+      )
+    })
+
+    test('decode "jwt" + extract no-match lists maskClaims in the error', () => {
+      const reg = new SentinelRegistry()
+      expect(() =>
+        buildMaskedEnvVars(
+          [
+            {
+              name: 'TOK',
+              mode: 'mask',
+              decode: 'jwt',
+              extract: 'nope=(\\S+)',
+              maskClaims: ['sub'],
+              onExtractNoMatch: 'error',
+            },
+          ],
+          [],
+          reg,
+          { TOK: 'plain-value-with-no-jwt' },
+        ),
+      ).toThrow(
+        'matched no verified JWT with maskable claims (maskClaims: ["sub"])',
+      )
+    })
   })
 })
 
@@ -575,6 +620,10 @@ describe.if(isLinux)(
       const authToken = SandboxManager.getProxyAuthToken()!
       const args = [
         '-sS',
+        // Dev machines (and CI shards) may export no_proxy=127.0.0.1,localhost,
+        // which would make curl bypass the proxy under test entirely.
+        '--noproxy',
+        '',
         '--max-time',
         '10',
         '--proxy',
