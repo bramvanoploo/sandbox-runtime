@@ -76,15 +76,20 @@ const binaryPathSchema = z
  * Schema for MITM proxy configuration
  * Allows routing specific domains through an upstream MITM proxy via Unix socket
  */
-const MitmProxyConfigSchema = z.object({
-  socketPath: z.string().min(1).describe('Unix socket path to the MITM proxy'),
-  domains: z
-    .array(domainPatternSchema)
-    .min(1)
-    .describe(
-      'Domains to route through the MITM proxy (e.g., ["api.example.com", "*.internal.org"])',
-    ),
-})
+const MitmProxyConfigSchema = z
+  .object({
+    socketPath: z
+      .string()
+      .min(1)
+      .describe('Unix socket path to the MITM proxy'),
+    domains: z
+      .array(domainPatternSchema)
+      .min(1)
+      .describe(
+        'Domains to route through the MITM proxy (e.g., ["api.example.com", "*.internal.org"])',
+      ),
+  })
+  .strict()
 
 /**
  * Schema for upstream/parent HTTP proxy configuration.
@@ -98,23 +103,25 @@ const httpProxyUrlSchema = z
     message: 'Parent proxy URL must use http:// or https:// scheme',
   })
 
-const ParentProxyConfigSchema = z.object({
-  http: httpProxyUrlSchema
-    .optional()
-    .describe('Upstream proxy URL for plain HTTP traffic'),
-  https: httpProxyUrlSchema
-    .optional()
-    .describe(
-      'Upstream proxy URL for HTTPS/CONNECT traffic (falls back to http if unset)',
-    ),
-  noProxy: z
-    .string()
-    .optional()
-    .describe(
-      'Comma-separated NO_PROXY list (hostname suffixes and CIDR ranges). ' +
-        'Matching destinations connect directly instead of via the parent proxy.',
-    ),
-})
+const ParentProxyConfigSchema = z
+  .object({
+    http: httpProxyUrlSchema
+      .optional()
+      .describe('Upstream proxy URL for plain HTTP traffic'),
+    https: httpProxyUrlSchema
+      .optional()
+      .describe(
+        'Upstream proxy URL for HTTPS/CONNECT traffic (falls back to http if unset)',
+      ),
+    noProxy: z
+      .string()
+      .optional()
+      .describe(
+        'Comma-separated NO_PROXY list (hostname suffixes and CIDR ranges). ' +
+          'Matching destinations connect directly instead of via the parent proxy.',
+      ),
+  })
+  .strict()
 
 /**
  * Schema for the access mode of a declared credential source.
@@ -241,122 +248,124 @@ const extractPatternSchema = z.string().superRefine((val, ctx) => {
  * `extract`/`decode`) currently degrades to `mode: "deny"` (the file is
  * unreadable inside the sandbox).
  */
-export const CredentialFileConfigSchema = z.object({
-  path: filesystemPathSchema.describe(
-    'Path to a credential file or directory. Supports the same path forms as ' +
-      'filesystem.denyRead (absolute paths and ~ expansion).',
-  ),
-  mode: credentialModeSchema.describe('Access mode for this path'),
-  extract: extractPatternSchema
-    .optional()
-    .describe(
-      'Optional regex for structured masking. Applied globally; capture ' +
-        'group 1 of each match is masked, the rest of the file is preserved. ' +
-        'If the pattern matches nothing, behaviour is governed by ' +
-        'onExtractNoMatch (default "warn"). Only meaningful when mode is ' +
-        '"mask"; accepted but ignored for "deny".',
+export const CredentialFileConfigSchema = z
+  .object({
+    path: filesystemPathSchema.describe(
+      'Path to a credential file or directory. Supports the same path forms as ' +
+        'filesystem.denyRead (absolute paths and ~ expansion).',
     ),
-  /**
-   * What to do when `extract` matches nothing in the file at runtime —
-   * or, with `decode`, when no candidate survives verification.
-   *
-   * - `"warn"` (default): emit a stderr warning and leave the file
-   *   readable as-is inside the sandbox (fail-open). A non-matching
-   *   pattern is treated as a config error to surface and fix, not a
-   *   reason to break a tool that needs the file when the credential is
-   *   legitimately absent.
-   * - `"deny"`: degrade the entry to `mode: "deny"` so the file is
-   *   unreadable inside the sandbox (fail-closed). The operator declared
-   *   this file as containing a credential; if the regex cannot find it,
-   *   block access rather than expose it.
-   * - `"error"`: throw at wrap time so nothing runs until the operator
-   *   fixes the config.
-   *
-   * Only meaningful when `mode` is `"mask"` and `extract` or `decode` is
-   * set; accepted but ignored otherwise.
-   */
-  onExtractNoMatch: z
-    .enum(['warn', 'deny', 'error'])
-    .optional()
-    .describe(
-      'What to do when extract matches nothing (or, with decode, no ' +
-        'candidate verifies): "warn" (default — stderr warning, file left ' +
-        'readable), "deny" (degrade to mode "deny" — file unreadable), or ' +
-        '"error" (throw at wrap time). Only meaningful with mode "mask" ' +
-        'and extract or decode set.',
-    ),
-  decode: z
-    .enum(['jwt'])
-    .optional()
-    .describe(
-      'Optional encoded-credential format. "jwt": decodes recognized JWTs ' +
-        'so masking can target fields inside them (see maskClaims). ' +
-        'Candidates are located with a built-in JWT regex (or the explicit ' +
-        'extract pattern, if set) and verified to actually be JWTs before ' +
-        'masking. Without maskClaims, the whole decoded value is treated ' +
-        'as the credential and replaced with a structurally valid fake ' +
-        'JWT, so client-side token parsing keeps working. If no candidate ' +
-        'verifies, behaviour is governed by onExtractNoMatch (default ' +
-        '"warn"). Only meaningful when mode is "mask"; accepted but ' +
-        'ignored for "deny".',
-    ),
-  /**
-   * Names of top-level payload claims to mask inside each decoded value —
-   * the claim-level counterpart of `extract`: where `extract` opens plain
-   * text to mask a span inside it, `decode` + `maskClaims` opens the
-   * encoding to mask a field inside the decoded payload.
-   *
-   * For each verified JWT candidate, every named claim present with a
-   * string value is replaced by its own sentinel and the token is rebuilt
-   * around the modified payload (original header, filler signature). All
-   * other claims are preserved verbatim, so a tool that decodes the token
-   * and reads a non-secret claim (issuer, audience, user id) keeps
-   * working while the secret claim is protected. A named claim that is
-   * absent or non-string in a given token is skipped. If no named claim
-   * matches in any verified token, behaviour is governed by
-   * `onExtractNoMatch` — same as no candidate verifying.
-   *
-   * Requires `decode` (there is no payload to look inside otherwise); an
-   * explicitly empty list is rejected — see the superRefine below.
-   */
-  maskClaims: z
-    .array(z.string().min(1))
-    .optional()
-    .describe(
-      'Names of top-level payload claims to mask inside each decoded ' +
-        'value, instead of replacing the whole token. Each named claim ' +
-        'present with a string value gets its own sentinel; all other ' +
-        'claims are preserved so claim-reading clients keep working. ' +
-        'Requires decode. If no named claim matches in any verified ' +
-        'token, behaviour is governed by onExtractNoMatch (default ' +
-        '"warn"). Only meaningful when mode is "mask"; accepted but ' +
-        'ignored for "deny".',
-    ),
-  maskDuplicates: z
-    .boolean()
-    .optional()
-    .describe(
-      'If true, verbatim occurrences of each captured credential value ' +
-        'outside the regex-matched spans are also replaced with the ' +
-        'corresponding sentinel — for a secret repeated where the regex ' +
-        'does not reach (e.g. in a comment). Matches raw substrings: short ' +
-        'or common credential values may corrupt unrelated content, so ' +
-        'this is intended for long, high-entropy secrets. With decode, ' +
-        'only values that passed verification are scanned; duplicates ' +
-        "reuse the verified value's fake without re-verification. " +
-        'Defaults to false. Only meaningful with mode "mask" and extract ' +
-        'or decode set; accepted but ignored otherwise.',
-    ),
-  injectHosts: z
-    .array(domainPatternSchema)
-    .optional()
-    .describe(
-      'Optional narrowing of where the proxy substitutes this credential. ' +
-        'If unset, defaults to network.allowedDomains — the credential is ' +
-        'injected at every reachable host. Only meaningful when mode is ' +
-        '"mask"; accepted but ignored for "deny".',
-    ),
-})
+    mode: credentialModeSchema.describe('Access mode for this path'),
+    extract: extractPatternSchema
+      .optional()
+      .describe(
+        'Optional regex for structured masking. Applied globally; capture ' +
+          'group 1 of each match is masked, the rest of the file is preserved. ' +
+          'If the pattern matches nothing, behaviour is governed by ' +
+          'onExtractNoMatch (default "warn"). Only meaningful when mode is ' +
+          '"mask"; accepted but ignored for "deny".',
+      ),
+    /**
+     * What to do when `extract` matches nothing in the file at runtime —
+     * or, with `decode`, when no candidate survives verification.
+     *
+     * - `"warn"` (default): emit a stderr warning and leave the file
+     *   readable as-is inside the sandbox (fail-open). A non-matching
+     *   pattern is treated as a config error to surface and fix, not a
+     *   reason to break a tool that needs the file when the credential is
+     *   legitimately absent.
+     * - `"deny"`: degrade the entry to `mode: "deny"` so the file is
+     *   unreadable inside the sandbox (fail-closed). The operator declared
+     *   this file as containing a credential; if the regex cannot find it,
+     *   block access rather than expose it.
+     * - `"error"`: throw at wrap time so nothing runs until the operator
+     *   fixes the config.
+     *
+     * Only meaningful when `mode` is `"mask"` and `extract` or `decode` is
+     * set; accepted but ignored otherwise.
+     */
+    onExtractNoMatch: z
+      .enum(['warn', 'deny', 'error'])
+      .optional()
+      .describe(
+        'What to do when extract matches nothing (or, with decode, no ' +
+          'candidate verifies): "warn" (default — stderr warning, file left ' +
+          'readable), "deny" (degrade to mode "deny" — file unreadable), or ' +
+          '"error" (throw at wrap time). Only meaningful with mode "mask" ' +
+          'and extract or decode set.',
+      ),
+    decode: z
+      .enum(['jwt'])
+      .optional()
+      .describe(
+        'Optional encoded-credential format. "jwt": decodes recognized JWTs ' +
+          'so masking can target fields inside them (see maskClaims). ' +
+          'Candidates are located with a built-in JWT regex (or the explicit ' +
+          'extract pattern, if set) and verified to actually be JWTs before ' +
+          'masking. Without maskClaims, the whole decoded value is treated ' +
+          'as the credential and replaced with a structurally valid fake ' +
+          'JWT, so client-side token parsing keeps working. If no candidate ' +
+          'verifies, behaviour is governed by onExtractNoMatch (default ' +
+          '"warn"). Only meaningful when mode is "mask"; accepted but ' +
+          'ignored for "deny".',
+      ),
+    /**
+     * Names of top-level payload claims to mask inside each decoded value —
+     * the claim-level counterpart of `extract`: where `extract` opens plain
+     * text to mask a span inside it, `decode` + `maskClaims` opens the
+     * encoding to mask a field inside the decoded payload.
+     *
+     * For each verified JWT candidate, every named claim present with a
+     * string value is replaced by its own sentinel and the token is rebuilt
+     * around the modified payload (original header, filler signature). All
+     * other claims are preserved verbatim, so a tool that decodes the token
+     * and reads a non-secret claim (issuer, audience, user id) keeps
+     * working while the secret claim is protected. A named claim that is
+     * absent or non-string in a given token is skipped. If no named claim
+     * matches in any verified token, behaviour is governed by
+     * `onExtractNoMatch` — same as no candidate verifying.
+     *
+     * Requires `decode` (there is no payload to look inside otherwise); an
+     * explicitly empty list is rejected — see the superRefine below.
+     */
+    maskClaims: z
+      .array(z.string().min(1))
+      .optional()
+      .describe(
+        'Names of top-level payload claims to mask inside each decoded ' +
+          'value, instead of replacing the whole token. Each named claim ' +
+          'present with a string value gets its own sentinel; all other ' +
+          'claims are preserved so claim-reading clients keep working. ' +
+          'Requires decode. If no named claim matches in any verified ' +
+          'token, behaviour is governed by onExtractNoMatch (default ' +
+          '"warn"). Only meaningful when mode is "mask"; accepted but ' +
+          'ignored for "deny".',
+      ),
+    maskDuplicates: z
+      .boolean()
+      .optional()
+      .describe(
+        'If true, verbatim occurrences of each captured credential value ' +
+          'outside the regex-matched spans are also replaced with the ' +
+          'corresponding sentinel — for a secret repeated where the regex ' +
+          'does not reach (e.g. in a comment). Matches raw substrings: short ' +
+          'or common credential values may corrupt unrelated content, so ' +
+          'this is intended for long, high-entropy secrets. With decode, ' +
+          'only values that passed verification are scanned; duplicates ' +
+          "reuse the verified value's fake without re-verification. " +
+          'Defaults to false. Only meaningful with mode "mask" and extract ' +
+          'or decode set; accepted but ignored otherwise.',
+      ),
+    injectHosts: z
+      .array(domainPatternSchema)
+      .optional()
+      .describe(
+        'Optional narrowing of where the proxy substitutes this credential. ' +
+          'If unset, defaults to network.allowedDomains — the credential is ' +
+          'injected at every reachable host. Only meaningful when mode is ' +
+          '"mask"; accepted but ignored for "deny".',
+      ),
+  })
+  .strict()
 
 /**
  * Schema for a single credential environment variable entry.
@@ -405,100 +414,102 @@ export const CredentialFileConfigSchema = z.object({
  * the entry currently fails open — the real value stays in the sandbox
  * environment and a loud stderr warning names the variable.
  */
-export const CredentialEnvVarConfigSchema = z.object({
-  name: envVarNameSchema.describe('Environment variable name'),
-  mode: credentialModeSchema.describe(
-    'Access mode for this environment variable',
-  ),
-  extract: extractPatternSchema
-    .optional()
-    .describe(
-      'Optional regex for structured masking. Applied globally; capture ' +
-        'group 1 of each match is masked, the rest of the value is ' +
-        'preserved. If the pattern matches nothing, behaviour is governed ' +
-        'by onExtractNoMatch (default "warn"). Only meaningful when mode ' +
-        'is "mask"; accepted but ignored for "deny".',
+export const CredentialEnvVarConfigSchema = z
+  .object({
+    name: envVarNameSchema.describe('Environment variable name'),
+    mode: credentialModeSchema.describe(
+      'Access mode for this environment variable',
     ),
-  /**
-   * What to do when `extract` matches nothing in the value at runtime.
-   *
-   * - `"warn"` (default): emit a stderr warning and let the variable pass
-   *   through unmasked inside the sandbox (fail-open). A non-matching
-   *   pattern is treated as a config error to surface and fix, not a
-   *   reason to break a tool that needs the variable when the credential
-   *   is legitimately absent from it.
-   * - `"deny"`: unset the variable inside the sandbox (fail-closed) — the
-   *   env analog of degrading a file to `mode: "deny"`. The operator
-   *   declared this variable as containing a credential; if the regex
-   *   cannot find it, withhold the value rather than expose it.
-   * - `"error"`: throw at wrap time so nothing runs until the operator
-   *   fixes the regex.
-   *
-   * Only meaningful when `mode` is `"mask"` and `extract` is set;
-   * accepted but ignored otherwise.
-   */
-  onExtractNoMatch: z
-    .enum(['warn', 'deny', 'error'])
-    .optional()
-    .describe(
-      'What to do when extract matches nothing: "warn" (default — stderr ' +
-        'warning, variable passes through unmasked), "deny" (variable ' +
-        'unset inside the sandbox), or "error" (throw at wrap time). Only ' +
-        'meaningful with mode "mask" and extract set.',
-    ),
-  decode: z
-    .enum(['jwt'])
-    .optional()
-    .describe(
-      'Optional encoded-credential format. "jwt": the variable\'s whole ' +
-        'value is verified to actually be a JWT and replaced with a ' +
-        'structurally valid fake JWT so client-side token parsing keeps ' +
-        'working; the proxy swaps the whole fake token on egress. If the ' +
-        'value does not verify, the variable is left unmasked with a ' +
-        'stderr warning (fail-open). Only meaningful when mode is "mask"; ' +
-        'accepted but ignored for "deny".',
-    ),
-  /**
-   * Names of top-level payload claims to mask inside the decoded value —
-   * the env-var counterpart of the `maskClaims` on a file entry: `decode`
-   * opens the variable's encoded value so masking can target a field
-   * inside the decoded payload instead of replacing the whole token.
-   *
-   * Every named claim present with a string value is replaced by its own
-   * sentinel and the token is rebuilt around the modified payload
-   * (original header segment, filler signature). All other claims are
-   * preserved verbatim, so a tool that decodes the token and reads a
-   * non-secret claim (issuer, audience, user id) keeps working while the
-   * secret claim is protected. A named claim that is absent or non-string
-   * is skipped. If no named claim matches, nothing was masked and the
-   * entry fails open with a stderr warning — same path as a value that
-   * does not verify as a JWT.
-   *
-   * Requires `decode` (there is no payload to look inside otherwise); an
-   * explicitly empty list is rejected — see the superRefine below.
-   */
-  maskClaims: z
-    .array(z.string().min(1))
-    .optional()
-    .describe(
-      'Names of top-level payload claims to mask inside the decoded ' +
-        'value, instead of replacing the whole token. Each named claim ' +
-        'present with a string value gets its own sentinel; all other ' +
-        'claims are preserved so claim-reading clients keep working. ' +
-        'Requires decode. If no named claim matches, the variable is left ' +
-        'unmasked with a stderr warning (fail-open). Only meaningful when ' +
-        'mode is "mask"; accepted but ignored for "deny".',
-    ),
-  injectHosts: z
-    .array(domainPatternSchema)
-    .optional()
-    .describe(
-      'Optional narrowing of where the proxy substitutes this credential. ' +
-        'If unset, defaults to network.allowedDomains — the credential is ' +
-        'injected at every reachable host. Only meaningful when mode is ' +
-        '"mask"; accepted but ignored for "deny".',
-    ),
-})
+    extract: extractPatternSchema
+      .optional()
+      .describe(
+        'Optional regex for structured masking. Applied globally; capture ' +
+          'group 1 of each match is masked, the rest of the value is ' +
+          'preserved. If the pattern matches nothing, behaviour is governed ' +
+          'by onExtractNoMatch (default "warn"). Only meaningful when mode ' +
+          'is "mask"; accepted but ignored for "deny".',
+      ),
+    /**
+     * What to do when `extract` matches nothing in the value at runtime.
+     *
+     * - `"warn"` (default): emit a stderr warning and let the variable pass
+     *   through unmasked inside the sandbox (fail-open). A non-matching
+     *   pattern is treated as a config error to surface and fix, not a
+     *   reason to break a tool that needs the variable when the credential
+     *   is legitimately absent from it.
+     * - `"deny"`: unset the variable inside the sandbox (fail-closed) — the
+     *   env analog of degrading a file to `mode: "deny"`. The operator
+     *   declared this variable as containing a credential; if the regex
+     *   cannot find it, withhold the value rather than expose it.
+     * - `"error"`: throw at wrap time so nothing runs until the operator
+     *   fixes the regex.
+     *
+     * Only meaningful when `mode` is `"mask"` and `extract` is set;
+     * accepted but ignored otherwise.
+     */
+    onExtractNoMatch: z
+      .enum(['warn', 'deny', 'error'])
+      .optional()
+      .describe(
+        'What to do when extract matches nothing: "warn" (default — stderr ' +
+          'warning, variable passes through unmasked), "deny" (variable ' +
+          'unset inside the sandbox), or "error" (throw at wrap time). Only ' +
+          'meaningful with mode "mask" and extract set.',
+      ),
+    decode: z
+      .enum(['jwt'])
+      .optional()
+      .describe(
+        'Optional encoded-credential format. "jwt": the variable\'s whole ' +
+          'value is verified to actually be a JWT and replaced with a ' +
+          'structurally valid fake JWT so client-side token parsing keeps ' +
+          'working; the proxy swaps the whole fake token on egress. If the ' +
+          'value does not verify, the variable is left unmasked with a ' +
+          'stderr warning (fail-open). Only meaningful when mode is "mask"; ' +
+          'accepted but ignored for "deny".',
+      ),
+    /**
+     * Names of top-level payload claims to mask inside the decoded value —
+     * the env-var counterpart of the `maskClaims` on a file entry: `decode`
+     * opens the variable's encoded value so masking can target a field
+     * inside the decoded payload instead of replacing the whole token.
+     *
+     * Every named claim present with a string value is replaced by its own
+     * sentinel and the token is rebuilt around the modified payload
+     * (original header segment, filler signature). All other claims are
+     * preserved verbatim, so a tool that decodes the token and reads a
+     * non-secret claim (issuer, audience, user id) keeps working while the
+     * secret claim is protected. A named claim that is absent or non-string
+     * is skipped. If no named claim matches, nothing was masked and the
+     * entry fails open with a stderr warning — same path as a value that
+     * does not verify as a JWT.
+     *
+     * Requires `decode` (there is no payload to look inside otherwise); an
+     * explicitly empty list is rejected — see the superRefine below.
+     */
+    maskClaims: z
+      .array(z.string().min(1))
+      .optional()
+      .describe(
+        'Names of top-level payload claims to mask inside the decoded ' +
+          'value, instead of replacing the whole token. Each named claim ' +
+          'present with a string value gets its own sentinel; all other ' +
+          'claims are preserved so claim-reading clients keep working. ' +
+          'Requires decode. If no named claim matches, the variable is left ' +
+          'unmasked with a stderr warning (fail-open). Only meaningful when ' +
+          'mode is "mask"; accepted but ignored for "deny".',
+      ),
+    injectHosts: z
+      .array(domainPatternSchema)
+      .optional()
+      .describe(
+        'Optional narrowing of where the proxy substitutes this credential. ' +
+          'If unset, defaults to network.allowedDomains — the credential is ' +
+          'injected at every reachable host. Only meaningful when mode is ' +
+          '"mask"; accepted but ignored for "deny".',
+      ),
+  })
+  .strict()
 
 /**
  * Credentials configuration schema for validation.
@@ -540,188 +551,197 @@ export const CredentialsConfigSchema = z
 /**
  * Network configuration schema for validation
  */
-export const NetworkConfigSchema = z.object({
-  allowedDomains: z
-    .array(domainPatternSchema)
-    .describe('List of allowed domains (e.g., ["github.com", "*.npmjs.org"])'),
-  deniedDomains: z
-    .array(z.union([z.literal('*'), domainPatternSchema]))
-    .describe(
-      'List of denied domains. Unlike allowedDomains, a bare "*" is accepted here (deny-all).',
-    ),
-  strictAllowlist: z
-    .boolean()
-    .optional()
-    .describe(
-      'If true, hosts not in allowedDomains are denied without consulting the ask callback. Set this when allowedDomains is policy enforcement, not a prompt-suppression hint.',
-    ),
-  allowUnixSockets: z
-    .array(z.string())
-    .optional()
-    .describe(
-      'macOS only: Unix socket paths to allow. Ignored on Linux (seccomp cannot filter by path).',
-    ),
-  allowAllUnixSockets: z
-    .boolean()
-    .optional()
-    .describe(
-      'If true, allow all Unix sockets (disables blocking on both platforms). On Linux this also unblocks VM sockets (AF_VSOCK).',
-    ),
-  allowLocalBinding: z
-    .boolean()
-    .optional()
-    .describe('Whether to allow binding to local ports (default: false)'),
-  allowMachLookup: z
-    .array(
-      z.string().refine(
-        val => {
-          const prefix = val.endsWith('*') ? val.slice(0, -1) : val
-          return !prefix.includes('*')
-        },
-        {
-          message:
-            'Wildcards are only allowed as a single trailing "*" (e.g., "com.example.*" or "*" for all services).',
-        },
+export const NetworkConfigSchema = z
+  .object({
+    allowedDomains: z
+      .array(domainPatternSchema)
+      .describe(
+        'List of allowed domains (e.g., ["github.com", "*.npmjs.org"])',
       ),
-    )
-    .optional()
-    .describe(
-      'macOS only: Additional XPC/Mach service names to allow looking up. Supports trailing-wildcard prefix matching (e.g., "2BUA8C4S2C.com.1password.*"). Needed for tools like 1Password CLI, Playwright, or the iOS Simulator that communicate via XPC.',
-    ),
-  httpProxyPort: z
-    .number()
-    .int()
-    .min(1)
-    .max(65535)
-    .optional()
-    .describe(
-      'Port of an external HTTP proxy to use instead of starting a local one. When provided, the library will skip starting its own HTTP proxy and use this port. The external proxy must handle domain filtering.',
-    ),
-  socksProxyPort: z
-    .number()
-    .int()
-    .min(1)
-    .max(65535)
-    .optional()
-    .describe(
-      'Port of an external SOCKS proxy to use instead of starting a local one. When provided, the library will skip starting its own SOCKS proxy and use this port. The external proxy must handle domain filtering.',
-    ),
-  allowUnauthenticatedSocksProxy: z
-    .boolean()
-    .optional()
-    .describe(
-      'Allow unauthenticated access to the local SOCKS proxy. This enables Git-over-SSH with the built-in macOS nc, but lets other local processes use the proxy while it is running.',
-    ),
-  mitmProxy: MitmProxyConfigSchema.optional().describe(
-    'Optional MITM proxy configuration. Routes matching domains through an upstream proxy via Unix socket while SRT still handles allow/deny filtering.',
-  ),
-  filterRequest: z
-    .custom<FilterRequestCallback>(v => typeof v === 'function', {
-      message: 'filterRequest must be a function',
-    })
-    .optional()
-    .describe(
-      'Per-request filter callback. Receives the parsed HTTP request ' +
-        '(web-standard Request) and returns {action, reason?}. Denied ' +
-        'requests get a 403 with the reason. If the callback throws, the ' +
-        'request is denied. Applies to plain HTTP through the proxy and, ' +
-        'when tlsTerminate is configured, to terminated HTTPS. SRT does not ' +
-        'provide a policy language; library consumers own matching.',
-    ),
-  tlsTerminate: z
-    .object({
-      caCertPath: z
-        .string()
-        .min(1)
-        .optional()
-        .describe(
-          'Path to a PEM-encoded CA certificate. The sandboxed child is ' +
-            'configured to trust this CA, and the TLS-terminating proxy uses ' +
-            'it to sign per-host certificates. If omitted, SRT generates an ' +
-            'ephemeral CA into a temp directory for the lifetime of the ' +
-            'session.',
+    deniedDomains: z
+      .array(z.union([z.literal('*'), domainPatternSchema]))
+      .describe(
+        'List of denied domains. Unlike allowedDomains, a bare "*" is accepted here (deny-all).',
+      ),
+    strictAllowlist: z
+      .boolean()
+      .optional()
+      .describe(
+        'If true, hosts not in allowedDomains are denied without consulting the ask callback. Set this when allowedDomains is policy enforcement, not a prompt-suppression hint.',
+      ),
+    allowUnixSockets: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'macOS only: Unix socket paths to allow. Ignored on Linux (seccomp cannot filter by path).',
+      ),
+    allowAllUnixSockets: z
+      .boolean()
+      .optional()
+      .describe(
+        'If true, allow all Unix sockets (disables blocking on both platforms). On Linux this also unblocks VM sockets (AF_VSOCK).',
+      ),
+    allowLocalBinding: z
+      .boolean()
+      .optional()
+      .describe('Whether to allow binding to local ports (default: false)'),
+    allowMachLookup: z
+      .array(
+        z.string().refine(
+          val => {
+            const prefix = val.endsWith('*') ? val.slice(0, -1) : val
+            return !prefix.includes('*')
+          },
+          {
+            message:
+              'Wildcards are only allowed as a single trailing "*" (e.g., "com.example.*" or "*" for all services).',
+          },
         ),
-      caKeyPath: z
-        .string()
-        .min(1)
-        .optional()
-        .describe('Path to the PEM-encoded private key for caCertPath.'),
-      excludeDomains: z
-        .array(domainPatternSchema)
-        .optional()
-        .describe(
-          'Domain patterns (same syntax as allowedDomains) whose HTTPS ' +
-            'connections are NOT terminated. Matching CONNECTs are opaque ' +
-            'byte tunnels: still subject to the allow/deny domain lists, ' +
-            'but the sandboxed client completes its own TLS handshake with ' +
-            'the upstream, so filterRequest and credential injection do not ' +
-            'apply to their HTTPS traffic (plain-HTTP requests to the same ' +
-            'hosts keep the normal request pipeline). Use for hosts the ' +
-            'proxy must not re-originate: ' +
-            'mTLS upstreams (only the client holds the client certificate) ' +
-            'and clients that pin the upstream certificate and would reject ' +
-            'the MITM CA. Hosts still need to be reachable via ' +
-            'allowedDomains; this list only changes how they are tunnelled.',
-        ),
-      extraCaCertPaths: z
-        .array(z.string().min(1))
-        .optional()
-        .describe(
-          'Paths to PEM CA certificate files appended to the trust bundle ' +
-            'the sandboxed child is pointed at, after the MITM CA and the ' +
-            "host's regular roots. Use for site-local roots (e.g. an " +
-            'internal mTLS CA) presented by excluded/passthrough hosts, so ' +
-            'the child can verify them itself. Only the CERTIFICATE blocks ' +
-            'of each file are copied; files that are missing, unreadable, ' +
-            'or contain no PEM CERTIFICATE block are skipped (with a debug ' +
-            'log), so paths that exist on only some hosts are safe to list.',
-        ),
-    })
-    .refine(o => !o.caCertPath === !o.caKeyPath, {
-      message: 'caCertPath and caKeyPath must be provided together',
-    })
-    .optional()
-    .describe(
-      '[EXPERIMENTAL] Enable in-process TLS termination so HTTPS ' +
-        'request/response bodies are visible to SRT. Provide a CA cert+key, ' +
-        'or omit both to have SRT generate an ephemeral one.',
+      )
+      .optional()
+      .describe(
+        'macOS only: Additional XPC/Mach service names to allow looking up. Supports trailing-wildcard prefix matching (e.g., "2BUA8C4S2C.com.1password.*"). Needed for tools like 1Password CLI, Playwright, or the iOS Simulator that communicate via XPC.',
+      ),
+    httpProxyPort: z
+      .number()
+      .int()
+      .min(1)
+      .max(65535)
+      .optional()
+      .describe(
+        'Port of an external HTTP proxy to use instead of starting a local one. When provided, the library will skip starting its own HTTP proxy and use this port. The external proxy must handle domain filtering.',
+      ),
+    socksProxyPort: z
+      .number()
+      .int()
+      .min(1)
+      .max(65535)
+      .optional()
+      .describe(
+        'Port of an external SOCKS proxy to use instead of starting a local one. When provided, the library will skip starting its own SOCKS proxy and use this port. The external proxy must handle domain filtering.',
+      ),
+    allowUnauthenticatedSocksProxy: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow unauthenticated access to the local SOCKS proxy. This enables Git-over-SSH with the built-in macOS nc, but lets other local processes use the proxy while it is running.',
+      ),
+    mitmProxy: MitmProxyConfigSchema.optional().describe(
+      'Optional MITM proxy configuration. Routes matching domains through an upstream proxy via Unix socket while SRT still handles allow/deny filtering.',
     ),
-  parentProxy: ParentProxyConfigSchema.optional().describe(
-    "Upstream HTTP proxy for outbound connections. When set, SRT's proxy " +
-      'tunnels non-mitmProxy traffic through this parent instead of ' +
-      'connecting directly. Falls back to HTTP_PROXY/HTTPS_PROXY/NO_PROXY ' +
-      'env vars if unset.',
-  ),
-})
+    filterRequest: z
+      .custom<FilterRequestCallback>(v => typeof v === 'function', {
+        message: 'filterRequest must be a function',
+      })
+      .optional()
+      .describe(
+        'Per-request filter callback. Receives the parsed HTTP request ' +
+          '(web-standard Request) and returns {action, reason?}. Denied ' +
+          'requests get a 403 with the reason. If the callback throws, the ' +
+          'request is denied. Applies to plain HTTP through the proxy and, ' +
+          'when tlsTerminate is configured, to terminated HTTPS. SRT does not ' +
+          'provide a policy language; library consumers own matching.',
+      ),
+    tlsTerminate: z
+      .object({
+        caCertPath: z
+          .string()
+          .min(1)
+          .optional()
+          .describe(
+            'Path to a PEM-encoded CA certificate. The sandboxed child is ' +
+              'configured to trust this CA, and the TLS-terminating proxy uses ' +
+              'it to sign per-host certificates. If omitted, SRT generates an ' +
+              'ephemeral CA into a temp directory for the lifetime of the ' +
+              'session.',
+          ),
+        caKeyPath: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Path to the PEM-encoded private key for caCertPath.'),
+        excludeDomains: z
+          .array(domainPatternSchema)
+          .optional()
+          .describe(
+            'Domain patterns (same syntax as allowedDomains) whose HTTPS ' +
+              'connections are NOT terminated. Matching CONNECTs are opaque ' +
+              'byte tunnels: still subject to the allow/deny domain lists, ' +
+              'but the sandboxed client completes its own TLS handshake with ' +
+              'the upstream, so filterRequest and credential injection do not ' +
+              'apply to their HTTPS traffic (plain-HTTP requests to the same ' +
+              'hosts keep the normal request pipeline). Use for hosts the ' +
+              'proxy must not re-originate: ' +
+              'mTLS upstreams (only the client holds the client certificate) ' +
+              'and clients that pin the upstream certificate and would reject ' +
+              'the MITM CA. Hosts still need to be reachable via ' +
+              'allowedDomains; this list only changes how they are tunnelled.',
+          ),
+        extraCaCertPaths: z
+          .array(z.string().min(1))
+          .optional()
+          .describe(
+            'Paths to PEM CA certificate files appended to the trust bundle ' +
+              'the sandboxed child is pointed at, after the MITM CA and the ' +
+              "host's regular roots. Use for site-local roots (e.g. an " +
+              'internal mTLS CA) presented by excluded/passthrough hosts, so ' +
+              'the child can verify them itself. Only the CERTIFICATE blocks ' +
+              'of each file are copied; files that are missing, unreadable, ' +
+              'or contain no PEM CERTIFICATE block are skipped (with a debug ' +
+              'log), so paths that exist on only some hosts are safe to list.',
+          ),
+      })
+      .strict()
+      .refine(o => !o.caCertPath === !o.caKeyPath, {
+        message: 'caCertPath and caKeyPath must be provided together',
+      })
+      .optional()
+      .describe(
+        '[EXPERIMENTAL] Enable in-process TLS termination so HTTPS ' +
+          'request/response bodies are visible to SRT. Provide a CA cert+key, ' +
+          'or omit both to have SRT generate an ephemeral one.',
+      ),
+    parentProxy: ParentProxyConfigSchema.optional().describe(
+      "Upstream HTTP proxy for outbound connections. When set, SRT's proxy " +
+        'tunnels non-mitmProxy traffic through this parent instead of ' +
+        'connecting directly. Falls back to HTTP_PROXY/HTTPS_PROXY/NO_PROXY ' +
+        'env vars if unset.',
+    ),
+  })
+  .strict()
 
 /**
  * Filesystem configuration schema for validation
  */
-export const FilesystemConfigSchema = z.object({
-  disabled: z
-    .boolean()
-    .optional()
-    .describe(
-      'Disable all filesystem policy enforcement. When true, no read or write rules are emitted: ' +
-        'denyRead/allowRead/allowWrite/denyWrite are ignored. Use only when the sandboxed process ' +
-        'is trusted with full host filesystem access. Network and credential-env restrictions ' +
-        'still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
-    ),
-  denyRead: z.array(filesystemPathSchema).describe('Paths denied for reading'),
-  allowRead: z
-    .array(filesystemPathSchema)
-    .optional()
-    .describe(
-      'Paths to re-allow reading within denied regions (takes precedence over denyRead). ' +
-        'Use with denyRead to deny a broad region then allow back specific subdirectories.',
-    ),
-  allowWrite: z
-    .array(filesystemPathSchema)
-    .describe('Paths allowed for writing'),
-  denyWrite: z
-    .array(filesystemPathSchema)
-    .describe('Paths denied for writing (takes precedence over allowWrite)'),
-})
+export const FilesystemConfigSchema = z
+  .object({
+    disabled: z
+      .boolean()
+      .optional()
+      .describe(
+        'Disable all filesystem policy enforcement. When true, no read or write rules are emitted: ' +
+          'denyRead/allowRead/allowWrite/denyWrite are ignored. Use only when the sandboxed process ' +
+          'is trusted with full host filesystem access. Network and credential-env restrictions ' +
+          'still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
+      ),
+    denyRead: z
+      .array(filesystemPathSchema)
+      .describe('Paths denied for reading'),
+    allowRead: z
+      .array(filesystemPathSchema)
+      .optional()
+      .describe(
+        'Paths to re-allow reading within denied regions (takes precedence over denyRead). ' +
+          'Use with denyRead to deny a broad region then allow back specific subdirectories.',
+      ),
+    allowWrite: z
+      .array(filesystemPathSchema)
+      .describe('Paths allowed for writing'),
+    denyWrite: z
+      .array(filesystemPathSchema)
+      .describe('Paths denied for writing (takes precedence over allowWrite)'),
+  })
+  .strict()
 
 /**
  * Configuration schema for ignoring specific sandbox violations
@@ -752,16 +772,18 @@ const srtWinPathSchema = z
     message: 'Binary path must be absolute',
   })
 
-export const SrtWinConfigSchema = z.object({
-  path: srtWinPathSchema
-    .optional()
-    .describe(
-      'Path to the srt-win binary. When unset, getSrtWinPath() resolves ' +
-        'the packaged vendor/srt-win/<arch>/srt-win.exe. When set, the ' +
-        'binary is spawned with the `--srt-win` argv[1] sentinel so a ' +
-        "multicall dispatcher can route to srt-win's CLI.",
-    ),
-})
+export const SrtWinConfigSchema = z
+  .object({
+    path: srtWinPathSchema
+      .optional()
+      .describe(
+        'Path to the srt-win binary. When unset, getSrtWinPath() resolves ' +
+          'the packaged vendor/srt-win/<arch>/srt-win.exe. When set, the ' +
+          'binary is spawned with the `--srt-win` argv[1] sentinel so a ' +
+          "multicall dispatcher can route to srt-win's CLI.",
+      ),
+  })
+  .strict()
 
 /**
  * Windows-specific configuration schema. See
@@ -773,57 +795,63 @@ export const SrtWinConfigSchema = z.object({
  * `.transform()` so this stays a plain `ZodObject` for consumers that
  * `.extend()`/`.shape` it.
  */
-export const WindowsConfigSchema = z.object({
-  sublayerGuid: z
-    .string()
-    .uuid()
-    .optional()
-    .describe(
-      'WFP sublayer GUID under which the filters were installed. Omit to ' +
-        'use the srt-win compile-time default. Set this when filters were ' +
-        'installed by enterprise tooling under a custom sublayer.',
+export const WindowsConfigSchema = z
+  .object({
+    sublayerGuid: z
+      .string()
+      .uuid()
+      .optional()
+      .describe(
+        'WFP sublayer GUID under which the filters were installed. Omit to ' +
+          'use the srt-win compile-time default. Set this when filters were ' +
+          'installed by enterprise tooling under a custom sublayer.',
+      ),
+    wfpSublayerGuid: z
+      .string()
+      .uuid()
+      .optional()
+      .describe('Deprecated alias for sublayerGuid.'),
+    proxyPortRange: z
+      .tuple([z.number().int().min(1), z.number().int().max(65535)])
+      .refine(([lo, hi]) => lo <= hi && hi - lo <= 64, {
+        message: 'low must be ≤ high and range width ≤ 64',
+      })
+      .optional()
+      .describe(
+        'Inclusive [low, high] port range the JS mux proxy listeners bind ' +
+          'inside. MUST match the range passed to `srt-win install ' +
+          '--proxy-port-range` (default 60080–60089) — the WFP loopback ' +
+          'permit only covers ports in that range.',
+      ),
+    srtWin: SrtWinConfigSchema.optional().describe(
+      'How to locate/invoke the srt-win helper binary. Omit to resolve the ' +
+        'packaged vendor binary; set when embedding srt-win into a multicall ' +
+        'binary.',
     ),
-  wfpSublayerGuid: z
-    .string()
-    .uuid()
-    .optional()
-    .describe('Deprecated alias for sublayerGuid.'),
-  proxyPortRange: z
-    .tuple([z.number().int().min(1), z.number().int().max(65535)])
-    .refine(([lo, hi]) => lo <= hi && hi - lo <= 64, {
-      message: 'low must be ≤ high and range width ≤ 64',
-    })
-    .optional()
-    .describe(
-      'Inclusive [low, high] port range the JS mux proxy listeners bind ' +
-        'inside. MUST match the range passed to `srt-win install ' +
-        '--proxy-port-range` (default 60080–60089) — the WFP loopback ' +
-        'permit only covers ports in that range.',
-    ),
-  srtWin: SrtWinConfigSchema.optional().describe(
-    'How to locate/invoke the srt-win helper binary. Omit to resolve the ' +
-      'packaged vendor binary; set when embedding srt-win into a multicall ' +
-      'binary.',
-  ),
-})
+  })
+  .strict()
 
 /**
  * Seccomp configuration schema (Linux only)
  */
-const SeccompConfigSchema = z.object({
-  applyPath: z.string().optional().describe('Path to the apply-seccomp binary'),
-  argv0: z
-    .string()
-    .optional()
-    .describe(
-      'Invoke apply-seccomp as a multicall binary that dispatches on the ' +
-        'ARGV0 environment variable. When set, applyPath is used verbatim ' +
-        '(no existence check) and the invocation inside bwrap is prefixed ' +
-        'with ARGV0=<this value>. The caller is responsible for ensuring ' +
-        'applyPath resolves inside the bwrap namespace and that the target ' +
-        'binary implements the apply-seccomp interface when ARGV0 matches.',
-    ),
-})
+const SeccompConfigSchema = z
+  .object({
+    applyPath: binaryPathSchema
+      .optional()
+      .describe('Path to the apply-seccomp binary (must be absolute)'),
+    argv0: z
+      .string()
+      .optional()
+      .describe(
+        'Invoke apply-seccomp as a multicall binary that dispatches on the ' +
+          'ARGV0 environment variable. When set, applyPath is used verbatim ' +
+          '(no existence check) and the invocation inside bwrap is prefixed ' +
+          'with ARGV0=<this value>. The caller is responsible for ensuring ' +
+          'applyPath resolves inside the bwrap namespace and that the target ' +
+          'binary implements the apply-seccomp interface when ARGV0 matches.',
+      ),
+  })
+  .strict()
 
 /**
  * Main configuration schema for Sandbox Runtime validation
@@ -908,6 +936,11 @@ export const SandboxRuntimeConfigSchema = z
       'Windows-specific settings (WFP sublayer, proxy port range).',
     ),
   })
+  // Fail loudly on unknown keys at every level (same policy as
+  // CredentialsConfigSchema): a typo in a security rule — "denyread", a
+  // trailing space in "deniedDomains " — must be a config error, not a
+  // silently stripped restriction.
+  .strict()
   .superRefine((cfg, ctx) => {
     if (cfg.network.tlsTerminate && cfg.network.mitmProxy) {
       ctx.addIssue({

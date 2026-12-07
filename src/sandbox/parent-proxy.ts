@@ -242,6 +242,19 @@ export function selectParentProxyUrl(
   return resolved.httpUrl
 }
 
+/**
+ * Resolve which parent proxy URL (if any) to use for a destination host,
+ * returning undefined when no parent proxy is configured or the host bypasses it.
+ */
+export function resolveParentProxyUrl(
+  parent: ResolvedParentProxy | undefined,
+  host: string,
+  opts: { isHttps: boolean },
+): URL | undefined {
+  if (!parent || shouldBypassParentProxy(parent, host)) return undefined
+  return selectParentProxyUrl(parent, opts)
+}
+
 // ---------------------------------------------------------------------------
 // CONNECT tunnelling
 // ---------------------------------------------------------------------------

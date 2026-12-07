@@ -6,6 +6,8 @@ By default, `srt` loads configuration from `~/.srt-settings.json`. You can pass 
 srt --settings /path/to/srt-settings.json <command>
 ```
 
+Unknown keys in any configuration block are rejected (`.strict()` validation) so typos in security rules fail loudly instead of being silently ignored.
+
 ## Complete Example
 
 ```json
@@ -47,6 +49,7 @@ Network access uses an **allow-only** model — all outbound connections are den
 When `network.tlsTerminate` is configured, HTTPS `CONNECT` requests are terminated in-process so `network.filterRequest` can inspect and filter decrypted requests. The sandboxed process receives a trust bundle combining the MITM CA (or an ephemeral CA) with the host's root certificates.
 
 - `network.tlsTerminate.excludeDomains` — Domain patterns to tunnel opaquely without termination (`filterRequest` and credential injection do not apply). Use for **mTLS upstreams** and **certificate-pinning clients**.
+- WebSocket upgrades are **not supported** under termination — the proxy answers them with `426 Upgrade Required`. Add such domains to `excludeDomains` to tunnel them opaquely.
 - `network.tlsTerminate.extraCaCertPaths` — Paths to PEM CA files appended to the trust bundle (only `CERTIFICATE` blocks are copied; missing or unreadable files are skipped). Needed for site-local roots on excluded hosts because trust env vars (`SSL_CERT_FILE`, `GIT_SSL_CAINFO`, etc.) replace each tool's default trust config.
 
 ```json

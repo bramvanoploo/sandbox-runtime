@@ -115,6 +115,61 @@ d('linux-violation-monitor (listener)', () => {
     await new Promise(r => setTimeout(r, 50))
     expect(violations.map(v => v.line)).toEqual(['deny openat /x'])
   })
+
+  it('drops a connection that streams past 64 KiB without a newline', async () => {
+    // The observe socket is bind-mounted into the sandbox, so the peer is
+    // attacker-controlled: an endless newline-free stream must not grow host
+    // memory. The server drops the connection; we never close it ourselves,
+    // so a close before the deadline proves the server did.
+    const serverDropped = await new Promise<boolean>(resolve => {
+      const c = connect(mon.observeSocketPath!)
+      const timer = setTimeout(() => {
+        c.destroy()
+        resolve(false)
+      }, 2000)
+      c.on('error', () => {}) // server destroy may surface as ECONNRESET
+      c.on('close', () => {
+        clearTimeout(timer)
+        resolve(true)
+      })
+      c.on('connect', () => c.write('x'.repeat(70_000)))
+    })
+    expect(serverDropped).toBe(true)
+
+    // …and the monitor keeps serving after the dropped connection.
+    violations.length = 0
+    await send([JSON.stringify({ syscall: 'openat', path: '/etc/passwd' })])
+    await new Promise(r => setTimeout(r, 50))
+    expect(violations.map(v => v.line)).toEqual(['deny openat /etc/passwd'])
+  })
+
+  it('processes a >64 KiB burst of valid newline-delimited events in one write', async () => {
+    violations.length = 0
+    // ~80 KiB of short JSON lines (> MAX_LINE_BYTES) sent in a single write
+    const lines = Array.from({ length: 1200 }, (_, i) =>
+      JSON.stringify({ syscall: 'openat', path: `/p/${i}` }),
+    )
+    await send(lines)
+    await new Promise(r => setTimeout(r, 100))
+    expect(violations.length).toBe(1200)
+  })
+
+  it('drops a connection when a single complete line exceeds 64 KiB', async () => {
+    const serverDropped = await new Promise<boolean>(resolve => {
+      const c = connect(mon.observeSocketPath!)
+      const timer = setTimeout(() => {
+        c.destroy()
+        resolve(false)
+      }, 2000)
+      c.on('error', () => {})
+      c.on('close', () => {
+        clearTimeout(timer)
+        resolve(true)
+      })
+      c.on('connect', () => c.write('x'.repeat(70_000) + '\n'))
+    })
+    expect(serverDropped).toBe(true)
+  })
 })
 
 // End-to-end against the real binary. Skipped if the vendored binary is

@@ -255,7 +255,7 @@ describe('Configurable Proxy Ports Integration Tests', () => {
   })
 
   describe('Idempotent initialization', () => {
-    it('should handle calling initialize multiple times without reset', async () => {
+    it('rejects a second initialize() until reset() lets it run again', async () => {
       const config: SandboxRuntimeConfig = {
         network: {
           allowedDomains: ['example.com'],
@@ -275,18 +275,22 @@ describe('Configurable Proxy Ports Integration Tests', () => {
       const httpPort1 = SandboxManager.getProxyPort()
       const socksPort1 = SandboxManager.getSocksProxyPort()
 
-      // Initialize again without reset (should be idempotent)
-      await SandboxManager.initialize(config)
-      const httpPort2 = SandboxManager.getProxyPort()
-      const socksPort2 = SandboxManager.getSocksProxyPort()
+      try {
+        // A silent no-op second initialize() would leave the sandbox running
+        // on the first config while the caller believes the new one applied.
+        // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+        await expect(SandboxManager.initialize(config)).rejects.toThrow(
+          /already initialized/i,
+        )
 
-      // Should return the same ports
-      expect(httpPort2).toBe(httpPort1)
-      expect(socksPort2).toBe(socksPort1)
-      expect(httpPort2).toBe(5555)
-      expect(socksPort2).toBe(5556)
-
-      await SandboxManager.reset()
+        // The first initialization is untouched.
+        expect(SandboxManager.getProxyPort()).toBe(httpPort1)
+        expect(SandboxManager.getSocksProxyPort()).toBe(socksPort1)
+        expect(httpPort1).toBe(5555)
+        expect(socksPort1).toBe(5556)
+      } finally {
+        await SandboxManager.reset()
+      }
     })
   })
 

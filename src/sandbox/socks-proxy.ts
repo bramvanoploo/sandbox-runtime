@@ -6,8 +6,7 @@ import {
   connectViaParentProxy,
   dialDirect,
   isValidHost,
-  selectParentProxyUrl,
-  shouldBypassParentProxy,
+  resolveParentProxyUrl,
 } from './parent-proxy.js'
 
 export interface SocksProxyServerOptions {
@@ -16,9 +15,10 @@ export interface SocksProxyServerOptions {
   /**
    * Optional upstream HTTP proxy. When present, SOCKS CONNECT requests are
    * tunnelled through the parent's HTTP CONNECT instead of dialing directly.
-   * NO_PROXY-matched hosts still connect directly.
+   * NO_PROXY-matched hosts still connect directly. Read per connection, so
+   * an updateConfig() re-resolution takes effect without re-initialize.
    */
-  parentProxy?: ResolvedParentProxy
+  getParentProxy?: () => ResolvedParentProxy | undefined
 
   /**
    * Per-session token (same value as the HTTP proxy's). When set, the
@@ -53,6 +53,19 @@ export function createSocksProxyServer(
   options: SocksProxyServerOptions,
 ): SocksProxyWrapper {
   const socksServer = createServer()
+
+  // The package has no public API for injecting a pre-authenticated socket,
+  // so connections are driven through its private _handleConnection (see
+  // handleConnection below). Guard the private method: a release that
+  // renames or removes it must fail loudly at startup instead of breaking
+  // every SOCKS connection silently at runtime.
+  if (typeof socksServer._handleConnection !== 'function') {
+    throw new Error(
+      '@pondwader/socks5-server does not expose _handleConnection — the ' +
+        'installed version is incompatible with sandbox-runtime. Pin the ' +
+        'dependency to a known-good version.',
+    )
+  }
 
   if (options.proxyAuthToken) {
     socksServer.setAuthHandler((conn, accept, deny) => {
@@ -133,10 +146,9 @@ export function createSocksProxyServer(
 
     // SOCKS is an opaque TCP tunnel — semantically identical to HTTP
     // CONNECT — so always prefer HTTPS_PROXY if set, regardless of dest port.
-    const parentUrl =
-      options.parentProxy && !shouldBypassParentProxy(options.parentProxy, host)
-        ? selectParentProxyUrl(options.parentProxy, { isHttps: true })
-        : undefined
+    const parentUrl = resolveParentProxyUrl(options.getParentProxy?.(), host, {
+      isHttps: true,
+    })
 
     const open = parentUrl
       ? connectViaParentProxy(parentUrl, host, port, dialAc.signal)

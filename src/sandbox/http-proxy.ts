@@ -24,8 +24,7 @@ import {
   dialDirect,
   openConnectTunnel,
   proxyAuthHeader,
-  selectParentProxyUrl,
-  shouldBypassParentProxy,
+  resolveParentProxyUrl,
   stripBrackets,
   stripHopByHop,
 } from './parent-proxy.js'
@@ -105,8 +104,10 @@ export interface HttpProxyServerOptions {
    * Optional upstream HTTP proxy. When present, direct-connect traffic (i.e.
    * not routed via mitmProxy) is tunnelled through this parent instead of
    * connecting directly. NO_PROXY-matched hosts still connect directly.
+   * Read per request, so an updateConfig() re-resolution takes effect on
+   * the running server without re-initialize.
    */
-  parentProxy?: ResolvedParentProxy
+  getParentProxy?: () => ResolvedParentProxy | undefined
 
   /**
    * Per-session bearer token. When set, every CONNECT and absolute-URI
@@ -215,7 +216,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
               hostname,
               port,
               upstreamCA: options.tlsTerminateUpstreamCA,
-              parentProxy: options.parentProxy,
+              parentProxy: options.getParentProxy?.(),
             },
           )
           return
@@ -242,12 +243,11 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       }
 
       const mitmSocketPath = options.getMitmSocketPath?.(hostname)
-      const parentUrl =
-        !mitmSocketPath &&
-        options.parentProxy &&
-        !shouldBypassParentProxy(options.parentProxy, hostname)
-          ? selectParentProxyUrl(options.parentProxy, { isHttps: true })
-          : undefined
+      const parentUrl = mitmSocketPath
+        ? undefined
+        : resolveParentProxyUrl(options.getParentProxy?.(), hostname, {
+            isHttps: true,
+          })
 
       let upstream: Socket
       try {
@@ -384,14 +384,11 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
 
       // Decide upstream route: MITM unix socket > parent HTTP proxy > direct.
       const mitmSocketPath = options.getMitmSocketPath?.(hostname)
-      const parentUrl =
-        !mitmSocketPath &&
-        options.parentProxy &&
-        !shouldBypassParentProxy(options.parentProxy, hostname)
-          ? selectParentProxyUrl(options.parentProxy, {
-              isHttps: url.protocol === 'https:',
-            })
-          : undefined
+      const parentUrl = mitmSocketPath
+        ? undefined
+        : resolveParentProxyUrl(options.getParentProxy?.(), hostname, {
+            isHttps: url.protocol === 'https:',
+          })
 
       // Reconstruct the absolute URI from canonicalized components rather than
       // forwarding the client's raw req.url. This ensures filterRequest and the

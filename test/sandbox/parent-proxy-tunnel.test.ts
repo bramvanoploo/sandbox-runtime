@@ -47,20 +47,21 @@ describe('parent-proxy: HTTP CONNECT tunnelling', () => {
     // SRT proxy configured with the parent.
     srt = createHttpProxyServer({
       filter: () => true,
-      parentProxy: resolveParentProxy({
-        http: `http://127.0.0.1:${parentPort}`,
-        // Deliberately NOT putting 127.0.0.1 in noProxy — we want to test
-        // that the always-bypass-loopback rule works. But for this test we
-        // need to tunnel to 127.0.0.1, so use a noProxy that excludes nothing
-        // and reach origin via a name that isn't loopback-special-cased.
-        // Simpler: just test that the CONNECT goes to the parent by using a
-        // hostname alias. We'll use 'localtest.me' style by targeting the
-        // literal IP but as a string the bypass check won't treat as loopback
-        // — actually it will. So instead: put noProxy empty and connect to
-        // 127.0.0.1, and assert it BYPASSES (direct). Then use a second test
-        // for the tunnel path with a non-loopback target.
-        noProxy: '',
-      }),
+      getParentProxy: () =>
+        resolveParentProxy({
+          http: `http://127.0.0.1:${parentPort}`,
+          // Deliberately NOT putting 127.0.0.1 in noProxy — we want to test
+          // that the always-bypass-loopback rule works. But for this test we
+          // need to tunnel to 127.0.0.1, so use a noProxy that excludes nothing
+          // and reach origin via a name that isn't loopback-special-cased.
+          // Simpler: just test that the CONNECT goes to the parent by using a
+          // hostname alias. We'll use 'localtest.me' style by targeting the
+          // literal IP but as a string the bypass check won't treat as loopback
+          // — actually it will. So instead: put noProxy empty and connect to
+          // 127.0.0.1, and assert it BYPASSES (direct). Then use a second test
+          // for the tunnel path with a non-loopback target.
+          noProxy: '',
+        }),
     })
     await new Promise<void>(r => srt.listen(0, '127.0.0.1', () => r()))
     srtPort = (srt.address() as AddressInfo).port
@@ -104,10 +105,11 @@ describe('parent-proxy: HTTP CONNECT tunnelling', () => {
 
     const srt2 = createHttpProxyServer({
       filter: () => true,
-      parentProxy: resolveParentProxy({
-        http: `http://127.0.0.1:${rpPort}`,
-        noProxy: '',
-      }),
+      getParentProxy: () =>
+        resolveParentProxy({
+          http: `http://127.0.0.1:${rpPort}`,
+          noProxy: '',
+        }),
     })
     await new Promise<void>(r => srt2.listen(0, '127.0.0.1', () => r()))
     const srt2Port = (srt2.address() as AddressInfo).port

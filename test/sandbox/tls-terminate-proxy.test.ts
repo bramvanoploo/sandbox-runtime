@@ -1,4 +1,5 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
+import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { connect as netConnect, type Server, type AddressInfo } from 'node:net'
 import { connect as tlsConnect, type TLSSocket } from 'node:tls'
@@ -10,6 +11,7 @@ import forge from 'node-forge'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
 import { createMitmCA, disposeMitmCASync } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
+import { resolveParentProxy } from '../../src/sandbox/parent-proxy.js'
 
 // Committed test-only CA — see test/fixtures/tls-terminate/README.md.
 const FIXTURE_DIR = join(import.meta.dir, '..', 'fixtures', 'tls-terminate')
@@ -29,6 +31,7 @@ describe('tls-terminate-proxy: end-to-end through createHttpProxyServer', () => 
   // the root CA is appended to the server chain.
   let upstream: Server
   let upstreamPort: number
+  let upstreamConnections = 0
   let proxy: Server
   let proxyPort: number
 
@@ -60,6 +63,7 @@ describe('tls-terminate-proxy: end-to-end through createHttpProxyServer', () => 
     )
     await new Promise<void>(r => upstream.listen(0, '127.0.0.1', r))
     upstreamPort = (upstream.address() as AddressInfo).port
+    upstream.on('connection', () => upstreamConnections++)
 
     proxy = createHttpProxyServer({
       filter: () => true,
@@ -188,6 +192,140 @@ describe('tls-terminate-proxy: end-to-end through createHttpProxyServer', () => 
       expect(JSON.parse(r.body).path).toBe('/tunnel')
     } finally {
       await new Promise<void>(r => tunnelProxy.close(() => r()))
+    }
+  })
+
+  test('chains through getParentProxy when target does not bypass it', async () => {
+    const connectTargets: string[] = []
+    const parent = createHttpServer()
+    parent.on('connect', (req, clientSock) => {
+      connectTargets.push(req.url ?? '')
+      clientSock.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+      clientSock.destroy()
+    })
+    await new Promise<void>(r => parent.listen(0, '127.0.0.1', () => r()))
+    const parentPort = (parent.address() as AddressInfo).port
+
+    const chained = createHttpProxyServer({
+      filter: () => true,
+      mitmCA: ca,
+      tlsTerminateUpstreamCA: CA_PEM,
+      getParentProxy: () =>
+        resolveParentProxy({
+          http: `http://127.0.0.1:${parentPort}`,
+          noProxy: '',
+        }),
+    })
+    await new Promise<void>(r => chained.listen(0, '127.0.0.1', () => r()))
+    const port = (chained.address() as AddressInfo).port
+    try {
+      const r = await curlViaProxy(port, 'https://upstream.local/via-parent')
+      expect(r.exit).toBe(0)
+      expect(r.status).toBe(502)
+      expect(connectTargets).toEqual(['upstream.local:443'])
+    } finally {
+      await new Promise<void>(r => chained.close(() => r()))
+      parent.closeAllConnections?.()
+      await new Promise<void>(r => parent.close(() => r()))
+    }
+  })
+
+  function openConnectTlsTunnel(
+    proxyPort: number,
+    upstreamPort: number,
+  ): Promise<ReturnType<typeof tlsConnect>> {
+    return new Promise((resolve, reject) => {
+      const sock = netConnect(proxyPort, '127.0.0.1', () => {
+        sock.write(
+          `CONNECT 127.0.0.1:${upstreamPort} HTTP/1.1\r\nHost: 127.0.0.1:${upstreamPort}\r\n\r\n`,
+        )
+      })
+      let hdr = ''
+      const onData = (chunk: Buffer) => {
+        hdr += chunk.toString()
+        if (!hdr.includes('\r\n\r\n')) return
+        sock.off('data', onData)
+        sock.off('error', reject)
+        const tlsSock = tlsConnect({ socket: sock, rejectUnauthorized: false })
+        tlsSock.once('error', reject)
+        tlsSock.once('secureConnect', () => {
+          tlsSock.off('error', reject)
+          resolve(tlsSock)
+        })
+      }
+      sock.on('data', onData)
+      sock.on('error', reject)
+    })
+  }
+
+  test('WebSocket upgrade is refused with a legible 426, not an opaque reset', async () => {
+    // Raw socket client (curl won't send a well-formed upgrade handshake):
+    // CONNECT, TLS, then a WebSocket upgrade request over the tunnel.
+    const tlsSock = await openConnectTlsTunnel(proxyPort, upstreamPort)
+    try {
+      const response = await new Promise<string>((resolve, reject) => {
+        let body = ''
+        tlsSock.on('data', chunk => {
+          body += chunk.toString()
+          if (!body.includes('\r\n\r\n')) return
+          resolve(body)
+        })
+        tlsSock.on('error', reject)
+        tlsSock.write(
+          'GET /ws HTTP/1.1\r\n' +
+            `Host: 127.0.0.1:${upstreamPort}\r\n` +
+            'Upgrade: websocket\r\n' +
+            'Connection: Upgrade\r\n' +
+            'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n' +
+            'Sec-WebSocket-Version: 13\r\n\r\n',
+        )
+      })
+      expect(response).toMatch(/^HTTP\/1\.1 426/)
+    } finally {
+      tlsSock.destroy()
+    }
+  })
+
+  test('sequential requests on one tunnel reuse the upstream connection', async () => {
+    // Keep-alive agent on the direct path: the second request must not pay
+    // a fresh TCP+TLS handshake. One CONNECT tunnel, two GETs, one upstream
+    // connection.
+    upstreamConnections = 0
+    const tlsSock = await openConnectTlsTunnel(proxyPort, upstreamPort)
+    try {
+      const statuses = await new Promise<number[]>((resolve, reject) => {
+        let buf = ''
+        const statuses: number[] = []
+        const sendGet = (path: string) => {
+          tlsSock.write(
+            `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1:${upstreamPort}\r\n\r\n`,
+          )
+        }
+        tlsSock.on('error', reject)
+        tlsSock.on('data', chunk => {
+          buf += chunk.toString()
+          // Responses are chunked-encoded; each complete response ends
+          // with the zero-length chunk marker.
+          let end: number
+          while ((end = buf.indexOf('\r\n0\r\n\r\n')) !== -1) {
+            const resp = buf.slice(0, end + 7)
+            buf = buf.slice(end + 7)
+            const status = /HTTP\/[\d.]+ (\d+)/.exec(resp)
+            if (!status) continue
+            statuses.push(Number(status[1]))
+            if (statuses.length === 2) {
+              resolve(statuses)
+              return
+            }
+            sendGet(`/pool-${statuses.length + 1}`)
+          }
+        })
+        sendGet('/pool-1')
+      })
+      expect(statuses).toEqual([200, 200])
+      expect(upstreamConnections).toBe(1)
+    } finally {
+      tlsSock.destroy()
     }
   })
 })

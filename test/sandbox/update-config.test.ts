@@ -616,3 +616,40 @@ describe('SandboxManager.updateConfig integration (wrapWithSandbox)', () => {
     }
   })
 })
+
+describe('SandboxManager.initialize lifecycle', () => {
+  beforeEach(async () => {
+    await SandboxManager.reset()
+  })
+  afterEach(async () => {
+    await SandboxManager.reset()
+  })
+
+  const config = {
+    network: { allowedDomains: ['example.com'], deniedDomains: [] },
+    filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+  }
+
+  it('rejects a second initialize() until reset() lets it run again', async () => {
+    await SandboxManager.initialize(config)
+    expect(SandboxManager.getProxyPort()).toBeDefined()
+
+    // A silent no-op second initialize() would leave the sandbox running on
+    // the first config while the caller believes the new one applied.
+    await expect(SandboxManager.initialize(config)).rejects.toThrow(
+      /already initialized/i,
+    )
+
+    await SandboxManager.reset()
+    await SandboxManager.initialize(config)
+    expect(SandboxManager.getProxyPort()).toBeDefined()
+  })
+
+  it('dedupes concurrent initialize() calls instead of throwing', async () => {
+    await Promise.all([
+      SandboxManager.initialize(config),
+      SandboxManager.initialize(config),
+    ])
+    expect(SandboxManager.getProxyPort()).toBeDefined()
+  })
+})

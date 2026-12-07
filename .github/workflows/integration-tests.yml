@@ -43,10 +43,9 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          # Node 20 (Active LTS): Node 18 has no official windows-arm64
-          # build, so setup-node fails on the win/arm64 leg. engines is
-          # >=18.0.0 — this only pins the CI test version, not the floor.
-          node-version: '20'
+          # Node 26 (latest LTS), same major as the engines floor. Official
+          # windows-arm64 builds exist for 26, so the win/arm64 leg works.
+          node-version: '26'
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -216,7 +215,7 @@ jobs:
               apt-get install -y -qq bubblewrap socat python3 curl ca-certificates unzip gcc libseccomp-dev
               curl -fsSL https://bun.sh/install | bash
               export PATH="$HOME/.bun/bin:$PATH"
-              curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
+              curl -fsSL https://deb.nodesource.com/setup_26.x | bash -
               apt-get install -y -qq nodejs
               npm ci
               npm run build:seccomp

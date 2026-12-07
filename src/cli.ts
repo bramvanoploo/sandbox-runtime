@@ -261,6 +261,22 @@ async function main(): Promise<void> {
               winCommand = options.c
               logForDebugging(`Command string mode (-c): ${winCommand}`)
             } else if (commandArgs.length > 0) {
+              // A literal `"` in an argument cannot survive the trip
+              // through cmd.exe /d /s /c and the target's MSVCRT argv
+              // parser — both consume it (`""` collapses away), so the
+              // command would silently run with corrupted arguments.
+              // Reject loudly instead; -c mode lets the caller own the
+              // escaping.
+              const withQuote = commandArgs.find(arg => arg.includes('"'))
+              if (withQuote !== undefined) {
+                console.error(
+                  'Error: command argument contains a double quote, which ' +
+                    `cannot be passed through safely on Windows: ${withQuote}\n` +
+                    'Use -c <command> with cmd.exe escaping, or avoid ' +
+                    'double quotes in arguments.',
+                )
+                process.exit(1)
+              }
               // On Windows, cmd.exe /d /s /c treats POSIX single quotes as
               // literal characters; quote each argument with double quotes
               // and cmd metacharacter escaping.

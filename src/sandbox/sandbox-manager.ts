@@ -203,6 +203,12 @@ function createManager(legacySingleton: boolean): ISandboxManager {
   let muxProxyServer: MuxProxyServer | undefined
   let managerContext: HostNetworkManagerContext | undefined
   let initializationPromise: Promise<void> | undefined
+  // True once initialize() has completed successfully. Distinguishes
+  // "initializing" (concurrent callers dedupe on initializationPromise)
+  // from "initialized with THIS config" (a second initialize() must not
+  // silently no-op — the proxies/CA/monitors were built from the first
+  // config and never see the new one).
+  let initialized = false
   let resetPromise: Promise<void> | undefined
   let logMonitorShutdown: (() => void) | undefined
   let linuxMonitor: LinuxViolationMonitor | undefined
@@ -434,14 +440,14 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         config?.credentials?.allowPlaintextInject
           ? buildCredentialInjector()
           : undefined,
-      parentProxy,
+      getParentProxy: () => parentProxy,
       proxyAuthToken,
     })
 
     socksProxyServer = createSocksProxyServer({
       filter: (port: number, host: string) =>
         filterNetworkRequest(port, host, sandboxAskCallback),
-      parentProxy,
+      getParentProxy: () => parentProxy,
       proxyAuthToken: config?.network.allowUnauthenticatedSocksProxy
         ? undefined
         : proxyAuthToken,
@@ -489,6 +495,15 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       )
     }
     if (resetPromise) await resetPromise
+
+    if (initialized) {
+      throw new Error(
+        'SandboxManager is already initialized. Call reset() before ' +
+          'initialize() again — a second initialize() would be silently ' +
+          'ignored and the sandbox would keep running with the first ' +
+          'config.',
+      )
+    }
 
     // Return if already initializing
     if (initializationPromise) {
@@ -688,6 +703,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           socksProxyPort,
           linuxBridge,
         }
+        initialized = true
         logForDebugging('Network infrastructure initialized')
       } catch (error) {
         config = undefined
@@ -1483,7 +1499,9 @@ function createManager(legacySingleton: boolean): ISandboxManager {
    * reassigning `config` here takes effect on the next connection
    * with no proxy rebind and no port change — on every platform,
    * including Windows. This is what lets a host enable/deny domains
-   * for already-running sandboxed children.
+   * for already-running sandboxed children. `network.parentProxy`
+   * changes are live too: the proxies re-read the re-resolved parent
+   * per request through a getter.
    *
    * On macOS/Linux, new commands pick up filesystem changes when
    * their seatbelt profile / bwrap argv is generated. Already-running
@@ -1541,10 +1559,9 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         return envNames.has(entryName)
       })
     }
-    // Re-resolve parent proxy so hot-reload picks up changes. Note: the proxy
-    // servers capture `parentProxy` by value at creation, so changes here take
-    // effect only on re-initialize. This keeps the state consistent for the
-    // next initialize() call.
+    // Re-resolve parent proxy so hot-reload picks up changes. The proxy
+    // servers read `parentProxy` per request through a getter, so the new
+    // value applies to running sessions immediately — no re-initialize.
     parentProxy = resolveParentProxy(newConfig.network.parentProxy)
     logForDebugging('Sandbox configuration updated')
   }
@@ -1822,6 +1839,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     socksProxyServer = undefined
     managerContext = undefined
     initializationPromise = undefined
+    initialized = false
     parentProxy = undefined
   }
 

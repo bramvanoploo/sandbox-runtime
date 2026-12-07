@@ -1848,5 +1848,53 @@ describe('Config Validation', () => {
         }).success,
       ).toBe(false)
     })
+
+    test('rejects unknown keys in nested blocks and relative applyPath', () => {
+      // Strict schemas: a typo'd key fails loudly instead of being silently
+      // dropped — an ignored `denyReads` would quietly widen what the
+      // sandbox may read.
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          filesystem: { denyReads: ['/etc'], allowWrite: [], denyWrite: [] },
+        }).success,
+      ).toBe(false)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: { ...base.network, allowDomains: ['evil.example.com'] },
+        }).success,
+      ).toBe(false)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: {
+            ...base.network,
+            parentProxy: { sockPath: '/tmp/p.sock' },
+          },
+        }).success,
+      ).toBe(false)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          seccomp: { applyPath: 'node_modules/srt/bin/apply-seccomp' },
+        }).success,
+      ).toBe(false)
+
+      // Control: the same blocks with valid keys still parse.
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: {
+            ...base.network,
+            parentProxy: { http: 'http://127.0.0.1:3128' },
+          },
+          seccomp: { applyPath: '/usr/local/bin/apply-seccomp' },
+        }).success,
+      ).toBe(true)
+    })
   })
 })

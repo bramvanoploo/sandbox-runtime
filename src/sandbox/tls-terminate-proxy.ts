@@ -12,6 +12,7 @@
 import {
   createServer as createHttpsServer,
   request as httpsRequest,
+  Agent as HttpsAgent,
 } from 'node:https'
 import {
   request as httpRequest,
@@ -32,8 +33,7 @@ import {
 import { mintLeafCert, secureContextFor } from './mitm-leaf.js'
 import {
   connectViaParentProxy,
-  selectParentProxyUrl,
-  shouldBypassParentProxy,
+  resolveParentProxyUrl,
   stripHopByHop,
   type ResolvedParentProxy,
 } from './parent-proxy.js'
@@ -161,21 +161,34 @@ export function terminateAndForward(
     },
   })
 
+  // Keep-alive agent scoped to this tunnel: sequential requests through one
+  // CONNECT tunnel reuse a single upstream socket instead of paying a fresh
+  // TCP+TLS handshake per request. Destroyed when the client socket closes so
+  // idle sockets never outlive the tunnel. The parent-proxy path keeps fresh
+  // sockets per request (each needs its own CONNECT through the parent).
+  const upstreamAgent = new HttpsAgent({ keepAlive: true })
+  socket.once('close', () => upstreamAgent.destroy())
+
   inner.on('request', (req, res) => {
-    void forwardUpstream(filterRequest, mutateHeaders, req, res, target).catch(
-      err => {
-        logForDebugging(
-          `[tls-terminate] unexpected forward error: ${(err as Error).message}`,
-          { level: 'error' },
-        )
-        if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'text/plain' })
-          res.end('Internal Server Error')
-        } else {
-          res.destroy()
-        }
-      },
-    )
+    void forwardUpstream(
+      filterRequest,
+      mutateHeaders,
+      req,
+      res,
+      target,
+      upstreamAgent,
+    ).catch(err => {
+      logForDebugging(
+        `[tls-terminate] unexpected forward error: ${(err as Error).message}`,
+        { level: 'error' },
+      )
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' })
+        res.end('Internal Server Error')
+      } else {
+        res.destroy()
+      }
+    })
   })
   inner.on('tlsClientError', (err, sock) => {
     logForDebugging(
@@ -185,11 +198,20 @@ export function terminateAndForward(
     sock.destroy()
   })
   inner.on('upgrade', (_req, sock) => {
-    // WebSocket / non-HTTP over TLS — out of scope for now.
+    // WebSocket / non-HTTP over TLS — out of scope for now. Answer with a
+    // real HTTP status instead of an opaque reset so the client fails with
+    // a legible reason; excludeDomains is the documented way to tunnel
+    // such hosts opaquely.
+    sock.write(
+      'HTTP/1.1 426 Upgrade Required\r\n' +
+        'Connection: close\r\n' +
+        'Content-Length: 0\r\n' +
+        '\r\n',
+    )
+    sock.end()
     logForDebugging('[tls-terminate] upgrade request refused', {
       level: 'warn',
     })
-    sock.destroy()
   })
 
   const sockPath = createPrivateUnixSocketPath('tt')
@@ -251,6 +273,7 @@ async function forwardUpstream(
   req: IncomingMessage,
   res: ServerResponse,
   target: TerminateTarget,
+  upstreamAgent: HttpsAgent,
 ): Promise<void> {
   const path = originFormPath(req.url)
   if (path === null) {
@@ -291,11 +314,9 @@ async function forwardUpstream(
   // written, so mutated headers never reach an unverified server.
   mutateHeaders?.(fwdHeaders, target.hostname)
 
-  const parentUrl =
-    target.parentProxy &&
-    !shouldBypassParentProxy(target.parentProxy, target.hostname)
-      ? selectParentProxyUrl(target.parentProxy, { isHttps: true })
-      : undefined
+  const parentUrl = resolveParentProxyUrl(target.parentProxy, target.hostname, {
+    isHttps: true,
+  })
 
   let upstream: ReturnType<typeof httpsRequest>
   if (parentUrl) {
@@ -379,7 +400,7 @@ async function forwardUpstream(
         headers: fwdHeaders,
         ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
         ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
-        agent: false,
+        agent: upstreamAgent,
       },
       upRes => {
         res.writeHead(upRes.statusCode ?? 502, stripHopByHop(upRes.headers))
@@ -402,7 +423,15 @@ async function forwardUpstream(
   })
 
   body.on('error', () => upstream.destroy())
-  res.on('close', () => upstream.destroy())
+  res.on('close', () => {
+    // Parent-proxy sockets are single-use (one CONNECT per request): always
+    // tear down. On the keep-alive path a normally-completed response hands
+    // its socket back to the tunnel's pool — destroy only when the client
+    // went away mid-response.
+    if (parentUrl || (!upstream.destroyed && !res.writableEnded)) {
+      upstream.destroy()
+    }
+  })
   body.pipe(upstream)
 }
 

@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, posix } from 'node:path'
-import { createInterface } from 'node:readline'
 
 import { logForDebugging } from '../utils/debug.js'
 import type {
@@ -167,25 +166,62 @@ export function startLinuxSandboxViolationMonitor(
 
   const server: Server = createServer(conn => {
     let encodedCommand: string | undefined
-    const rl = createInterface({ input: conn })
-    rl.on('line', raw => {
-      if (!raw) return
-      let ev: ObserveEvent
-      try {
-        ev = JSON.parse(raw) as ObserveEvent
-      } catch {
+    // The observe socket is bind-mounted into the sandbox, so the peer is
+    // attacker-controlled: bound our own buffering. A newline-free stream
+    // would otherwise grow the host process without bound (readline keeps
+    // everything until a line completes), and checking only completed lines
+    // would kill legitimate bursts of events packed into one chunk. Decode
+    // complete lines from a capped Buffer — a multi-byte UTF-8 character
+    // can split across chunks, so never decode partial data.
+    const MAX_LINE_BYTES = 65536
+    let pending: Buffer = Buffer.alloc(0)
+    conn.on('data', (chunk: Buffer) => {
+      pending = pending.length ? Buffer.concat([pending, chunk]) : chunk
+      let start = 0
+      let nl: number
+      while ((nl = pending.indexOf(0x0a, start)) !== -1) {
+        const lineLen = nl - start
+        if (lineLen > MAX_LINE_BYTES) {
+          logForDebugging(
+            '[Sandbox Linux Monitor] observe line exceeded ' +
+              `${MAX_LINE_BYTES} bytes — dropping connection`,
+            { level: 'warn' },
+          )
+          conn.destroy()
+          return
+        }
+        const raw = pending.subarray(start, nl).toString('utf8')
+        start = nl + 1
+        if (!raw) continue
+        let ev: ObserveEvent
+        try {
+          ev = JSON.parse(raw) as ObserveEvent
+        } catch {
+          continue
+        }
+        // First line from each apply-seccomp instance is the encodedCommand
+        // header; subsequent lines may also carry it but the header is
+        // authoritative for this connection.
+        if (ev.encodedCommand && encodedCommand === undefined) {
+          encodedCommand = ev.encodedCommand
+        }
+        handleEvent(ev, encodedCommand ?? ev.encodedCommand)
+      }
+      if (pending.length - start > MAX_LINE_BYTES) {
+        logForDebugging(
+          '[Sandbox Linux Monitor] observe stream exceeded ' +
+            `${MAX_LINE_BYTES} bytes without a newline — dropping connection`,
+          { level: 'warn' },
+        )
+        conn.destroy()
         return
       }
-      // First line from each apply-seccomp instance is the encodedCommand
-      // header; subsequent lines may also carry it but the header is
-      // authoritative for this connection.
-      if (ev.encodedCommand && encodedCommand === undefined) {
-        encodedCommand = ev.encodedCommand
+      if (start > 0) {
+        pending =
+          start === pending.length ? Buffer.alloc(0) : pending.subarray(start)
       }
-      handleEvent(ev, encodedCommand ?? ev.encodedCommand)
     })
-    conn.on('error', () => rl.close())
-    conn.on('close', () => rl.close())
+    conn.on('error', () => {})
   })
 
   server.on('error', err => {
