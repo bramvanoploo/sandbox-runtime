@@ -318,9 +318,19 @@ Write-Host 'R7c ok: target_is_cmd recognises trailing-dot cmd.exe.'
 #        PROC_THREAD_ATTRIBUTE_PARENT_PROCESS-spawn under the
 #        runner's unrestricted token and escape job/winsta/mitigations)
 $hostPid = $PID
+# Runner discovery walks the parent chain with a Toolhelp32 snapshot
+# (pure kernel32): the original Get-CimInstance walk goes through
+# DCOM/RPC and hung past the 30s RExec watchdog on windows/arm64
+# (Win11) while staying fast on Server 2025 — keep WMI out of the
+# sandboxed probe. S1/S2 markers localise any future hang.
 $probeR9 = @"
 `$sig = '[DllImport("kernel32.dll",SetLastError=true)]public static extern System.IntPtr OpenProcess(uint a,bool b,uint p);'
+`$sig += '[DllImport("kernel32.dll",EntryPoint="CreateToolhelp32SnapshotW",SetLastError=true)]public static extern System.IntPtr CreateToolhelp32Snapshot(uint f,uint p);'
+`$sig += '[DllImport("kernel32.dll",EntryPoint="Process32FirstW",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool Process32First(System.IntPtr h,ref PROCESSENTRY32 e);'
+`$sig += '[DllImport("kernel32.dll",EntryPoint="Process32NextW",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool Process32Next(System.IntPtr h,ref PROCESSENTRY32 e);'
+`$sig += '[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct PROCESSENTRY32 { public uint dwSize; public uint cntUsage; public uint th32ProcessID; public System.IntPtr th32DefaultHeapID; public uint th32ModuleID; public uint th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string szExeFile; }'
 `$k32 = Add-Type -MemberDefinition `$sig -Name K32R -Namespace W -PassThru
+Write-Host 'S1: K32R ready'
 function Probe([string]`$tag, [int]`$targetPid) {
   # 0x0080 = PROCESS_CREATE_PROCESS
   `$h = `$k32::OpenProcess(0x0080, `$false, `$targetPid)
@@ -331,13 +341,22 @@ function Probe([string]`$tag, [int]`$targetPid) {
 }
 `$rp = 0
 `$cur = `$PID
-for (`$i = 0; `$i -lt 8; `$i++) {
-  `$p = Get-CimInstance Win32_Process -Filter "ProcessId=`$cur" -ea SilentlyContinue
-  if (-not `$p) { break }
-  if (`$p.Name -eq 'srt-win.exe') { `$rp = [int]`$p.ProcessId; break }
-  if (-not `$p.ParentProcessId) { break }
-  `$cur = `$p.ParentProcessId
-}
+`$h = `$k32::CreateToolhelp32Snapshot(2, 0)
+if (`$h.ToInt64() -ne -1) {
+  for (`$i = 0; `$i -lt 8 -and `$cur -ne 0; `$i++) {
+    `$e = New-Object 'W.K32R+PROCESSENTRY32'
+    `$e.dwSize = [Runtime.InteropServices.Marshal]::SizeOf(`$e)
+    `$ok = `$k32::Process32First(`$h, [ref]`$e)
+    while (`$ok) {
+      if (`$e.th32ProcessID -eq `$cur) { break }
+      `$ok = `$k32::Process32Next(`$h, [ref]`$e)
+    }
+    if (-not `$ok) { break }
+    if (`$e.szExeFile -eq 'srt-win.exe') { `$rp = `$cur; break }
+    `$cur = `$e.th32ParentProcessID
+  }
+} else { Write-Host 'S1b: CreateToolhelp32Snapshot failed' }
+Write-Host "S2: walk done rp=`$rp"
 Probe 'real-user' $hostPid
 if (`$rp -eq 0) { 'NORUNNER' } else { Probe 'runner' `$rp }
 "@
