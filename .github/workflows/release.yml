@@ -58,13 +58,13 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
       - run: sudo apt-get update && sudo apt-get install -y gcc libseccomp-dev
       - run: npm run build:seccomp
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: seccomp-${{ matrix.arch }}
           path: vendor/seccomp/${{ matrix.arch }}
@@ -81,7 +81,7 @@ jobs:
           - arch: arm64
             runner: windows-11-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
@@ -101,7 +101,7 @@ jobs:
           if (-not (Test-Path $exe)) { throw "$exe not found" }
           & $exe --version
           if ($LASTEXITCODE -ne 0) { throw "srt-win.exe --version exited $LASTEXITCODE" }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: srt-win-${{ matrix.arch }}
           path: vendor/srt-win/${{ matrix.arch }}
@@ -119,11 +119,11 @@ jobs:
       # Husky's prepare hook chokes on Windows runners; skip it.
       HUSKY: '0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: '20'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: srt-win-x64
           path: vendor/srt-win/x64
@@ -163,7 +163,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: npm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -184,28 +184,28 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
 
       - run: npm install -g npm@11
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: seccomp-x64
           path: vendor/seccomp/x64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: seccomp-arm64
           path: vendor/seccomp/arm64
       - run: chmod +x vendor/seccomp/*/apply-seccomp
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: srt-win-x64
           path: vendor/srt-win/x64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: srt-win-arm64
           path: vendor/srt-win/arm64
