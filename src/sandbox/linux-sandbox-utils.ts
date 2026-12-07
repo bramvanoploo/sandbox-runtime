@@ -1580,9 +1580,20 @@ export async function wrapCommandWithSandboxLinux(
       // command with full caps in the initial userns (CAP_SYS_ADMIN → remount
       // rw over --ro-bind / /). Force the userns and explicitly drop caps so
       // the sandboxed process cannot remount regardless of parent EUID.
-      // apply-seccomp does not need caps here — it creates its own nested
-      // userns to obtain CAP_SYS_ADMIN for its PID+mount unshare (see below).
+      // apply-seccomp needs no caps for its nested-userns trick — except on
+      // gated kernels (see the weaker-mode comment below): there its nested
+      // setgroups/uid_map writes fail unless the unsharing task held
+      // CAP_SETFCAP effective at unshare time, which is exactly what the
+      // weaker-mode path already passes. Pass the cap through whenever
+      // apply-seccomp runs; it drops every cap and sets PR_SET_NO_NEW_PRIVS
+      // before exec, so the sandboxed command still runs cap-free. The add
+      // is conditional because without the prefix the command itself runs
+      // directly under bwrap and would keep the cap — a real capability
+      // grant, which this path must never make.
       bwrapArgs.push('--unshare-user', '--cap-drop', 'ALL', '--proc', '/proc')
+      if (applySeccompPrefix) {
+        bwrapArgs.push('--cap-add', 'CAP_SETFCAP')
+      }
     } else {
       // --unshare-user: bwrap only auto-adds this when EUID != 0. In an
       // unprivileged container (Docker's default: EUID=0 without
