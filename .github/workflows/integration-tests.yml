@@ -16,7 +16,7 @@ jobs:
       matrix:
         include:
           - arch: x86-64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
             os: linux
           - arch: arm64
             runner: ubuntu-24.04-arm
@@ -25,7 +25,7 @@ jobs:
             runner: macos-15-intel
             os: macos
           - arch: arm64
-            runner: macos-14
+            runner: macos-15
             os: macos
           # Windows legs build srt-win, run the Rust smoke scripts,
           # then the TS integration suite (test/sandbox/winsrt.test.ts).
@@ -51,7 +51,10 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:
-          bun-version: 1.3.14
+          # 1.3.14's http server aborts keep-alive POST sockets with an
+          # unhandled 'error: aborted' (fails request-filter tests);
+          # fixed in 1.4.5.
+          bun-version: 1.4.5
 
       # ─── Windows: srt-win helper binary ─────────────────────────────
       # GitHub-hosted Windows runners run as a member of Administrators
@@ -186,7 +189,7 @@ jobs:
       matrix:
         include:
           - arch: x86-64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: arm64
             runner: ubuntu-24.04-arm
 

@@ -1590,12 +1590,21 @@ export async function wrapCommandWithSandboxLinux(
       // and EPERMs. Force the userns path so bwrap starts at all.
       //
       // --bind /proc /proc: apply-seccomp's nested-userns path writes
-      // /proc/self/setgroups and uid_map. Without --proc above, the
+      // /proc/self/uid_map. Without --proc above, the
       // --ro-bind / / leaves /proc read-only and those writes EROFS.
+      //
+      // --cap-add CAP_SETFCAP: kernels with the verify_root_map gate reject
+      // a uid_map containing parent-ns uid 0 unless the unsharing task held
+      // CAP_SETFCAP effective at unshare time. Root-in-container maps "0 0 1"
+      // and hits the gate; --cap-drop ALL would otherwise zero it. apply-seccomp
+      // drops every cap (bounding + effective) before exec'ing the worker and
+      // sets PR_SET_NO_NEW_PRIVS, so the sandboxed command still runs cap-free.
       bwrapArgs.push(
         '--unshare-user',
         '--cap-drop',
         'ALL',
+        '--cap-add',
+        'CAP_SETFCAP',
         '--bind',
         '/proc',
         '/proc',

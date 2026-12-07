@@ -76,6 +76,31 @@ function hasTool(name: string): boolean {
   return whereAll(name).length > 0
 }
 
+/**
+ * True on Windows Server SKUs (GHA `windows-latest` is one).
+ * cert_store.rs documents that under a Server SKU a restricted-token
+ * child resolves `CurrentUser` — HKCU and crypt32's logical store —
+ * to the HOST process's hive, so the CA written into the sandbox
+ * user's `HKU\<SID>\…\Root` is invisible to schannel in the child.
+ * Store-trust rows therefore cannot pass on Server runners (observed:
+ * SEC_E_UNTRUSTED_ROOT on Server 2025); the Windows 11 arm64 leg
+ * still exercises them end-to-end.
+ */
+function isWindowsServerSku(): boolean {
+  if (!isWindows) return false
+  const r = spawnSync(
+    'reg',
+    [
+      'query',
+      'HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion',
+      '/v',
+      'InstallationType',
+    ],
+    { encoding: 'utf8', timeout: 5_000 },
+  )
+  return r.status === 0 && /REG_SZ\s+Server/i.test(r.stdout)
+}
+
 function createTestConfig(
   allowedDomains: string[] = ['example.com'],
 ): SandboxRuntimeConfig {
@@ -1781,21 +1806,28 @@ describe.if(isWindows)('Windows sandbox: tlsTerminate (G)', () => {
     60_000,
   )
 
-  it('G8: System32 curl (Schannel) trusts via the sandbox-user Root install, NOT CURL_CA_BUNDLE', async () => {
-    // Schannel curl ignores CURL_CA_BUNDLE/SSL_CERT_FILE by design
-    // — trust comes from the sandbox user's `CurrentUser\Root`,
-    // which `windowsTrustCa` populated in beforeAll. Revocation is
-    // checked on the LEAF: minted leaves carry a CDP pointing at the
-    // proxy's `/srt.crl` (empty CRL), so no `--ssl-no-revoke` needed.
-    SandboxManager.updateConfig(createTlsTestConfig(['example.com']))
-    const sysCurl = `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\curl.exe`
-    const r = await runSandboxedUntil(
-      `"${sysCurl}" -sS -o NUL -w "%{http_code}" https://example.com/`,
-      x => x.status === 0,
-    )
-    expectStatus('G8', r, [0])
-    expect(r.stdout).toContain('200')
-  }, 60_000)
+  // Skips on Server SKUs — see isWindowsServerSku(): their
+  // restricted-token children resolve CurrentUser to the host hive,
+  // so schannel cannot see the sandbox user's Root store there.
+  it.skipIf(isWindowsServerSku())(
+    'G8: System32 curl (Schannel) trusts via the sandbox-user Root install, NOT CURL_CA_BUNDLE',
+    async () => {
+      // Schannel curl ignores CURL_CA_BUNDLE/SSL_CERT_FILE by design
+      // — trust comes from the sandbox user's `CurrentUser\Root`,
+      // which `windowsTrustCa` populated in beforeAll. Revocation is
+      // checked on the LEAF: minted leaves carry a CDP pointing at the
+      // proxy's `/srt.crl` (empty CRL), so no `--ssl-no-revoke` needed.
+      SandboxManager.updateConfig(createTlsTestConfig(['example.com']))
+      const sysCurl = `${process.env.SystemRoot ?? 'C:\\Windows'}\\System32\\curl.exe`
+      const r = await runSandboxedUntil(
+        `"${sysCurl}" -sS -o NUL -w "%{http_code}" https://example.com/`,
+        x => x.status === 0,
+      )
+      expectStatus('G8', r, [0])
+      expect(r.stdout).toContain('200')
+    },
+    60_000,
+  )
 
   it.skipIf(GIT === undefined)(
     'G8b: git schannel backend passes revocation via the served CRL (no schannelCheckRevoke=false)',

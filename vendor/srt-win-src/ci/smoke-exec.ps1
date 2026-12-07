@@ -222,10 +222,16 @@ Write-Host "R5 ok: outbound blocked for srt-sandbox (curl exit=$($r.exit))"
 $inRangeR = Bind-Listener ($PortHi..($PortLo+5))
 $portInR  = $inRangeR.LocalEndpoint.Port
 try {
-  $r = RExec @('--', $pwsh, '-NoProfile', '-Command',
-    "(Test-NetConnection 127.0.0.1 -Port $portInR " +
-    "-WarningAction SilentlyContinue).TcpTestSucceeded")
-  if ($r.out -notmatch '(?i)\bTrue\b') {
+  # Raw TcpClient probe, NOT Test-NetConnection: TNC pings first and
+  # imports the NetTCN module — on a loaded arm64 runner that blew the
+  # 30s RExec watchdog before the TCP test even ran. A permitted
+  # connect is sub-second; a WFP-dropped SYN still resolves inside the
+  # watchdog (~21s TCP timeout) as a clear FALSE.
+  $probe = '$c = [System.Net.Sockets.TcpClient]::new(); ' +
+    'try { $c.Connect(''127.0.0.1'', ' + $portInR + '); ''PROBE-TRUE'' } ' +
+    'catch { ''PROBE-FALSE'' } finally { $c.Dispose() }'
+  $r = RExec @('--', $pwsh, '-NoProfile', '-Command', $probe)
+  if ($r.out -notmatch 'PROBE-TRUE') {
     throw "R5b: loopback to in-range port $portInR did not succeed. raw: $($r.raw)"
   }
   Write-Host "R5b ok: in-range loopback permitted for srt-sandbox (port=$portInR)"
@@ -237,10 +243,15 @@ try {
 $outRange = Bind-Listener (50000, 50001, 50002, 49999)
 $portOut  = $outRange.LocalEndpoint.Port
 try {
-  $r = RExec @('--', $pwsh, '-NoProfile', '-Command',
-    "(Test-NetConnection 127.0.0.1 -Port $portOut " +
-    "-WarningAction SilentlyContinue).TcpTestSucceeded")
-  if ($r.out -match '(?i)\bTrue\b') {
+  # Raw TcpClient probe (see R5b): a blocked port is SYN-dropped, so
+  # the connect burns the ~21s TCP timeout before reporting FALSE —
+  # still inside the 30s watchdog, unlike Test-NetConnection's ping +
+  # module overhead stacked on top of that.
+  $probe = '$c = [System.Net.Sockets.TcpClient]::new(); ' +
+    'try { $c.Connect(''127.0.0.1'', ' + $portOut + '); ''PROBE-TRUE'' } ' +
+    'catch { ''PROBE-FALSE'' } finally { $c.Dispose() }'
+  $r = RExec @('--', $pwsh, '-NoProfile', '-Command', $probe)
+  if ($r.out -match 'PROBE-TRUE') {
     throw "R5c: loopback to out-of-range port $portOut succeeded. raw: $($r.raw)"
   }
   # Sanity: prove the listener was actually live (reachable from
