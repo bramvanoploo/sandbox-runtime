@@ -8,7 +8,7 @@ on:
 
 jobs:
   integration-tests:
-    name: Tests (${{ matrix.os }} / ${{ matrix.arch }})
+    name: Tests (${{ matrix.label || matrix.os }} / ${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
 
     strategy:
@@ -22,11 +22,17 @@ jobs:
             runner: ubuntu-24.04-arm
             os: linux
           - arch: x86-64
-            runner: macos-15-intel
+            runner: macos-26-intel
             os: macos
+            label: macos-26
           - arch: arm64
-            runner: macos-15
+            runner: macos-26
             os: macos
+            label: macos-26
+          - arch: arm64
+            runner: xcode-27
+            os: macos
+            label: macos-27
           # Windows legs build srt-win, run the Rust smoke scripts,
           # then the TS integration suite (test/sandbox/winsrt.test.ts).
           - arch: x86-64
@@ -173,7 +179,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: test-results-${{ matrix.os }}-${{ matrix.arch }}
+          name: test-results-${{ matrix.label || matrix.os }}-${{ matrix.arch }}
           path: |
             test-results/
             *.log
