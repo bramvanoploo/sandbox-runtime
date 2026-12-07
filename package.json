@@ -1,6 +1,6 @@
 {
   "name": "@bramvanoploo/sandbox-runtime",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "A general-purpose tool for wrapping security boundaries around arbitrary processes",
   "type": "module",
   "main": "./dist/index.js",
