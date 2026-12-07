@@ -231,7 +231,10 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         logForDebugging(
           `[tls-terminate] non-TLS bytes on CONNECT ${hostname}:${port}; opaque-tunnelling`,
         )
-        head = peeked.head
+        // peekForClientHello widens head to Buffer<ArrayBufferLike>; the
+        // bytes came from socket reads/concat, never shared memory, so
+        // narrowing back to the connect event's NonSharedBuffer is safe.
+        head = peeked.head as typeof head
       } else if (options.mitmCA) {
         logForDebugging(
           `[tls-terminate] policy exempts ${hostname}:${port}; opaque-tunnelling`,
