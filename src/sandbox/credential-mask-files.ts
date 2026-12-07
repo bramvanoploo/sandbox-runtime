@@ -84,7 +84,9 @@ export class MaskedFileStore {
     }
     // Atomic temp-write + rename so concurrent wrapWithSandbox() calls never
     // observe ENOENT while another bwrap process opens fakePath, and symlinks
-    // are replaced without being followed.
+    // are replaced without being followed. 0600: owner rw so the rewrite on
+    // each call succeeds; the bind into the sandbox is --ro-bind so the
+    // sandboxed process sees it read-only regardless of the host mode.
     const tmpPath = `${fakePath}.${randomUUID()}.tmp`
     fs.writeFileSync(tmpPath, sentinel, { mode: 0o600 })
     fs.renameSync(tmpPath, fakePath)

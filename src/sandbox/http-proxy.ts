@@ -62,7 +62,7 @@ export interface HttpProxyServerOptions {
    * Use for upstreams the proxy must not re-originate: mTLS services
    * (only the in-sandbox client holds the client certificate) and
    * certificate-pinning clients that reject the MITM CA. Note that
-   * `filterRequest` and `mutateHeaders` never see the HTTPS traffic to
+   * `getFilterRequest` and `getMutateHeaders` never see the HTTPS traffic to
    * these hosts; plain-HTTP proxy requests to them are unaffected (those
    * are readable without termination and keep the normal request pipeline).
    *
@@ -72,32 +72,27 @@ export interface HttpProxyServerOptions {
 
   /**
    * Per-request filter; runs on plain-HTTP proxy requests and on terminated
-   * HTTPS requests. See request-filter.ts.
-   */
-  filterRequest?: FilterRequestCallback
-
-  /**
-   * Dynamic lookup for `filterRequest`, allowing `updateConfig()` to swap
-   * the callback on a live proxy. Takes precedence over `filterRequest`.
+   * HTTPS requests. Looked up per request so `updateConfig()` can swap the
+   * callback on a live proxy. See request-filter.ts.
    */
   getFilterRequest?: () => FilterRequestCallback | undefined
 
   /**
    * Mutate forwarded headers on the TLS-terminated path, after the allow
-   * decision and before the upstream request is built. The upstream leg is
-   * always cert-verified (rejectUnauthorized defaults to true), so the TLS
-   * handshake fails before any mutated header bytes reach an unverified
-   * server. See {@link MutateForwardedHeaders}.
+   * decision and before the upstream request is built. Looked up per request
+   * so `updateConfig()` can swap the callback on a live proxy. The upstream
+   * leg is always cert-verified (rejectUnauthorized defaults to true), so
+   * the TLS handshake fails before any mutated header bytes reach an
+   * unverified server. See {@link MutateForwardedHeaders}.
    */
-  mutateHeaders?: MutateForwardedHeaders
   getMutateHeaders?: () => MutateForwardedHeaders | undefined
 
   /**
    * Mutate forwarded headers on the plain-HTTP path. Separate from
-   * `mutateHeaders` so callers can wire the TLS path only — credential
-   * injection over plaintext is opt-in.
+   * `getMutateHeaders` so callers can wire the TLS path only — credential
+   * injection over plaintext is opt-in. Looked up per request so
+   * `updateConfig()` can swap the callback on a live proxy.
    */
-  mutateHeadersPlaintext?: MutateForwardedHeaders
   getMutateHeadersPlaintext?: () => MutateForwardedHeaders | undefined
 
   /**
@@ -192,10 +187,8 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         return
       }
 
-      const activeFilterRequest =
-        options.getFilterRequest?.() ?? options.filterRequest
-      const activeMutateHeaders =
-        options.getMutateHeaders?.() ?? options.mutateHeaders
+      const activeFilterRequest = options.getFilterRequest?.()
+      const activeMutateHeaders = options.getMutateHeaders?.()
 
       // Decide upstream route:
       //   in-process TLS termination
@@ -383,8 +376,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         ...stripHopByHop(req.headers),
         host: normalizedHostHeader,
       }
-      const activeMutatePlaintext =
-        options.getMutateHeadersPlaintext?.() ?? options.mutateHeadersPlaintext
+      const activeMutatePlaintext = options.getMutateHeadersPlaintext?.()
       activeMutatePlaintext?.(fwdHeaders, hostname)
 
       // Decide upstream route: MITM unix socket > parent HTTP proxy > direct.
@@ -405,8 +397,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
 
       // Per-request filter applies to plain HTTP too — otherwise a sandboxed
       // client could bypass it by using http:// where the upstream serves it.
-      const activeFilterRequest =
-        options.getFilterRequest?.() ?? options.filterRequest
+      const activeFilterRequest = options.getFilterRequest?.()
       let body: Readable = req
       if (activeFilterRequest) {
         const ac = new AbortController()

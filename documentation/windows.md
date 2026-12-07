@@ -38,6 +38,7 @@ Configure under the `windows` key:
 - `windows.proxyPortRange` — `[low, high]` inclusive port range for the JS proxies (default `[60080, 60089]`; must match `windows-install --proxy-port-range`).
 - `windows.sublayerGuid` — Custom WFP sublayer GUID (omit to use the default).
 - `windows.srtWin.path` — Custom path to `srt-win` when embedding its CLI into a multicall binary (spawns pass `--srt-win` as `argv[1]`).
+- The `windows.sandboxUser` config key was removed — it was never read from configuration. The sandbox account name is chosen at install time: `windows-install --sandbox-user <name>` (default `srt-sandbox`).
 
 ## Known Limitations
 

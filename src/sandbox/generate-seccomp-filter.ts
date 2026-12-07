@@ -12,7 +12,7 @@ const applySeccompPathCache = new Map<string, string | null>()
 let cachedGlobalNpmPaths: string[] | null = null
 
 /**
- * Get paths to check for globally installed @anthropic-ai/sandbox-runtime package.
+ * Get paths to check for globally installed @bramvanoploo/sandbox-runtime package.
  * This is used as a fallback when the binaries aren't bundled (e.g., native builds).
  */
 function getGlobalNpmPaths(): string[] {
@@ -28,7 +28,7 @@ function getGlobalNpmPaths(): string[] {
       stdio: ['pipe', 'pipe', 'ignore'],
     }).trim()
     if (npmRoot) {
-      paths.push(join(npmRoot, '@anthropic-ai', 'sandbox-runtime'))
+      paths.push(join(npmRoot, '@bramvanoploo', 'sandbox-runtime'))
     }
   } catch {
     // npm not available or failed
@@ -38,13 +38,13 @@ function getGlobalNpmPaths(): string[] {
   const home = homedir()
   paths.push(
     // npm global (Linux/macOS)
-    join('/usr', 'lib', 'node_modules', '@anthropic-ai', 'sandbox-runtime'),
+    join('/usr', 'lib', 'node_modules', '@bramvanoploo', 'sandbox-runtime'),
     join(
       '/usr',
       'local',
       'lib',
       'node_modules',
-      '@anthropic-ai',
+      '@bramvanoploo',
       'sandbox-runtime',
     ),
     // npm global with prefix (common on macOS with homebrew)
@@ -53,7 +53,7 @@ function getGlobalNpmPaths(): string[] {
       'homebrew',
       'lib',
       'node_modules',
-      '@anthropic-ai',
+      '@bramvanoploo',
       'sandbox-runtime',
     ),
     // User-local npm global
@@ -62,7 +62,7 @@ function getGlobalNpmPaths(): string[] {
       '.npm',
       'lib',
       'node_modules',
-      '@anthropic-ai',
+      '@bramvanoploo',
       'sandbox-runtime',
     ),
     join(
@@ -70,7 +70,7 @@ function getGlobalNpmPaths(): string[] {
       '.npm-global',
       'lib',
       'node_modules',
-      '@anthropic-ai',
+      '@bramvanoploo',
       'sandbox-runtime',
     ),
   )

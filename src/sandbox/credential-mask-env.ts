@@ -45,43 +45,12 @@ export interface MaskedEnvBuildResult {
 }
 
 /**
- * For each `mode: "mask"` env-var entry: read the real value from `env`,
- * build the fake value (whole-value or structured per `extract`), register
- * sentinels in `registry`, and return the set-env map plus any entries
- * that degraded to unset.
- *
- * Whole-value mode (no `extract`): one sentinel keyed on the bare variable
- * name whose real value is the entire env value; the fake value *is* the
- * sentinel.
- *
- * Structured mode (`extract` set): one sentinel per distinct captured
- * value, keyed `env:<NAME>#<i>`; the fake value is the real value with
- * each captured span replaced by its sentinel. If the regex matches
- * nothing, the entry's `onExtractNoMatch` decides:
- * - `"warn"` (default): skip the entry with a loud stderr warning —
- *   fail-open, the variable passes through with its real value;
- * - `"deny"`: push the name to `degradeToUnsetNames` — fail-closed, the
- *   variable is unset inside the sandbox;
- * - `"error"`: throw, so nothing runs until the regex is fixed.
- *
- * Decoded mode (`decode: "jwt"`): the whole value is verified as a JWT
- * and replaced by a JWT-shaped fake registered as a caller-minted
- * sentinel; with `maskClaims`, each named top-level payload claim present
- * with a string value gets its own sentinel (keyed `env:<NAME>#<claim>`)
- * and the token is rebuilt around the modified payload — BOTH the whole
- * rebuilt token and each claim sentinel are registered under the same
- * injectHosts. A value that does not verify — or, with `maskClaims`,
- * verifies but has no named claim present as a string — fails open with a
- * loud stderr warning.
- *
- * A masked variable with no value in `env` is skipped — there is nothing
- * to protect, and emitting an unset (or set) var would change tool
- * behaviour (presence checks would flip).
- *
- * `mode: "deny"` entries are ignored here; the caller handles them
- * directly (they need no registry or host environment access).
+ * Applies the entry's `onExtractNoMatch` policy when a mask entry's
+ * credential could not be extracted or verified: `extract` matched
+ * nothing, or a `decode: "jwt"` value did not verify as a JWT. `cause`
+ * names the failure for the warning/error text.
  */
-function handleEnvNoMatch(
+function handleExtractionFailure(
   v: CredentialEnvVarConfig,
   cause: string,
   degradeToUnsetNames: string[],
@@ -147,6 +116,43 @@ function maskJwtValue(
   )
 }
 
+/**
+ * For each `mode: "mask"` env-var entry: read the real value from `env`,
+ * build the fake value (whole-value or structured per `extract`), register
+ * sentinels in `registry`, and return the set-env map plus any entries
+ * that degraded to unset.
+ *
+ * Whole-value mode (no `extract`): one sentinel keyed on the bare variable
+ * name whose real value is the entire env value; the fake value *is* the
+ * sentinel.
+ *
+ * Structured mode (`extract` set): one sentinel per distinct captured
+ * value, keyed `env:<NAME>#<i>`; the fake value is the real value with
+ * each captured span replaced by its sentinel. If the regex matches
+ * nothing, the entry's `onExtractNoMatch` decides:
+ * - `"warn"` (default): skip the entry with a loud stderr warning —
+ *   fail-open, the variable passes through with its real value;
+ * - `"deny"`: push the name to `degradeToUnsetNames` — fail-closed, the
+ *   variable is unset inside the sandbox;
+ * - `"error"`: throw, so nothing runs until the regex is fixed.
+ *
+ * Decoded mode (`decode: "jwt"`): the whole value is verified as a JWT
+ * and replaced by a JWT-shaped fake registered as a caller-minted
+ * sentinel; with `maskClaims`, each named top-level payload claim present
+ * with a string value gets its own sentinel (keyed `env:<NAME>#<claim>`)
+ * and the token is rebuilt around the modified payload — BOTH the whole
+ * rebuilt token and each claim sentinel are registered under the same
+ * injectHosts. A value that does not verify — or, with `maskClaims`,
+ * verifies but has no named claim present as a string — fails open with a
+ * loud stderr warning.
+ *
+ * A masked variable with no value in `env` is skipped — there is nothing
+ * to protect, and emitting an unset (or set) var would change tool
+ * behaviour (presence checks would flip).
+ *
+ * `mode: "deny"` entries are ignored here; the caller handles them
+ * directly (they need no registry or host environment access).
+ */
 export function buildMaskedEnvVars(
   envVars: readonly CredentialEnvVarConfig[],
   allowedDomains: readonly string[],
@@ -180,7 +186,7 @@ export function buildMaskedEnvVars(
         const cause = v.maskClaims?.length
           ? `decode "jwt" with maskClaims ${JSON.stringify(v.maskClaims)} that matched no verified JWT with maskable string claims`
           : `decode "jwt" but its value did not verify as a JWT`
-        handleEnvNoMatch(v, cause, degradeToUnsetNames)
+        handleExtractionFailure(v, cause, degradeToUnsetNames)
         continue
       }
       setEnvVars[v.name] = fake
@@ -207,7 +213,7 @@ export function buildMaskedEnvVars(
             ? `decode "jwt" with extract "${pattern}" that matched no verified JWT with maskable claims (maskClaims: ${JSON.stringify(v.maskClaims)})`
             : `decode "jwt" with extract "${pattern}" that matched no verified JWT`
           : `extract pattern "${pattern}" that matched nothing in the variable's value`
-      handleEnvNoMatch(v, cause, degradeToUnsetNames)
+      handleExtractionFailure(v, cause, degradeToUnsetNames)
       continue
     }
     setEnvVars[v.name] = extracted.fakeContent

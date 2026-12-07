@@ -130,6 +130,10 @@ export function extractAndSubstitute(
     )
     for (const cap of byLength) {
       const sentinel = sentinelByCapture.get(cap)!
+      // The callback declines masking by returning the capture itself
+      // (decode verification failed). Replacing a value with itself is a
+      // no-op, and its spans must not block other captures' duplicates —
+      // skip declined captures entirely.
       if (sentinel === cap) continue
       // Binary search / monotonic scan against sorted spans for O(N log S)
       // overlap checks instead of O(N * S).

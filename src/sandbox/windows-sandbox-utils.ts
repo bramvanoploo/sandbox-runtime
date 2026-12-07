@@ -389,7 +389,7 @@ const nodeArchToDir: Record<string, string> = { x64: 'x64', arm64: 'arm64' }
  * `windows.srtWin` instead of relying on this lookup — see
  * {@link resolveSrtWin}.
  *
- * Resolution via the optional `@anthropic-ai/sandbox-runtime-win32-*`
+ * Resolution via the optional `@bramvanoploo/sandbox-runtime-win32-*`
  * platform packages is added separately.
  *
  * @throws if none exist.

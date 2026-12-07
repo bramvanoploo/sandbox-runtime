@@ -68,11 +68,3 @@ export function loadConfigWithStatus(filePath: string): ConfigLoadResult {
     return { status: 'invalid' }
   }
 }
-
-/**
- * Load and validate sandbox configuration from a file
- */
-export function loadConfig(filePath: string): SandboxRuntimeConfig | null {
-  const res = loadConfigWithStatus(filePath)
-  return res.status === 'ok' ? res.config : null
-}

@@ -6,9 +6,47 @@ on:
 
 permissions:
   contents: read
+  actions: read
   id-token: write
 
 jobs:
+  wait-for-tests:
+    name: Wait for test pipeline (release commit)
+    # Fail-closed gate: tags don't trigger integration-tests.yml, so
+    # without this check a release could ship a commit whose pipeline
+    # failed or never ran. Polls instead of checking once — a release
+    # is often cut while the pipeline for that commit is still going.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wait for Tests workflow success
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          deadline=$(( $(date +%s) + 1800 ))
+          while :; do
+            # Latest run for this exact commit wins: a re-run that fails
+            # overrides an earlier green run, same as on the PR checks.
+            conclusion=$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/integration-tests.yml/runs?head_sha=$GITHUB_SHA&per_page=20" \
+              --jq '((.workflow_runs // []) | max_by(.created_at).conclusion) // "pending"')
+            case "$conclusion" in
+              success)
+                echo "Tests pipeline succeeded for ${GITHUB_SHA:0:7}."
+                exit 0
+                ;;
+              failed|cancelled|timed_out|startup_failure|stale|action_required)
+                echo "::error::Tests pipeline for ${GITHUB_SHA:0:7} ended '$conclusion'. Refusing to publish."
+                exit 1
+                ;;
+            esac
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+              echo "::error::Timed out after 30m waiting for the Tests pipeline on ${GITHUB_SHA:0:7} (state: $conclusion)."
+              exit 1
+            fi
+            sleep 30
+          done
+
   build-seccomp:
     name: Build seccomp (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
@@ -121,7 +159,7 @@ jobs:
 
   publish:
     name: Publish to npm
-    needs: [build-seccomp, build-srt-win, verify-package]
+    needs: [wait-for-tests, build-seccomp, build-srt-win, verify-package]
     runs-on: ubuntu-latest
     environment: npm
     steps:

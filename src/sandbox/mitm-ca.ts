@@ -5,13 +5,12 @@
  * sandbox-config.ts). If both paths are omitted, SRT generates an ephemeral
  * RSA-2048 self-signed CA into a temp directory; the cert path is what the
  * trust env vars point at. The caller is responsible for cleaning up via
- * `disposeMitmCA()` (SandboxManager.reset() does this).
+ * `disposeMitmCASync()` (SandboxManager.reset() does this).
  */
 
 import forge from 'node-forge'
 import { sign as cryptoSign } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { rootCertificates, type SecureContext } from 'node:tls'
@@ -80,7 +79,7 @@ export type MitmCA = {
    */
   crlUrl?: string
   /**
-   * True when SRT generated this CA into a temp directory. disposeMitmCA()
+   * True when SRT generated this CA into a temp directory. disposeMitmCASync()
    * removes that directory; user-supplied CAs are left alone.
    */
   ephemeral: boolean
@@ -190,18 +189,6 @@ function mitmCaDirs(ca: MitmCA): Set<string> {
     dirs.add(dirname(ca.keyPath))
   }
   return dirs
-}
-
-export async function disposeMitmCA(ca: MitmCA): Promise<void> {
-  for (const dir of mitmCaDirs(ca)) {
-    try {
-      await rm(dir, { recursive: true, force: true })
-    } catch (err) {
-      logForDebugging(`[mitm-ca] cleanup failed: ${(err as Error).message}`, {
-        level: 'warn',
-      })
-    }
-  }
 }
 
 export function disposeMitmCASync(ca: MitmCA): void {

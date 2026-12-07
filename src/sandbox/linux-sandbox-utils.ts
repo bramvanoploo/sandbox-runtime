@@ -268,9 +268,11 @@ function getEmptyReadOnlyDir(): string {
 // the deny rule stops applying inside it.
 let activeSandboxCount = 0
 
-// Forced cleanups so far. One zeroes the count under a wrap still in flight,
-// which from then on has nothing in it to give back.
-let forcedCleanups = 0
+// Monotonic count of forced cleanups. A forced cleanup zeroes
+// activeSandboxCount even under a wrap still in flight; from then on that
+// wrap has nothing in it to give back, so the generation check in
+// cleanupBwrapMountPoints() detects it.
+let forcedCleanupCount = 0
 
 let exitHandlerRegistered = false
 
@@ -326,7 +328,7 @@ export function cleanupBwrapMountPoints(opts?: {
     }
   } else {
     activeSandboxCount = 0
-    forcedCleanups++
+    forcedCleanupCount++
   }
 
   // Deepest first: a sandbox wrapped while another's directory mount point is
@@ -863,21 +865,58 @@ function pushReadDenyDirMounts(
   }
 }
 
+/**
+ * Mutable state shared by the three phases of generateFilesystemArgs:
+ * collectWriteAndDenyWriteArgs -> applyReadDenyAndMaskArgs ->
+ * layerDenyWriteAndRestackArgs. Each phase reads what the earlier phases
+ * produced and appends to args in emission order.
+ */
+interface FilesystemArgsState {
+  /** bwrap filesystem arguments, in emission order. */
+  args: string[]
+  /** Normalized allowOnly paths that got an rw bind. */
+  allowedWritePaths: string[]
+  /** Normalized allowWithinDeny paths (read-allowed inside denyRead). */
+  readAllowPaths: string[]
+  /**
+   * denyWithinAllow binds as [--ro-bind, source, dest] triples. Buffered and
+   * emitted after denyRead processing so that a denyRead tmpfs over an
+   * ancestor directory doesn't wipe them out.
+   */
+  denyWriteArgs: string[]
+  /**
+   * denyWrite dest -> the pre-resolution deny path it came from. denyWrite
+   * dests are canonicalized through symlinks but the denyRead tmpfs dirs and
+   * the write binds they are later compared against are not, so a dest
+   * reached via a symlink no longer matches them by string prefix. Both
+   * spellings name the same inode once bwrap resolves them, so the
+   * comparisons test both.
+   */
+  denyWriteRawDests: Map<string, string>
+  /**
+   * Map of dest -> source (/dev/null for read-deny, the sentinel fake for
+   * credential mask). Used to filter denyWriteArgs so that --ro-bind <host>
+   * <host> doesn't undo the mask, and to re-apply the correct source if a
+   * denyWrite ancestor bind re-exposes the dest.
+   */
+  maskedFiles: Map<string, string>
+  /**
+   * Directories masked by --tmpfs, in emission (shallow-first) order. Used
+   * to filter denyWriteArgs the same way: a dir in both deny lists must not
+   * get its host contents re-bound on top of its own tmpfs.
+   */
+  tmpfsDirs: string[]
+}
+
 function collectWriteAndDenyWriteArgs(
   writeConfig: FsWriteRestrictionConfig | undefined,
-  args: string[],
-): {
-  allowedWritePaths: string[]
-  denyWriteArgs: string[]
-  denyWriteRawDests: Map<string, string>
-} {
-  const allowedWritePaths: string[] = []
-  const denyWriteArgs: string[] = []
-  const denyWriteRawDests = new Map<string, string>()
+  state: FilesystemArgsState,
+): void {
+  const { args, allowedWritePaths, denyWriteArgs, denyWriteRawDests } = state
 
   if (!writeConfig) {
     args.push('--bind', '/', '/')
-    return { allowedWritePaths, denyWriteArgs, denyWriteRawDests }
+    return
   }
 
   args.push('--ro-bind', '/', '/')
@@ -923,8 +962,32 @@ function collectWriteAndDenyWriteArgs(
     allowedWritePaths.push(normalizedPath)
   }
 
-  const seenDenyWrite = new Set<string>()
-  const seenDenyWriteMountDests = new Set<string>()
+  // Two dedup sets, deliberately NOT merged into one:
+  // - processedDenyPaths: deny paths already handled (dedup at the top of
+  //   the loop) plus symlinks already masked.
+  // - mountedDenyDests: mount destinations already emitted, including
+  //   firstNonExistent ancestors mounted for OTHER deny paths that never
+  //   entered processedDenyPaths.
+  // A single set would break the firstNonExistent === normalizedPath case
+  // below: the deny path itself is added to processedDenyPaths before that
+  // check, so a merged set would skip its own /dev/null mount and leave the
+  // deny path unprotected.
+  const processedDenyPaths = new Set<string>()
+  const mountedDenyDests = new Set<string>()
+
+  // Mask a symlink by mounting /dev/null over it, preventing the symlink
+  // replacement attack. No-op when the path was already processed or already
+  // mounted as a destination for another deny path.
+  const mountDevNullAtSymlink = (symlink: string, rawPath: string): void => {
+    if (processedDenyPaths.has(symlink) || mountedDenyDests.has(symlink)) {
+      return
+    }
+    processedDenyPaths.add(symlink)
+    mountedDenyDests.add(symlink)
+    denyWriteArgs.push('--ro-bind', '/dev/null', symlink)
+    denyWriteRawDests.set(symlink, rawPath)
+  }
+
   for (const pathPattern of writeConfig.denyWithinAllow || []) {
     const rawPath = normalizePathForSandbox(pathPattern)
     if (rawPath.startsWith('/dev/')) continue
@@ -932,15 +995,8 @@ function collectWriteAndDenyWriteArgs(
     const normalizedPath = resolveSymlinkedDenyPath(rawPath)
     if (normalizedPath === null) {
       const unresolvableSymlink = findSymlinkInPath(rawPath, allowedWritePaths)
-      if (
-        unresolvableSymlink &&
-        !seenDenyWrite.has(unresolvableSymlink) &&
-        !seenDenyWriteMountDests.has(unresolvableSymlink)
-      ) {
-        seenDenyWrite.add(unresolvableSymlink)
-        seenDenyWriteMountDests.add(unresolvableSymlink)
-        denyWriteArgs.push('--ro-bind', '/dev/null', unresolvableSymlink)
-        denyWriteRawDests.set(unresolvableSymlink, rawPath)
+      if (unresolvableSymlink) {
+        mountDevNullAtSymlink(unresolvableSymlink, rawPath)
       }
       logForDebugging(
         `[Sandbox Linux] Deny path could not be resolved through symlinks, failing closed: ${rawPath}`,
@@ -954,20 +1010,12 @@ function collectWriteAndDenyWriteArgs(
     }
     if (normalizedPath.startsWith('/dev/')) continue
 
-    if (seenDenyWrite.has(normalizedPath)) continue
-    seenDenyWrite.add(normalizedPath)
+    if (processedDenyPaths.has(normalizedPath)) continue
+    processedDenyPaths.add(normalizedPath)
 
     const symlinkInPath = findSymlinkInPath(normalizedPath, allowedWritePaths)
     if (symlinkInPath) {
-      if (
-        !seenDenyWrite.has(symlinkInPath) &&
-        !seenDenyWriteMountDests.has(symlinkInPath)
-      ) {
-        seenDenyWrite.add(symlinkInPath)
-        seenDenyWriteMountDests.add(symlinkInPath)
-        denyWriteArgs.push('--ro-bind', '/dev/null', symlinkInPath)
-        denyWriteRawDests.set(symlinkInPath, rawPath)
-      }
+      mountDevNullAtSymlink(symlinkInPath, rawPath)
       logForDebugging(
         `[Sandbox Linux] Mounted /dev/null at symlink ${symlinkInPath} to prevent symlink replacement attack`,
       )
@@ -996,10 +1044,10 @@ function collectWriteAndDenyWriteArgs(
 
       if (ancestorIsWithinAllowedPath) {
         const firstNonExistent = findFirstNonExistentComponent(normalizedPath)
-        if (seenDenyWriteMountDests.has(firstNonExistent)) {
+        if (mountedDenyDests.has(firstNonExistent)) {
           continue
         }
-        seenDenyWriteMountDests.add(firstNonExistent)
+        mountedDenyDests.add(firstNonExistent)
 
         if (firstNonExistent !== normalizedPath) {
           denyWriteArgs.push(
@@ -1037,8 +1085,8 @@ function collectWriteAndDenyWriteArgs(
     )
 
     if (isWithinAllowedPath) {
-      if (!seenDenyWriteMountDests.has(normalizedPath)) {
-        seenDenyWriteMountDests.add(normalizedPath)
+      if (!mountedDenyDests.has(normalizedPath)) {
+        mountedDenyDests.add(normalizedPath)
         denyWriteArgs.push('--ro-bind', normalizedPath, normalizedPath)
         denyWriteRawDests.set(normalizedPath, rawPath)
       }
@@ -1048,26 +1096,31 @@ function collectWriteAndDenyWriteArgs(
       )
     }
   }
-
-  return { allowedWritePaths, denyWriteArgs, denyWriteRawDests }
 }
 
 function applyReadDenyAndMaskArgs(
   readConfig: FsReadRestrictionConfig | undefined,
   maskedFileBinds: Array<{ realPath: string; fakePath: string }> | undefined,
-  allowedWritePaths: string[],
-  readAllowPaths: string[],
-  args: string[],
-): { maskedFiles: Map<string, string>; tmpfsDirs: string[] } {
+  state: FilesystemArgsState,
+): void {
+  const { args, allowedWritePaths, readAllowPaths, maskedFiles, tmpfsDirs } =
+    state
   const readDenyPaths: string[] = []
-  const maskedFiles = new Map<string, string>()
-  const tmpfsDirs: string[] = []
 
+  // --tmpfs / would wipe all prior mounts (ro-bind /, write binds, deny binds).
+  // Expand a root deny into its direct children so the existing per-dir tmpfs
+  // + re-bind logic applies. Skip /proc and /dev: they're remounted by the
+  // caller after this function returns. Skip /sys: kernel interface, tmpfs
+  // over it breaks tooling and the host /sys is already read-only via ro-bind.
   const rootSkip = new Set(['proc', 'dev', 'sys'])
   for (const p of readConfig?.denyOnly || []) {
     if (normalizePathForSandbox(p) === '/') {
       for (const child of fs.readdirSync('/')) {
         if (rootSkip.has(child)) continue
+        // A top-level symlink (/bin -> usr/bin on usr-merged systems) points
+        // under another top-level directory that is masked in its own right.
+        // Masking it again at its target would re-hide that subtree after an
+        // allowRead such as /usr had restored it.
         if (isSymlink('/' + child)) continue
         readDenyPaths.push('/' + child)
       }
@@ -1146,19 +1199,19 @@ function applyReadDenyAndMaskArgs(
     maskedFiles.set(dest, fakePath)
     maskedFiles.set(realPath, fakePath)
   }
-
-  return { maskedFiles, tmpfsDirs }
 }
 
-function layerDenyWriteAndRestackArgs(
-  denyWriteArgs: string[],
-  denyWriteRawDests: Map<string, string>,
-  allowedWritePaths: string[],
-  readAllowPaths: string[],
-  maskedFiles: Map<string, string>,
-  tmpfsDirs: string[],
-  args: string[],
-): void {
+function layerDenyWriteAndRestackArgs(state: FilesystemArgsState): void {
+  const {
+    args,
+    allowedWritePaths,
+    readAllowPaths,
+    denyWriteArgs,
+    denyWriteRawDests,
+    maskedFiles,
+    tmpfsDirs,
+  } = state
+
   const isHiddenByTmpfs = (dest: string): boolean =>
     tmpfsDirs.some(tmpfsDir => {
       const underTmpfs = dest === tmpfsDir || dest.startsWith(tmpfsDir + '/')
@@ -1216,36 +1269,33 @@ async function generateFilesystemArgs(
   maskedFileBinds: Array<{ realPath: string; fakePath: string }> | undefined,
   maskedFileStoreDir: string | undefined,
 ): Promise<string[]> {
-  const args: string[] = []
-  const { allowedWritePaths, denyWriteArgs, denyWriteRawDests } =
-    collectWriteAndDenyWriteArgs(writeConfig, args)
-
-  const readAllowPaths = (readConfig?.allowWithinDeny || []).map(p =>
-    normalizePathForSandbox(p),
-  )
-  const { maskedFiles, tmpfsDirs } = applyReadDenyAndMaskArgs(
-    readConfig,
-    maskedFileBinds,
-    allowedWritePaths,
-    readAllowPaths,
-    args,
-  )
-
-  layerDenyWriteAndRestackArgs(
-    denyWriteArgs,
-    denyWriteRawDests,
-    allowedWritePaths,
-    readAllowPaths,
-    maskedFiles,
-    tmpfsDirs,
-    args,
-  )
-
-  if (maskedFileStoreDir !== undefined) {
-    args.push('--ro-bind', maskedFileStoreDir, maskedFileStoreDir)
+  const state: FilesystemArgsState = {
+    args: [],
+    allowedWritePaths: [],
+    readAllowPaths: (readConfig?.allowWithinDeny || []).map(p =>
+      normalizePathForSandbox(p),
+    ),
+    denyWriteArgs: [],
+    denyWriteRawDests: new Map(),
+    maskedFiles: new Map(),
+    tmpfsDirs: [],
   }
 
-  return args
+  collectWriteAndDenyWriteArgs(writeConfig, state)
+  applyReadDenyAndMaskArgs(readConfig, maskedFileBinds, state)
+  layerDenyWriteAndRestackArgs(state)
+
+  // INVARIANT: the fake-file store directory must never be writable from
+  // inside the sandbox. If it were, a sandboxed process could plant a
+  // symlink at a fake path and a later host-side write() would follow it,
+  // or replace a fake's content so the bind exposes attacker bytes. Emit
+  // last so it overlays any earlier --bind that covers the store dir
+  // (e.g. allowWrite: ['/tmp'] when the store is under os.tmpdir()).
+  if (maskedFileStoreDir !== undefined) {
+    state.args.push('--ro-bind', maskedFileStoreDir, maskedFileStoreDir)
+  }
+
+  return state.args
 }
 
 /**
@@ -1354,7 +1404,7 @@ export async function wrapCommandWithSandboxLinux(
   // spawned command exits. If wrapping fails below, the catch block
   // decrements so the count does not leak.
   activeSandboxCount++
-  const countedAfter = forcedCleanups
+  const countedAfter = forcedCleanupCount
 
   const bwrapArgs: string[] = ['--new-session', '--die-with-parent']
   let applySeccompPrefix: string | undefined
@@ -1372,7 +1422,7 @@ export async function wrapCommandWithSandboxLinux(
       if (!applySeccompPrefix) {
         logForDebugging(
           '[Sandbox Linux] apply-seccomp binary not available - unix socket blocking disabled. ' +
-            'Install @anthropic-ai/sandbox-runtime globally for full protection.',
+            'Install @bramvanoploo/sandbox-runtime globally for full protection.',
           { level: 'warn' },
         )
       } else {
@@ -1603,7 +1653,7 @@ export async function wrapCommandWithSandboxLinux(
 
     // INVARIANT: a wrap that hands out a command is in the count when it does,
     // whatever a forced cleanup did meanwhile: its caller gives one back.
-    if (forcedCleanups !== countedAfter) activeSandboxCount++
+    if (forcedCleanupCount !== countedAfter) activeSandboxCount++
     return wrappedCommand
   } catch (error) {
     // Undo the activeSandboxCount increment — the caller won't call
@@ -1611,7 +1661,7 @@ export async function wrapCommandWithSandboxLinux(
     // meanwhile deferred its removal to this wrap, so it runs here. After a
     // forced cleanup the count is of other sandboxes only: one taken from it
     // has their mount points removed while they run.
-    if (forcedCleanups === countedAfter) cleanupBwrapMountPoints()
+    if (forcedCleanupCount === countedAfter) cleanupBwrapMountPoints()
     throw error
   }
 }
