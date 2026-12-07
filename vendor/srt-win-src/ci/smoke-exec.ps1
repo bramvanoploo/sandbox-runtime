@@ -329,13 +329,18 @@ $probeR9 = @"
 `$sig += '[DllImport("kernel32.dll",EntryPoint="Process32FirstW",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool Process32First(System.IntPtr h,ref PROCESSENTRY32 e);'
 `$sig += '[DllImport("kernel32.dll",EntryPoint="Process32NextW",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool Process32Next(System.IntPtr h,ref PROCESSENTRY32 e);'
 `$sig += '[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct PROCESSENTRY32 { public uint dwSize; public uint cntUsage; public uint th32ProcessID; public System.IntPtr th32DefaultHeapID; public uint th32ModuleID; public uint th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string szExeFile; }'
-`$k32 = Add-Type -MemberDefinition `$sig -Name K32R -Namespace W -PassThru
+Add-Type -MemberDefinition `$sig -Name K32R -Namespace W
+# Resolve by type literal: -PassThru returned an Object[] (not the Type)
+# once the member definition grew past a single DllImport, and :: calls
+# on the array failed.
+`$k32 = [W.K32R]
 Write-Host 'S1: K32R ready'
 function Probe([string]`$tag, [int]`$targetPid) {
   # 0x0080 = PROCESS_CREATE_PROCESS
   `$h = `$k32::OpenProcess(0x0080, `$false, `$targetPid)
   `$le = [Runtime.InteropServices.Marshal]::GetLastWin32Error()
-  if (`$h -ne [System.IntPtr]::Zero) { "OPENED:`$tag pid=`$targetPid" }
+  if (`$null -eq `$h)                { "ERROR:`$tag pid=`$targetPid le=`$le" }
+  elseif (`$h -ne [System.IntPtr]::Zero) { "OPENED:`$tag pid=`$targetPid" }
   elseif (`$le -eq 5)                { "DENIED:`$tag pid=`$targetPid" }
   else                               { "OTHER:`$tag pid=`$targetPid le=`$le" }
 }
