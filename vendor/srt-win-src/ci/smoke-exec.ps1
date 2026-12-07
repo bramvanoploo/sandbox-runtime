@@ -323,9 +323,11 @@ $hostPid = $PID
 # DCOM/RPC and hung past the 30s RExec watchdog on windows/arm64
 # (Win11) while staying fast on Server 2025 — keep WMI out of the
 # sandboxed probe. S1/S2 markers localise any future hang.
+# NB: CreateToolhelp32Snapshot has NO A/W variants (takes no strings);
+# Process32First/Next DO (TCHAR szExeFile) — hence the mixed suffixes.
 $probeR9 = @"
 `$sig = '[DllImport("kernel32.dll",SetLastError=true)]public static extern System.IntPtr OpenProcess(uint a,bool b,uint p);'
-`$sig += '[DllImport("kernel32.dll",EntryPoint="CreateToolhelp32SnapshotW",SetLastError=true)]public static extern System.IntPtr CreateToolhelp32Snapshot(uint f,uint p);'
+`$sig += '[DllImport("kernel32.dll",EntryPoint="CreateToolhelp32Snapshot",SetLastError=true)]public static extern System.IntPtr CreateToolhelp32Snapshot(uint f,uint p);'
 `$sig += '[DllImport("kernel32.dll",EntryPoint="Process32FirstW",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool Process32First(System.IntPtr h,ref PROCESSENTRY32 e);'
 `$sig += '[DllImport("kernel32.dll",EntryPoint="Process32NextW",CharSet=CharSet.Unicode,SetLastError=true)]public static extern bool Process32Next(System.IntPtr h,ref PROCESSENTRY32 e);'
 `$sig += '[StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]public struct PROCESSENTRY32 { public uint dwSize; public uint cntUsage; public uint th32ProcessID; public System.IntPtr th32DefaultHeapID; public uint th32ModuleID; public uint th32ParentProcessID; public int pcPriClassBase; public uint dwFlags; [MarshalAs(UnmanagedType.ByValTStr,SizeConst=260)]public string szExeFile; }'
@@ -348,8 +350,11 @@ function Probe([string]`$tag, [int]`$targetPid) {
 `$cur = `$PID
 `$h = `$k32::CreateToolhelp32Snapshot(2, 0)
 if (`$h.ToInt64() -ne -1) {
+  # Resolve the nested struct via reflection - exact, no string type
+  # parsing (Windows PowerShell 5.1-safe).
+  `$t = [W.K32R].GetNestedType('PROCESSENTRY32')
   for (`$i = 0; `$i -lt 8 -and `$cur -ne 0; `$i++) {
-    `$e = New-Object 'W.K32R+PROCESSENTRY32'
+    `$e = [Activator]::CreateInstance(`$t)
     `$e.dwSize = [Runtime.InteropServices.Marshal]::SizeOf(`$e)
     `$ok = `$k32::Process32First(`$h, [ref]`$e)
     while (`$ok) {
