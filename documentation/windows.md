@@ -16,9 +16,9 @@ Programmatic helpers `installWindowsSandbox()` and `uninstallWindowsSandbox()` a
 
 ## Security Model
 
-- **Process isolation:** `srt-win.exe` performs a two-hop launch (`CreateProcessWithLogonW` as `srt-sandbox`, then a restricted token inside a job object), isolating `%USERPROFILE%`, `%TEMP%`, and `HKCU` and structurally blocking surrogate-spawn escapes.
-- **Network isolation:** A WFP filter at `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6` permits loopback only inside `windows.proxyPortRange` (default `60080–60089`) and blocks all other outbound connections from the `srt-sandbox` SID.
-- **Filesystem isolation:** At `initialize()`, the sandbox stamps additive, inheriting explicit ACEs for `srt-sandbox` without replacing existing security descriptors (`allowWrite` → `MODIFY` without `FILE_DELETE_CHILD`; `allowRead` → `READ|EXECUTE`; `denyRead`/`denyWrite` → `DENY` on target + `FILE_DELETE_CHILD` `DENY` on parent). `reset()` removes session ACEs (refcounted across concurrent hosts, with crash recovery on next `initialize()`). Glob patterns are expanded at `initialize()` time.
+- **Process isolation:** `srt-win.exe` (`x64` and `arm64`) + `state.db` (`%LOCALAPPDATA%\sandbox-runtime\state.db`, protected by a fail-closed DACL) perform a two-hop launch (`CreateProcessWithLogonW` as `srt-sandbox`, then a restricted token inside a job object), isolating `%USERPROFILE%`, `%TEMP%`, and `HKCU` and structurally blocking surrogate-spawn escapes. Both the broker and runner lock down their process and thread DACLs fail-closed.
+- **Network isolation:** WFP filters at `FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6` permit TCP loopback only inside `windows.proxyPortRange` (default `60080–60089`) and block all other outbound connections from the `srt-sandbox` SID, while `FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4/V6` blocks inbound accepts (`6` filters total).
+- **Filesystem isolation:** At `initialize()`, the sandbox stamps additive, inheriting explicit ACEs for `srt-sandbox` while preserving `SE_DACL_PROTECTED` and keeping pre-existing explicit `DENY` ACEs ahead of `srt-sandbox`'s `ALLOW` (`allowWrite` → `MODIFY` without `FILE_DELETE_CHILD`; `allowRead` → `READ|EXECUTE`; `denyRead`/`denyWrite` → `DENY` on target + `FILE_DELETE_CHILD` `DENY` on parent). `reset()` removes session ACEs (refcounted across concurrent hosts, with disk-before-DB-delete and crash recovery on next `initialize()`). Glob patterns are expanded at `initialize()` time.
 
 ## TLS Termination on Windows
 
@@ -29,7 +29,7 @@ import { windowsTrustCa } from '@bramvanoploo/sandbox-runtime'
 windowsTrustCa('/path/to/mitm-ca.crt') // or: srt-win user trust-ca <path>
 ```
 
-`initialize()` verifies the installed CA thumbprint matches the session CA. OpenSSL-backed clients (Node, Python, cargo, msys2 `curl`) use the injected env-var trust bundle (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, etc.).
+`initialize()` verifies the installed CA thumbprint matches the session CA; calling `windowsTrustCa()` with a rotated CA removes the previous thumbprint from `CurrentUser\Root`. OpenSSL-backed clients (Node, Python, cargo, msys2 `curl`) use the injected env-var trust bundle (`NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, etc.).
 
 ## Windows-Specific Configuration
 
@@ -37,7 +37,7 @@ Configure under the `windows` key:
 
 - `windows.proxyPortRange` — `[low, high]` inclusive port range for the JS proxies (default `[60080, 60089]`; must match `windows-install --proxy-port-range`).
 - `windows.sublayerGuid` — Custom WFP sublayer GUID (omit to use the default).
-- `windows.srtWin.path` — Custom path to `srt-win` when embedding its CLI into a multicall binary (spawns pass `--srt-win` as `argv[1]`).
+- `windows.srtWin.path` — Custom local drive-letter absolute path to `srt-win` when embedding its CLI into a multicall binary (UNC and drive-relative paths are rejected; spawns pass `--srt-win` as `argv[1]`).
 - The `windows.sandboxUser` config key was removed — it was never read from configuration. The sandbox account name is chosen at install time: `windows-install --sandbox-user <name>` (default `srt-sandbox`).
 
 ## Known Limitations

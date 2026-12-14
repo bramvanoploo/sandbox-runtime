@@ -53,8 +53,7 @@ pub const SANDBOX_GROUP: &str = "sandbox-runtime-users";
 
 /// Result of [`provision`] — the password is returned in clear so
 /// the caller can DPAPI-encrypt and persist it; it is not stored
-/// anywhere by this module.
-#[derive(Debug)]
+/// anywhere by this module. Zeroed on drop and redacted in `Debug`.
 pub struct ProvisionedUser {
     pub username: String,
     /// `S-1-5-21-…` of [`SANDBOX_USER`].
@@ -64,6 +63,24 @@ pub struct ProvisionedUser {
     /// 32 chars, freshly generated on every [`provision`] call (so
     /// re-running install rotates it).
     pub password: String,
+}
+
+impl std::fmt::Debug for ProvisionedUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProvisionedUser")
+            .field("username", &self.username)
+            .field("sid", &self.sid)
+            .field("group_sid", &self.group_sid)
+            .field("password", &"[redacted]")
+            .finish()
+    }
+}
+
+impl Drop for ProvisionedUser {
+    fn drop(&mut self) {
+        // SAFETY: writing zero bytes into a String's buffer keeps it valid UTF-8.
+        crate::util::zeroize_slice(unsafe { self.password.as_mut_vec() });
+    }
 }
 
 /// Result of [`status`]. Every field is independently observed so a
@@ -288,16 +305,34 @@ fn ensure_user(name: &str, we_own_it: bool) -> Result<String> {
         );
     }
     let mut comment_w = wstr("sandbox-runtime sandboxed-child account");
+    // RAII scrubbers so every retry/error/success path zeroes the
+    // temporary UTF-16 password buffer (and any discarded UTF-8 draw).
+    struct ZeroizeU16(Vec<u16>);
+    impl Drop for ZeroizeU16 {
+        fn drop(&mut self) {
+            crate::util::zeroize_slice(&mut self.0);
+        }
+    }
+    struct ZeroizeString(Option<String>);
+    impl Drop for ZeroizeString {
+        fn drop(&mut self) {
+            if let Some(ref mut s) = self.0 {
+                // SAFETY: zero bytes are valid UTF-8.
+                crate::util::zeroize_slice(unsafe { s.as_mut_vec() });
+            }
+        }
+    }
     // Bound in the header (defense-in-depth) *and* in the inner
     // `attempt + 1 < MAX_PW_ATTEMPTS` guards — the last iteration
     // falls through to the standard error branches, and if a future
     // edit widens the guard the header still stops the loop.
     for attempt in 0..MAX_PW_ATTEMPTS {
-        let password = gen_password().context("generate sandbox password")?;
-        let mut pw_w = wstr(&password);
+        let mut password =
+            ZeroizeString(Some(gen_password().context("generate sandbox password")?));
+        let mut pw_w = ZeroizeU16(wstr(password.0.as_deref().unwrap()));
         let info = USER_INFO_1 {
             usri1_name: PWSTR(name_w.as_mut_ptr()),
-            usri1_password: PWSTR(pw_w.as_mut_ptr()),
+            usri1_password: PWSTR(pw_w.0.as_mut_ptr()),
             usri1_password_age: 0,
             usri1_priv: USER_PRIV_USER,
             usri1_home_dir: PWSTR::null(),
@@ -310,19 +345,25 @@ fn ensure_user(name: &str, we_own_it: bool) -> Result<String> {
         };
         let rc = unsafe { NetUserAdd(PCWSTR::null(), 1, &info as *const _ as *const u8, None) };
         if rc == 0 {
-            return Ok(password);
+            return Ok(password.0.take().unwrap());
         }
         if rc == NERR_PasswordTooShort && attempt + 1 < MAX_PW_ATTEMPTS {
-            diag_2245("NetUserAdd", attempt, &password);
+            diag_2245("NetUserAdd", attempt, password.0.as_deref().unwrap());
             continue;
         }
         if rc != NERR_UserExists {
             return Err(anyhow!("NetUserAdd({name}): {rc}"));
         }
+        if !we_own_it {
+            bail!(
+                "account '{name}' already exists and was not created by \
+                 srt-win (refusing to rotate its password)"
+            );
+        }
         // Already exists — rotate the password so the credential file
         // about to be (re)written matches.
         let info1003 = USER_INFO_1003 {
-            usri1003_password: PWSTR(pw_w.as_mut_ptr()),
+            usri1003_password: PWSTR(pw_w.0.as_mut_ptr()),
         };
         let rc = unsafe {
             NetUserSetInfo(
@@ -334,7 +375,11 @@ fn ensure_user(name: &str, we_own_it: bool) -> Result<String> {
             )
         };
         if rc == NERR_PasswordTooShort && attempt + 1 < MAX_PW_ATTEMPTS {
-            diag_2245("NetUserSetInfo(1003)", attempt, &password);
+            diag_2245(
+                "NetUserSetInfo(1003)",
+                attempt,
+                password.0.as_deref().unwrap(),
+            );
             continue;
         }
         if rc != 0 {
@@ -343,7 +388,7 @@ fn ensure_user(name: &str, we_own_it: bool) -> Result<String> {
             ));
         }
         ensure_dont_expire(name, &name_w)?;
-        return Ok(password);
+        return Ok(password.0.take().unwrap());
     }
     bail!(
         "ensure_user({name}): password rejected by local policy after \
@@ -393,6 +438,11 @@ fn ensure_dont_expire(name: &str, name_w: &[u16]) -> Result<()> {
     let mut buf: *mut u8 = std::ptr::null_mut();
     let rc = unsafe { NetUserGetInfo(PCWSTR::null(), pcwstr(name_w), 1, &mut buf) };
     if rc != 0 {
+        if !buf.is_null() {
+            unsafe {
+                let _ = NetApiBufferFree(Some(buf as *const c_void));
+            }
+        }
         return Err(anyhow!("NetUserGetInfo({name}, level=1): {rc}"));
     }
     let cur_flags = unsafe { (*(buf as *const USER_INFO_1)).usri1_flags };

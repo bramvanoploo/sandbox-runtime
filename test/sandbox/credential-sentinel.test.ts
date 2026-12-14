@@ -1,4 +1,4 @@
-import { describe, test, expect } from 'bun:test'
+import { describe, test, expect, spyOn } from 'bun:test'
 import { SentinelRegistry } from '../../src/sandbox/credential-sentinel.js'
 import { mintFakeJwt } from '../../src/sandbox/credential-decode.js'
 
@@ -85,5 +85,66 @@ describe('SentinelRegistry.prune', () => {
     const headers = { authorization: `Bearer ${plain}` }
     reg.substituteInHeaders(headers, 'api.x.com', eq)
     expect(headers.authorization).toBe('Bearer real-plain')
+  })
+})
+
+describe('SentinelRegistry header-unsafe warning', () => {
+  // Run with a known SRT_DEBUG state and restore it afterwards so the
+  // registry warning (which logs via logForDebugging) is deterministic.
+  function withCleanEnv(fn: () => void): void {
+    const saved = process.env.SRT_DEBUG
+    delete process.env.SRT_DEBUG
+    try {
+      fn()
+    } finally {
+      if (saved === undefined) delete process.env.SRT_DEBUG
+      else process.env.SRT_DEBUG = saved
+    }
+  }
+
+  test('warns by name (never the value) when the value is header-unsafe', () => {
+    withCleanEnv(() => {
+      process.env.SRT_DEBUG = '1'
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        const reg = new SentinelRegistry()
+        reg.register('bad', 'pw\x01with-control', ['api.x.com'])
+        expect(warnSpy).toHaveBeenCalledTimes(1)
+        const msg = warnSpy.mock.calls[0]![0] as string
+        expect(msg).toContain('bad')
+        expect(msg).not.toContain('with-control')
+      } finally {
+        warnSpy.mockRestore()
+      }
+    })
+  })
+
+  test('warns again when a re-register makes the value header-unsafe', () => {
+    withCleanEnv(() => {
+      process.env.SRT_DEBUG = '1'
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        const reg = new SentinelRegistry()
+        reg.register('cred', 'plain-value', ['api.x.com'])
+        expect(warnSpy).not.toHaveBeenCalled()
+        reg.register('cred', 'pw\nnewline', ['api.x.com'])
+        expect(warnSpy).toHaveBeenCalledTimes(1)
+      } finally {
+        warnSpy.mockRestore()
+      }
+    })
+  })
+
+  test('stays silent when SRT_DEBUG is unset', () => {
+    withCleanEnv(() => {
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      try {
+        const reg = new SentinelRegistry()
+        reg.register('bad', 'pw\x01with-control', ['api.x.com'])
+        expect(warnSpy).not.toHaveBeenCalled()
+      } finally {
+        warnSpy.mockRestore()
+      }
+    })
   })
 })

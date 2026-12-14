@@ -579,7 +579,17 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 // Same config — early-out only if COMPLETE.
                 let us = user::status(name)?;
                 let mv = existing.as_ref().map(|s| s.marker_version);
-                if us.exists && us.in_sandbox_group && mv == Some(install::SETUP_VERSION) {
+                let live_sid = us.sid.as_deref();
+                let marker_sid = existing.as_ref().map(|s| s.sandbox_user_sid.as_str());
+                let sid_match = live_sid.is_some()
+                    && st.user_sid.as_deref() == live_sid
+                    && marker_sid == live_sid;
+                if us.exists
+                    && us.in_builtin_users
+                    && us.in_sandbox_group
+                    && mv == Some(install::SETUP_VERSION)
+                    && sid_match
+                {
                     eprintln!(
                         "srt-win: already installed (sublayer={sl:?}, \
                          port_range={}-{}, sandbox_user='{name}', \
@@ -590,9 +600,10 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 }
                 eprintln!(
                     "srt-win: partial install detected \
-                     (user_provisioned={}, marker_version={:?}) — \
+                     (user_provisioned={}, in_builtin_users={}, \
+                     marker_version={:?}, sid_match={sid_match}) — \
                      completing",
-                    us.exists, mv,
+                    us.exists, us.in_builtin_users, mv,
                 );
                 // Fall through; the steps are idempotent.
             }
@@ -793,6 +804,8 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 false,
             )
             .context("spawn runner for egress probe")?;
+            // Scrub decrypted credential before process::exit (which skips Drop).
+            drop(cred);
             let probe = match code {
                 0 => "blocked",
                 3 => "connected",
@@ -1239,10 +1252,10 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 }),
                 quiet,
             )?;
-            // `cred` drops here → `SandboxCred::Drop` zeroes the
-            // password. process::exit skips destructors, so the
-            // per-exec restore guard's Drop must be explicit
-            // BEFORE it.
+            // `process::exit` skips destructors, so explicitly drop `cred`
+            // (`SandboxCred::Drop` zeroes the password) and `per_exec_guard`
+            // BEFORE exiting.
+            drop(cred);
             drop(per_exec_guard);
             std::process::exit(code as i32);
         }
@@ -1277,23 +1290,6 @@ fn is_elevated() -> anyhow::Result<bool> {
     }
 }
 
-/// Hard elevation gate: returns an error (no UAC relaunch) when not
-/// admin. The granular admin mutators self-elevate via
-/// [`maybe_self_elevate`], so this currently has no caller — it's
-/// retained as the non-interactive counterpart for code paths that
-/// must NOT pop a UAC prompt, hence `allow(dead_code)`.
-#[allow(dead_code)]
-fn require_elevated() -> anyhow::Result<()> {
-    if is_elevated()? {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!(
-            "this command requires elevation — run from an \
-             administrator prompt"
-        ))
-    }
-}
-
 /// If not already elevated, re-launch ourselves with the same
 /// argv via `ShellExecuteExW(verb="runas")` — one UAC prompt —
 /// wait for the elevated child, and return its exit code. If
@@ -1319,8 +1315,8 @@ fn require_elevated() -> anyhow::Result<()> {
 fn maybe_self_elevate(args: &[OsString]) -> anyhow::Result<Option<i32>> {
     use anyhow::Context;
     use srt_win::launch::quote_arg;
-    use srt_win::util::wstr;
-    use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
+    use srt_win::util::{OwnedHandle, wstr};
+    use windows::Win32::Foundation::{ERROR_CANCELLED, GetLastError};
     use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
     use windows::Win32::UI::Shell::{
         SEE_MASK_NO_CONSOLE, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -1375,7 +1371,7 @@ fn maybe_self_elevate(args: &[OsString]) -> anyhow::Result<Option<i32>> {
             std::process::exit(10);
         }
         return Err(anyhow::anyhow!(
-            "ShellExecuteExW(runas): {} ({}",
+            "ShellExecuteExW(runas): {} ({})",
             std::io::Error::from_raw_os_error(err.0 as i32),
             err.0,
         ));
@@ -1386,20 +1382,17 @@ fn maybe_self_elevate(args: &[OsString]) -> anyhow::Result<Option<i32>> {
             "ShellExecuteExW returned no process handle"
         ));
     }
-    let wait = unsafe { WaitForSingleObject(h, INFINITE) };
+    let h = OwnedHandle(h);
+    let wait = unsafe { WaitForSingleObject(h.raw(), INFINITE) };
     if wait == windows::Win32::Foundation::WAIT_FAILED {
         let err = std::io::Error::last_os_error();
-        unsafe {
-            let _ = CloseHandle(h);
-        }
         return Err(anyhow::anyhow!(
             "WaitForSingleObject(elevated child): {err}"
         ));
     }
     let mut code: u32 = 1;
     unsafe {
-        GetExitCodeProcess(h, &mut code).context("GetExitCodeProcess(elevated child)")?;
-        let _ = CloseHandle(h);
+        GetExitCodeProcess(h.raw(), &mut code).context("GetExitCodeProcess(elevated child)")?;
     }
     // 259 (STILL_ACTIVE) after a successful wait is a real exit
     // code (the wait already proved the process exited), not the

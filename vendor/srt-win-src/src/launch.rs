@@ -130,20 +130,16 @@ pub fn run_lockdown(
     target_args: &[String],
     env_overlay: &[(String, String)],
 ) -> Result<u32> {
-    // 1) Self-protect: rewrite this process's DACL so the child can't
-    //    `OpenProcess` us. The child shares the runner's user SID, so
-    //    without this it could open the runner with
+    // 1) Self-protect: rewrite this process's and thread's DACLs so the
+    //    child can't `OpenProcess`/`OpenThread` us. The child shares the
+    //    runner's user SID, so without this it could open the runner with
     //    `PROCESS_CREATE_PROCESS` and parent-spawn under the runner's
     //    unrestricted token, escaping the job/winsta/mitigations.
     //    `extra_allow = None` — we run as `srt-sandbox`; an
     //    `srt-sandbox:FA` ACE here would match the child and undo the
-    //    protection. First so the protection holds on every later
-    //    error path. Best-effort — log on failure but don't abort,
-    //    since a runner without self-protect is still strictly safer
-    //    than no sandbox.
-    if let Err(e) = self_protect::install_broker_dacl(None) {
-        eprintln!("srt-win: WARNING: install_broker_dacl: {e:#}");
-    }
+    //    protection. First and fail-closed so the protection holds on
+    //    every later path.
+    self_protect::install_broker_dacl(None).context("install_broker_dacl (runner self-protect)")?;
 
     // 2) Restricted token. Each handle is RAII-owned so any `?`
     //    below closes whatever was already opened.
@@ -215,11 +211,12 @@ pub fn run_lockdown(
         | MITIGATION_IMAGE_LOAD_NO_REMOTE
         | MITIGATION_IMAGE_LOAD_NO_LOW_LABEL;
     let std_handles = collect_inheritable_std_handles();
-    let mut handle_list: Vec<HANDLE> = std_handles
-        .iter()
-        .copied()
-        .filter(|h| !h.0.is_null())
-        .collect();
+    let mut handle_list: Vec<HANDLE> = Vec::with_capacity(3);
+    for h in std_handles {
+        if !h.0.is_null() && !handle_list.contains(&h) {
+            handle_list.push(h);
+        }
+    }
     if handle_list.is_empty() {
         return Err(anyhow!(
             "no std handle is inheritable; refusing to spawn. \
@@ -595,7 +592,7 @@ pub fn build_cmdline(exe: &Path, args: &[String]) -> String {
 /// to [`set_*`] must outlive `self` — the kernel reads them by
 /// pointer at `CreateProcess` time.
 struct ProcThreadAttrs {
-    storage: Vec<u8>,
+    storage: Vec<u64>,
 }
 
 impl ProcThreadAttrs {
@@ -611,7 +608,8 @@ impl ProcThreadAttrs {
                 "InitializeProcThreadAttributeList sizing returned 0"
             ));
         }
-        let mut storage = vec![0u8; size];
+        let mut storage = vec![0u64; size.div_ceil(size_of::<u64>())];
+        let mut cap = storage.len() * size_of::<u64>();
         unsafe {
             InitializeProcThreadAttributeList(
                 Some(LPPROC_THREAD_ATTRIBUTE_LIST(
@@ -619,7 +617,7 @@ impl ProcThreadAttrs {
                 )),
                 count,
                 None,
-                &mut size,
+                &mut cap,
             )
             .context("InitializeProcThreadAttributeList")?;
         }

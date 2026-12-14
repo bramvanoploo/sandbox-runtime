@@ -37,20 +37,16 @@
 
 use anyhow::{Context, Result, anyhow};
 use std::ffi::c_void;
-use std::mem::size_of;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
     SE_KERNEL_OBJECT, SetSecurityInfo,
 };
-use windows::Win32::Security::{
-    ACL, ACL_REVISION, AddAccessAllowedAce, DACL_SECURITY_INFORMATION, GetLengthSid, InitializeAcl,
-    PROTECTED_DACL_SECURITY_INFORMATION,
-};
-use windows::Win32::System::Threading::{GetCurrentProcess, PROCESS_ALL_ACCESS};
+use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
 use windows::core::PWSTR;
 
-use crate::sid::LocalPsid;
+use crate::acl::{Allow, Mask, NO_INHERIT, SID_BUILTIN_ADMINS, SID_SYSTEM, build_allow_dacl};
 
 /// Open `current_exe()` with `share_mode = FILE_SHARE_READ` only (no
 /// `FILE_SHARE_WRITE|FILE_SHARE_DELETE`) and return the handle. While
@@ -77,82 +73,49 @@ pub fn share_lock_current_exe() -> Result<std::fs::File> {
         .context("open current_exe with FILE_SHARE_READ-only")
 }
 
-/// Owner-Rights well-known SID (`S-1-3-4`). An ALLOW ACE on this SID
-/// REPLACES the implicit `READ_CONTROL|WRITE_DAC` the object's owner
-/// otherwise gets. Mask is `READ_CONTROL` for consistency with
-/// [`crate::acl::Allow::OWNER_RIGHTS`]; mask-0 would also work here
-/// (this path uses kernel `SetSecurityInfo`, which doesn't drop
-/// mask-0 ACEs the way `SetNamedSecurityInfoW` does), but
-/// `READ_CONTROL` is the project convention.
-const SID_OWNER_RIGHTS: &str = "S-1-3-4";
-const READ_CONTROL: u32 = 0x0002_0000;
-const SID_SYSTEM: &str = "S-1-5-18";
-const SID_BUILTIN_ADMINS: &str = "S-1-5-32-544";
-
-/// Rewrite the current process's DACL to SYSTEM + Admins +
-/// `OWNER_RIGHTS:READ_CONTROL`, plus an optional `extra_allow:FA`
-/// ACE. The broker passes its real-user SID so non-elevated
-/// real-user tools can still query/debug it; the runner passes
-/// `None` (see module doc). Idempotent — safe to call once per
-/// `srt-win exec` / `runner` invocation.
+/// Rewrite the current process's AND current thread's DACLs to
+/// SYSTEM + Admins + `OWNER_RIGHTS:READ_CONTROL`, plus an optional
+/// `extra_allow:GENERIC_ALL` ACE. Using `GENERIC_ALL` lets the same
+/// aligned ACL map cleanly to `PROCESS_ALL_ACCESS` on the process
+/// object and `THREAD_ALL_ACCESS` on the thread object. The broker
+/// passes its real-user SID so non-elevated real-user tools can still
+/// query/debug it; the runner passes `None` (see module doc).
+/// Idempotent — safe to call once per `srt-win exec` / `runner`
+/// invocation.
 pub fn install_broker_dacl(extra_allow: Option<&str>) -> Result<()> {
-    // RAII over `ConvertStringSidToSidW` → freed via `LocalFree` on
-    // drop.
-    let system = LocalPsid::from_string(SID_SYSTEM)?;
-    let admins = LocalPsid::from_string(SID_BUILTIN_ADMINS)?;
-    let owner_rights = LocalPsid::from_string(SID_OWNER_RIGHTS)?;
-    let extra = extra_allow.map(LocalPsid::from_string).transpose()?;
-
-    // (sid, mask) — SYSTEM/Admins (and the optional extra SID) get
-    // full access; OWNER_RIGHTS gets READ_CONTROL only.
-    let mut aces: Vec<(windows::Win32::Security::PSID, u32)> = Vec::with_capacity(4);
-    aces.push((system.as_psid(), PROCESS_ALL_ACCESS.0));
-    if let Some(ref e) = extra {
-        aces.push((e.as_psid(), PROCESS_ALL_ACCESS.0));
+    let mut aces = Vec::with_capacity(4);
+    aces.push(Allow(SID_SYSTEM, Mask::GENERIC_ALL, NO_INHERIT));
+    if let Some(e) = extra_allow {
+        aces.push(Allow(e, Mask::GENERIC_ALL, NO_INHERIT));
     }
-    aces.push((admins.as_psid(), PROCESS_ALL_ACCESS.0));
-    aces.push((owner_rights.as_psid(), READ_CONTROL));
+    aces.push(Allow(SID_BUILTIN_ADMINS, Mask::GENERIC_ALL, NO_INHERIT));
+    aces.push(Allow::OWNER_RIGHTS);
 
-    // ACL size = header + Σ(ACE fixed prefix + SID body). The fixed
-    // prefix of an ACCESS_ALLOWED_ACE is 8 bytes (Header 4 + Mask 4);
-    // `SidStart` is the first DWORD of the SID, so total per-ACE =
-    // 8 + GetLengthSid.
-    const ACE_FIXED: usize = 8;
-    let mut total = size_of::<ACL>();
-    for (s, _) in &aces {
-        let len = unsafe { GetLengthSid(*s) } as usize;
-        if len == 0 {
-            return Err(anyhow!("GetLengthSid returned 0"));
-        }
-        total += ACE_FIXED + len;
-    }
-    total = (total + 3) & !3; // DWORD-align
-
-    let mut buf = vec![0u8; total];
-    let acl = buf.as_mut_ptr() as *mut ACL;
+    let acl = build_allow_dacl(&aces).context("build self-protect DACL")?;
     unsafe {
-        InitializeAcl(acl, total as u32, ACL_REVISION).context("InitializeAcl")?;
-        for (s, mask) in &aces {
-            AddAccessAllowedAce(acl, ACL_REVISION, *mask, *s).context("AddAccessAllowedAce")?;
-        }
         // PROTECTED strips inherited ACEs — without it the user
-        // SID's default "full access to own process" inherited
+        // SID's default "full access to own process/thread" inherited
         // grant fires and the rewrite is a no-op.
-        let r = SetSecurityInfo(
-            GetCurrentProcess(),
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(acl),
-            None,
-        );
-        if r.is_err() {
-            return Err(anyhow!("SetSecurityInfo(broker process DACL): {r:?}"));
+        for (handle, label) in [
+            (GetCurrentProcess(), "process"),
+            (GetCurrentThread(), "thread"),
+        ] {
+            let r = SetSecurityInfo(
+                handle,
+                SE_KERNEL_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(acl.as_ptr()),
+                None,
+            );
+            if r.is_err() {
+                return Err(anyhow!("SetSecurityInfo(broker {label} DACL): {r:?}"));
+            }
         }
     }
-    // `buf` can drop here — `SetSecurityInfo` copies the ACL into
-    // the kernel object's SECURITY_DESCRIPTOR.
+    // `acl` can drop here — `SetSecurityInfo` copies the ACL into
+    // the kernel objects' SECURITY_DESCRIPTORs.
 
     // Diagnostic: read back and dump the DACL as SDDL so CI can
     // confirm exactly what's on the broker process. Gated on

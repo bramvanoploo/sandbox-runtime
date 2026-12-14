@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use std::ffi::c_void;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree};
+use windows::Win32::Foundation::{HANDLE, HLOCAL, LocalFree};
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows::Win32::Security::{
     GetLengthSid, GetTokenInformation, LookupAccountNameW, LookupAccountSidW, PSID, SID_NAME_USE,
@@ -17,7 +17,7 @@ use windows::Win32::Security::{
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::PWSTR;
 
-use crate::util::{from_pwstr, local_free, pcwstr, wstr};
+use crate::util::{OwnedHandle, from_pwstr, local_free, pcwstr, wstr};
 
 /// RAII wrapper for a `PSID` returned by `ConvertStringSidToSidW`.
 /// Freed via `LocalFree` on drop.
@@ -146,8 +146,10 @@ pub fn lookup_account_sid(name: &str) -> Result<String> {
         if cb_sid == 0 {
             return Err(anyhow!("LookupAccountNameW({name}): account not found"));
         }
-        let mut sid_buf = vec![0u8; cb_sid as usize];
+        let mut sid_buf = vec![0u32; (cb_sid as usize).div_ceil(4)];
+        cb_sid = (sid_buf.len() * 4) as u32;
         let mut dom_buf = vec![0u16; cch_dom.max(1) as usize];
+        cch_dom = dom_buf.len() as u32;
         LookupAccountNameW(
             windows::core::PCWSTR::null(),
             pcwstr(&name_w),
@@ -187,6 +189,7 @@ pub fn lookup_account_name(sid_str: &str) -> Result<String> {
     }
     let mut name = vec![0u16; cch_name as usize];
     let mut dom = vec![0u16; cch_dom.max(1) as usize];
+    cch_dom = dom.len() as u32;
     unsafe {
         LookupAccountSidW(
             windows::core::PCWSTR::null(),
@@ -207,18 +210,22 @@ pub fn current_user_sid() -> Result<String> {
     unsafe {
         let mut tok = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).context("OpenProcessToken")?;
+        let tok = OwnedHandle(tok);
         let mut len = 0u32;
-        let _ = GetTokenInformation(tok, TokenUser, None, 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
-        let r = GetTokenInformation(
-            tok,
+        let _ = GetTokenInformation(tok.raw(), TokenUser, None, 0, &mut len);
+        if len == 0 {
+            return Err(anyhow!("GetTokenInformation(TokenUser) sizing returned 0"));
+        }
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let cap = (buf.len() * 8) as u32;
+        GetTokenInformation(
+            tok.raw(),
             TokenUser,
             Some(buf.as_mut_ptr() as *mut c_void),
-            len,
+            cap,
             &mut len,
-        );
-        let _ = CloseHandle(tok);
-        r.context("GetTokenInformation(TokenUser)")?;
+        )
+        .context("GetTokenInformation(TokenUser)")?;
         let tu = &*(buf.as_ptr() as *const TOKEN_USER);
         psid_to_string(tu.User.Sid)
     }

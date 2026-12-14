@@ -1,7 +1,13 @@
 import { describe, test, expect, beforeAll, afterAll } from 'bun:test'
 import { createServer as createHttpServer } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
-import { connect as netConnect, type Server, type AddressInfo } from 'node:net'
+import {
+  connect as netConnect,
+  createServer as createNetServer,
+  type Server,
+  type Socket,
+  type AddressInfo,
+} from 'node:net'
 import { connect as tlsConnect, type TLSSocket } from 'node:tls'
 import { spawn } from 'node:child_process'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -227,6 +233,136 @@ describe('tls-terminate-proxy: end-to-end through createHttpProxyServer', () => 
       await new Promise<void>(r => chained.close(() => r()))
       parent.closeAllConnections?.()
       await new Promise<void>(r => parent.close(() => r()))
+    }
+  })
+
+  test('TLS over parent proxy: full round-trip 200 (tunnel → upstream TLS → relay)', async () => {
+    // Upstream TLS server with a leaf for upstream.local signed by the
+    // fixture CA, so the proxy's outbound tlsConnect (ca: CA_PEM,
+    // servername: upstream.local) verifies over the parent's tunnel.
+    const upCert = mintLeafCert(ca, 'upstream.local')
+    const upLeafOnly = upCert.certPem.match(
+      /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----\r?\n?/,
+    )![0]
+    const tlsUp = createHttpsServer(
+      { cert: upLeafOnly, key: upCert.keyPem },
+      (req, res) => {
+        req.resume()
+        req.on('end', () => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ path: req.url, via: 'tls-over-parent' }))
+        })
+      },
+    )
+    await new Promise<void>(r => tlsUp.listen(0, '127.0.0.1', r))
+    const tlsUpPort = (tlsUp.address() as AddressInfo).port
+
+    // Rewriting parent: any CONNECT tunnels to the TLS upstream regardless
+    // of the requested target.
+    const parentConnects: string[] = []
+    const parent = createHttpServer()
+    parent.on('connect', (req, clientSock) => {
+      parentConnects.push(req.url ?? '')
+      const up = netConnect(tlsUpPort, '127.0.0.1', () => {
+        clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        up.pipe(clientSock)
+        clientSock.pipe(up)
+      })
+      up.on('error', () => clientSock.destroy())
+    })
+    await new Promise<void>(r => parent.listen(0, '127.0.0.1', r))
+    const parentPort = (parent.address() as AddressInfo).port
+
+    const chained = createHttpProxyServer({
+      filter: () => true,
+      mitmCA: ca,
+      tlsTerminateUpstreamCA: CA_PEM,
+      getParentProxy: () =>
+        resolveParentProxy({
+          http: `http://127.0.0.1:${parentPort}`,
+          noProxy: '',
+        }),
+    })
+    await new Promise<void>(r => chained.listen(0, '127.0.0.1', r))
+    const port = (chained.address() as AddressInfo).port
+    try {
+      const r = await curlViaProxy(port, 'https://upstream.local/via-parent-ok')
+      expect(r.exit).toBe(0)
+      expect(r.status).toBe(200)
+      expect(JSON.parse(r.body)).toEqual({
+        path: '/via-parent-ok',
+        via: 'tls-over-parent',
+      })
+      expect(parentConnects).toEqual(['upstream.local:443'])
+    } finally {
+      await new Promise<void>(r => chained.close(() => r()))
+      parent.closeAllConnections?.()
+      await new Promise<void>(r => parent.close(() => r()))
+      tlsUp.closeAllConnections?.()
+      await new Promise<void>(r => tlsUp.close(() => r()))
+    }
+  })
+
+  test('TLS over parent proxy with a non-TLS upstream fails the handshake → 502', async () => {
+    // The parent tunnels the CONNECT fine, but the upstream speaks plaintext:
+    // the proxy's outbound TLS handshake gets garbage and must fail closed
+    // with 502 instead of hanging or leaking the tunnel. The garbage is sent
+    // as a SEPARATE chunk after the 200: Bun's TLS never reads bytes that
+    // openConnectTunnel unshifts onto the paused socket before attach (Node
+    // does), so a same-chunk write would hang the test under bun only —
+    // production runs on Node (engines >= 26.13), where both orderings fail
+    // closed. The delay forces the garbage to arrive after tls.connect
+    // attaches, exercising the same contract under both runtimes.
+    const plainSockets: Socket[] = []
+    const plainUp = createNetServer(s => {
+      plainSockets.push(s)
+      setTimeout(() => s.write('not-tls\r\n'), 30)
+    })
+    await new Promise<void>(r => plainUp.listen(0, '127.0.0.1', r))
+    const plainPort = (plainUp.address() as AddressInfo).port
+
+    const parent = createHttpServer()
+    const parentSockets: Socket[] = []
+    parent.on('connect', (_req, clientSock) => {
+      parentSockets.push(clientSock)
+      const up = netConnect(plainPort, '127.0.0.1', () => {
+        clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+        up.pipe(clientSock)
+        clientSock.pipe(up)
+      })
+      up.on('error', () => clientSock.destroy())
+    })
+    await new Promise<void>(r => parent.listen(0, '127.0.0.1', r))
+    const parentPort = (parent.address() as AddressInfo).port
+
+    const chained = createHttpProxyServer({
+      filter: () => true,
+      mitmCA: ca,
+      tlsTerminateUpstreamCA: CA_PEM,
+      getParentProxy: () =>
+        resolveParentProxy({
+          http: `http://127.0.0.1:${parentPort}`,
+          noProxy: '',
+        }),
+    })
+    await new Promise<void>(r => chained.listen(0, '127.0.0.1', r))
+    const port = (chained.address() as AddressInfo).port
+    try {
+      const r = await curlViaProxy(
+        port,
+        'https://upstream.local/handshake-fails',
+      )
+      expect(r.status).toBe(502)
+    } finally {
+      await new Promise<void>(r => chained.close(() => r()))
+      // Bun keeps the CONNECT-upgraded connection tracked after
+      // closeAllConnections(), so parent.close() would hang — destroy it
+      // explicitly (the chaining test above does the same after its 403).
+      for (const s of parentSockets) s.destroy()
+      parent.closeAllConnections?.()
+      await new Promise<void>(r => parent.close(() => r()))
+      for (const s of plainSockets) s.destroy()
+      await new Promise<void>(r => plainUp.close(() => r()))
     }
   })
 

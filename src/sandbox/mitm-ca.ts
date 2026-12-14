@@ -34,6 +34,9 @@ const getTBSCertificate = (
 const PEM_CERT_BLOCK =
   /-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g
 
+const PEM_KEY_BLOCK =
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/
+
 export type MitmCA = {
   certPath: string
   keyPath: string
@@ -55,6 +58,13 @@ export type MitmCA = {
   cert: forge.pki.Certificate
   /** Parsed CA private key. RSA only. */
   key: forge.pki.rsa.PrivateKey
+  /** Cached CA Subject Key Identifier bytes for leaf AKI extensions. */
+  subjectKeyId: string
+  /** Lazily generated per-session RSA leaf keypair shared across minted leaves. */
+  leafKeyPair?: {
+    publicKey: forge.pki.rsa.PublicKey
+    keyPem: string
+  }
   /** Per-hostname cache of leaf certs minted against this CA. */
   leafCerts: Map<string, LeafCert>
   /** Per-hostname cache of TLS SecureContexts wrapping the leaf certs. */
@@ -218,12 +228,17 @@ function writeTrustBundle(
   caCertPem: string,
   extraCaCertPaths?: string[],
 ): string {
-  const parts = [caCertPem.trim(), ...rootCertificates]
+  // Extract only CERTIFICATE blocks from caCertPem and NODE_EXTRA_CA_CERTS
+  // so a combined cert+key PEM never leaks a private key into the
+  // sandbox-readable trust bundle (0o644).
+  const caBlocks = caCertPem.match(PEM_CERT_BLOCK)
+  const parts = [...(caBlocks ?? [caCertPem.trim()]), ...rootCertificates]
   // Honour extra roots the parent process trusts (e.g. a corporate CA).
   const extra = process.env.NODE_EXTRA_CA_CERTS
   if (extra) {
     try {
-      parts.push(readFileSync(extra, 'utf8').trim())
+      const extraCerts = readFileSync(extra, 'utf8').match(PEM_CERT_BLOCK)
+      if (extraCerts) parts.push(...extraCerts)
     } catch {
       // Missing/unreadable NODE_EXTRA_CA_CERTS: ignore, same as Node does.
     }
@@ -371,8 +386,14 @@ function loadCA(
   keyPath: string,
   extraCaCertPaths?: string[],
 ): MitmCA {
-  const certPem = readPem(certPath, 'CERTIFICATE', 'tlsTerminate.caCertPath')
-  const keyPem = readPem(keyPath, 'PRIVATE KEY', 'tlsTerminate.caKeyPath')
+  const rawCertPem = readPem(certPath, 'CERTIFICATE', 'tlsTerminate.caCertPath')
+  // Strip any non-certificate PEM blocks (e.g. private keys in combined PEMs)
+  // so ca.certPem never leaks private key material into leaf chains or bundles.
+  const certBlocks = rawCertPem.match(PEM_CERT_BLOCK)
+  const certPem = certBlocks ? certBlocks.join('\n') + '\n' : rawCertPem
+  const rawKeyPem = readPem(keyPath, 'PRIVATE KEY', 'tlsTerminate.caKeyPath')
+  const keyMatch = rawKeyPem.match(PEM_KEY_BLOCK)
+  const keyPem = keyMatch ? keyMatch[0] + '\n' : rawKeyPem
 
   let cert: forge.pki.Certificate
   let key: forge.pki.PrivateKey
@@ -389,6 +410,22 @@ function loadCA(
     // node-forge can only sign with RSA private keys.
     throw new Error(`tlsTerminate.caKeyPath: CA key at ${keyPath} must be RSA`)
   }
+  const rsaKey = key as forge.pki.rsa.PrivateKey
+  const certPub = cert.publicKey as Partial<forge.pki.rsa.PublicKey>
+  if (
+    !certPub.n ||
+    !certPub.e ||
+    !certPub.n.equals(rsaKey.n) ||
+    !certPub.e.equals(rsaKey.e)
+  ) {
+    throw new Error(
+      `tlsTerminate: CA certificate at ${certPath} does not match private key at ${keyPath}`,
+    )
+  }
+
+  // Generate CRL before creating temp dirs so signing failures leak nothing.
+  const subjectKeyId = caSubjectKeyId(cert)
+  const crlDer = generateEmptyCrl(cert, keyPem)
 
   // The CA files are the user's; the trust bundle still needs an SRT-owned
   // directory of its own.
@@ -403,10 +440,11 @@ function loadCA(
     certPem,
     keyPem,
     cert,
-    key: key as forge.pki.rsa.PrivateKey,
+    key: rsaKey,
+    subjectKeyId,
     leafCerts: new Map(),
     secureContexts: new Map(),
-    crlDer: generateEmptyCrl(cert, keyPem),
+    crlDer,
     ephemeral: false,
   }
 }
@@ -439,6 +477,8 @@ function generateEphemeralCA(extraCaCertPaths?: string[]): MitmCA {
   signCertificateNative(cert, keyPem)
 
   const certPem = pki.certificateToPem(cert)
+  const subjectKeyId = caSubjectKeyId(cert)
+  const crlDer = generateEmptyCrl(cert, keyPem)
 
   // Write cert + trust bundle to a readable dir, and isolate the ephemeral
   // CA private key in its own 0o700 dir so dirname(SSL_CERT_FILE) never
@@ -460,9 +500,10 @@ function generateEphemeralCA(extraCaCertPaths?: string[]): MitmCA {
     keyPem,
     cert,
     key: keys.privateKey,
+    subjectKeyId,
     leafCerts: new Map(),
     secureContexts: new Map(),
-    crlDer: generateEmptyCrl(cert, keyPem),
+    crlDer,
     ephemeral: true,
   }
 }

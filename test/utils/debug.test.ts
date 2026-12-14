@@ -1,5 +1,5 @@
 import { describe, test, expect, afterEach, spyOn } from 'bun:test'
-import { logForDebugging } from '../../src/utils/debug.js'
+import { logForDebugging, redactSecrets } from '../../src/utils/debug.js'
 
 describe('logForDebugging', () => {
   const savedDebug = process.env.SRT_DEBUG
@@ -77,5 +77,39 @@ describe('logForDebugging', () => {
     } finally {
       errSpy.mockRestore()
     }
+  })
+})
+
+describe('redactSecrets', () => {
+  test('masks values under token/secret/password keys at any depth', () => {
+    const out = redactSecrets({
+      network: { parentProxy: { http: 'http://u:p@proxy:3128' } },
+      apiToken: 'sk-live',
+      nested: { clientSecret: 's3cr3t', keep: 'ok' },
+      list: [{ password: 'hunter2' }, 'plain'],
+    }) as Record<string, unknown>
+    expect(out).toEqual({
+      network: { parentProxy: { http: 'http://u:p@proxy:3128' } },
+      apiToken: '***',
+      nested: { clientSecret: '***', keep: 'ok' },
+      list: [{ password: '***' }, 'plain'],
+    })
+  })
+
+  test('masks whole values, not substrings, even when nested objects', () => {
+    const out = redactSecrets({ token: { inner: 'x' } }) as Record<
+      string,
+      unknown
+    >
+    expect(out).toEqual({ token: '***' })
+  })
+
+  test('leaves non-secret keys and primitives untouched', () => {
+    expect(redactSecrets({ a: 1, b: true, c: null, d: 'plain' })).toEqual({
+      a: 1,
+      b: true,
+      c: null,
+      d: 'plain',
+    })
   })
 })

@@ -71,6 +71,19 @@ pub fn local_free(p: *mut c_void) {
     }
 }
 
+/// Overwrite every element of `buf` with its default (zero) value using
+/// volatile writes followed by a `SeqCst` compiler fence so the
+/// compiler cannot dead-store-eliminate the scrub (e.g. inside `Drop`).
+pub fn zeroize_slice<T: Copy + Default>(buf: &mut [T]) {
+    let zero = T::default();
+    for slot in buf.iter_mut() {
+        unsafe {
+            std::ptr::write_volatile(slot, zero);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 use anyhow::{Result, anyhow, bail};
 use windows::Win32::Foundation::WIN32_ERROR;
 

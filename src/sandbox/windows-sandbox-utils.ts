@@ -11,6 +11,7 @@ import {
   containsGlobCharsWin,
   expandGlobPattern,
   removeTrailingGlobSuffix,
+  stripExtendedPathPrefix,
 } from './sandbox-utils.js'
 import type { SandboxDependencyCheck } from './linux-sandbox-utils.js'
 import type { SrtWinConfig } from './sandbox-config.js'
@@ -147,6 +148,12 @@ export type WindowsBinShell = {
 
 const PWSH_FLAGS = ['-NoProfile', '-Command'] as const
 
+/** True only for a local drive-letter absolute path (`C:\...` or `C:/...`),
+ *  rejecting drive-relative (`\cmd.exe`) and remote UNC (`\\host\share\...`). */
+function isLocalWindowsAbsolutePath(p: string): boolean {
+  return /^[A-Za-z]:[/\\]/.test(p)
+}
+
 /**
  * Sole normalizer from the cross-platform `binShell?: string |
  * WindowsBinShell` surface ({@link SandboxManager.wrapWithSandboxArgv})
@@ -166,32 +173,35 @@ const PWSH_FLAGS = ['-NoProfile', '-Command'] as const
 export function parseWindowsBinShell(
   raw?: string | WindowsBinShell,
 ): WindowsBinShell {
-  const systemRoot = process.env.SystemRoot ?? 'C:\\Windows'
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows'
   const cmdDefault: WindowsBinShell = {
     exe: path.win32.join(systemRoot, 'System32', 'cmd.exe'),
     args: ['/d', '/s', '/c'],
   }
   if (raw === undefined || raw === null) return cmdDefault
   if (typeof raw === 'object') {
-    if (!path.win32.isAbsolute(raw.exe)) {
+    if (typeof raw.exe !== 'string' || !isLocalWindowsAbsolutePath(raw.exe)) {
       throw new Error(
         `binShell.exe must be an absolute path ` +
           `(got ${JSON.stringify(raw.exe)})`,
       )
     }
-    if (!Array.isArray(raw.args)) {
+    if (
+      !Array.isArray(raw.args) ||
+      !raw.args.every(a => typeof a === 'string')
+    ) {
       throw new Error(
-        `binShell.args must be an array (got ${JSON.stringify(raw.args)})`,
+        `binShell.args must be an array of strings (got ${JSON.stringify(raw.args)})`,
       )
     }
     return raw
   }
   const rawBase = path.win32.basename(raw)
   const base = rawBase.toLowerCase()
-  const isAbs = path.win32.isAbsolute(raw)
-  // A relative path with a directory component (`bin\bash.exe`) is
-  // neither a token nor a resolved install — never silently degrade.
-  if (!isAbs && raw !== rawBase) {
+  const isAbs = isLocalWindowsAbsolutePath(raw)
+  // A relative, drive-relative (`\cmd.exe`), or UNC (`\\host\share\...`)
+  // path is neither a bare token nor a local resolved install.
+  if (!isAbs && (raw !== rawBase || raw.includes('/') || raw.includes('\\'))) {
     throw new Error(
       `binShell string must be a bare token or an absolute path ` +
         `(got ${JSON.stringify(raw)})`,
@@ -267,6 +277,12 @@ export interface WindowsSandboxParams {
   socksProxyPort?: number
   /** Per-session proxy auth token; embedded in proxy env URLs. */
   proxyAuthToken?: string
+  /** httpProxyPort points at an external proxy, not the local mux — the
+   * auth token must not be embedded in HTTP proxy env URLs. */
+  httpProxyExternal?: boolean
+  /** socksProxyPort points at an external proxy, not the local mux — the
+   * auth token must not be embedded in SOCKS proxy env URLs. */
+  socksProxyExternal?: boolean
   /**
    * `mode: 'mask'` credential env vars — sentinel values the
    * sandboxed child should see in place of the real credentials.
@@ -412,7 +428,7 @@ export function getSrtWinPath(): string {
     ),
   )
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c
+    if (fs.statSync(c, { throwIfNoEntry: false })?.isFile()) return c
   }
   throw new Error(
     `srt-win.exe not found. Set windows.srtWin.path or build with ` +
@@ -452,7 +468,16 @@ export type SrtWinSpawn = Readonly<{
  */
 export function resolveSrtWin(cfg?: SrtWinConfig): SrtWinSpawn {
   if (cfg?.path !== undefined) {
-    if (!path.isAbsolute(cfg.path) && !path.win32.isAbsolute(cfg.path)) {
+    // On Windows require a local drive-letter absolute path (rejecting
+    // drive-relative `\srt-win.exe` and remote UNC `\\attacker\share\...`
+    // which would elevate over SMB). On non-Windows hosts (unit tests) also
+    // allow POSIX absolute paths.
+    const validAbs =
+      process.platform === 'win32'
+        ? isLocalWindowsAbsolutePath(cfg.path)
+        : isLocalWindowsAbsolutePath(cfg.path) ||
+          (cfg.path.startsWith('/') && !cfg.path.startsWith('//'))
+    if (!validAbs) {
       throw new Error(
         `windows.srtWin.path must be an absolute path (got ${JSON.stringify(cfg.path)})`,
       )
@@ -501,6 +526,8 @@ function runSrtWin(args: string[], opts: RunOpts = {}): RunResult {
   const r = spawnSync(exe, [...prependArgs, ...args], {
     encoding: 'utf8',
     timeout: opts.timeoutMs ?? 15_000,
+    maxBuffer: 16 * 1024 * 1024,
+    windowsHide: true,
     ...(opts.stdin !== undefined ? { input: opts.stdin } : {}),
   })
   if (r.error) {
@@ -525,8 +552,9 @@ function runSrtWinJson<T>(args: string[], opts?: RunOpts): T {
     return JSON.parse(r.stdout) as T
   } catch (e) {
     throw new Error(
-      `srt-win ${args.join(' ')}: unparseable JSON output ` +
-        `${JSON.stringify(r.stdout)}: ${(e as Error).message}`,
+      `srt-win ${args.join(' ')} (exit ${r.status}${r.signal ? `, signal ${r.signal}` : ''}): ` +
+        `unparseable JSON output ${JSON.stringify(r.stdout)} ` +
+        `(stderr: ${JSON.stringify(r.stderr)}): ${(e as Error).message}`,
     )
   }
 }
@@ -547,8 +575,9 @@ function runSrtWinJsonAllowFail<T>(
     json = JSON.parse(r.stdout) as T
   } catch (e) {
     throw new Error(
-      `srt-win ${args.join(' ')}: unparseable JSON output ` +
-        `${JSON.stringify(r.stdout)}: ${(e as Error).message}`,
+      `srt-win ${args.join(' ')} (exit ${r.status}${r.signal ? `, signal ${r.signal}` : ''}): ` +
+        `unparseable JSON output ${JSON.stringify(r.stdout)} ` +
+        `(stderr: ${JSON.stringify(r.stderr)}): ${(e as Error).message}`,
     )
   }
   return { ok: r.status === 0, json, stderr: r.stderr }
@@ -624,21 +653,26 @@ export async function verifyWindowsWfpEgress(
   let target = opts.target
   let server: net.Server | undefined
   if (!target) {
-    // Bind ephemeral; retry if it lands inside the WFP
-    // loopback-permit range (a port in-range would be PERMITted
-    // even with the fence active → false `connected`).
+    // Bind ephemeral; keep rejected in-range listeners open until the loop
+    // ends so Windows does not immediately reassign the same port.
     const [lo, hi] = opts.proxyPortRange ?? DEFAULT_WINDOWS_PROXY_PORT_RANGE
-    for (let i = 0; i < 5; i++) {
-      const s = net.createServer()
-      s.listen(0, '127.0.0.1')
-      await once(s, 'listening')
-      const p = (s.address() as net.AddressInfo).port
-      if (p < lo || p > hi) {
-        server = s
-        target = `127.0.0.1:${p}`
-        break
+    const rejected: net.Server[] = []
+    try {
+      for (let i = 0; i < 5; i++) {
+        const s = net.createServer(sock => sock.destroy())
+        s.unref()
+        s.listen(0, '127.0.0.1')
+        await once(s, 'listening')
+        const p = (s.address() as net.AddressInfo).port
+        if (p < lo || p > hi) {
+          server = s
+          target = `127.0.0.1:${p}`
+          break
+        }
+        rejected.push(s)
       }
-      s.close()
+    } finally {
+      for (const s of rejected) s.close()
     }
     if (!target) {
       throw new Error(
@@ -682,7 +716,7 @@ export async function verifyWindowsWfpEgress(
           `\`srt-win install\` (one UAC prompt). (${r.stderr})`,
       )
     }
-    if (r.status !== 0) {
+    if (r.status !== 0 || raw.egress_probe !== 'blocked') {
       throw new Error(
         `WFP egress fence could not be verified — probe to ` +
           `${raw.target} was '${raw.egress_probe}' (exit ` +
@@ -786,7 +820,7 @@ export function windowsTrustCa(
 ): void {
   // 60s: first call may create the sandbox user's profile
   // (LOGON_WITH_PROFILE) via the one-shot CreateProcessWithLogonW.
-  const r = runSrtWin(['user', 'trust-ca', caCertPath], {
+  const r = runSrtWin(['user', 'trust-ca', '--', caCertPath], {
     timeoutMs: 60_000,
     srtWin: opts.srtWin,
   })
@@ -958,19 +992,22 @@ export function uninstallWindowsSandbox(
  * carries `(OI)(CI)` so it covers the subtree.
  */
 export function expandWindowsFsPaths(patterns: readonly string[]): string[] {
-  const out = new Set<string>()
+  const out = new Map<string, string>()
   for (const raw of patterns) {
     const norm = removeTrailingGlobSuffix(normalizePathForSandbox(raw))
     const candidates = containsGlobCharsWin(norm)
       ? expandGlobPattern(norm, { caseInsensitive: true })
       : [norm]
     for (const c of candidates) {
-      const st = fs.statSync(c, { throwIfNoEntry: false })
+      // Use lstatSync so dangling symlinks/junctions are not silently dropped
+      // while missing paths still return undefined cleanly.
+      const st = fs.lstatSync(c, { throwIfNoEntry: false })
       if (!st) continue
-      out.add(c)
+      const key = c.toLowerCase()
+      if (!out.has(key)) out.set(key, c)
     }
   }
-  return [...out]
+  return [...out.values()]
 }
 
 export interface WindowsAclStampOptions {
@@ -1228,10 +1265,20 @@ export function buildGitConfigEnv(opts: {
   schannelCa: boolean
   baseEnv?: Readonly<Record<string, string | undefined>>
 }): Record<string, string> {
+  // Windows env keys are case-insensitive; look up GIT_CONFIG_COUNT in any casing.
+  let baseCountRaw: string | undefined
+  if (opts.baseEnv) {
+    for (const [k, v] of Object.entries(opts.baseEnv)) {
+      if (k.toUpperCase() === 'GIT_CONFIG_COUNT') {
+        baseCountRaw = v
+        break
+      }
+    }
+  }
   // An explicit `GIT_CONFIG_COUNT=0` in baseEnv is an opt-out ("no
   // env-level git config") — respect it rather than overwriting.
-  if (opts.baseEnv?.GIT_CONFIG_COUNT === '0') return {}
-  const parsed = Number.parseInt(opts.baseEnv?.GIT_CONFIG_COUNT ?? '', 10)
+  if (baseCountRaw === '0') return {}
+  const parsed = Number.parseInt(baseCountRaw ?? '', 10)
   const start = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
   let n = start
   const out: Record<string, string> = {}
@@ -1240,19 +1287,21 @@ export function buildGitConfigEnv(opts: {
     out[`GIT_CONFIG_VALUE_${n}`] = value
     n++
   }
-  const dirs = [
-    ...new Set(
-      opts.safeDirs
-        .filter((d): d is string => !!d)
-        .map(d => {
-          const fwd = d.replace(/\\/g, '/')
-          const stripped = fwd.replace(/\/+$/, '')
-          // Don't strip the trailing slash off a drive root — `C:`
-          // is drive-relative-cwd, not the root; git wants `C:/`.
-          return /^[A-Za-z]:$/.test(stripped) ? `${stripped}/` : stripped
-        }),
-    ),
-  ]
+  const seenDirs = new Map<string, string>()
+  for (const d of opts.safeDirs) {
+    if (!d) continue
+    let normalized = stripExtendedPathPrefix(d).replace(/\\/g, '/')
+    if (/^[a-z]:/.test(normalized)) {
+      normalized = normalized[0]!.toUpperCase() + normalized.slice(1)
+    }
+    const stripped = normalized.replace(/\/+$/, '')
+    // Don't strip the trailing slash off a drive root — `C:`
+    // is drive-relative-cwd, not the root; git wants `C:/`.
+    const finalDir = /^[A-Za-z]:$/.test(stripped) ? `${stripped}/` : stripped
+    const key = finalDir.toLowerCase()
+    if (!seenDirs.has(key)) seenDirs.set(key, finalDir)
+  }
+  const dirs = [...seenDirs.values()]
   if (dirs.length > SAFE_DIRECTORY_WILDCARD_THRESHOLD) {
     emit('safe.directory', '*')
   } else {
@@ -1315,11 +1364,13 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
       p.socksProxyPort,
       p.caCertPath?.replace(/\\/g, '/'),
       p.proxyAuthToken,
+      true,
+      {
+        httpProxyExternal: p.httpProxyExternal,
+        socksProxyExternal: p.socksProxyExternal,
+      },
     ),
   )
-  // TMPDIR is a POSIX path meant for the macOS/Linux FS sandbox — it
-  // serves no purpose on Windows and breaks msys2 tools (mktemp etc.).
-  delete generated.TMPDIR
   // NO_PROXY=localhost,127.0.0.1,… is correct on POSIX where seatbelt/
   // bwrap allow direct loopback: a NO_PROXY match makes the client
   // connect directly and it works. On Windows the WFP fence blocks
@@ -1356,15 +1407,36 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
   // same precedence as the macOS/Linux `env -u … VAR=…
   // sandbox-exec` order. `gitCfg` is last so its GIT_CONFIG_COUNT
   // (which composes against setEnvVars) wins.
-  const overlay: NodeJS.ProcessEnv = {
-    PATH: process.env.PATH,
-    PATHEXT: process.env.PATHEXT,
-    ...(p.setEnvVars ?? {}),
-    ...generated,
-    ...gitCfg,
+  // Merge layers case-insensitively (matching Win32 GetEnvironmentVariableW)
+  // so e.g. `setEnvVars: { Https_Proxy: '...' }` cannot precede and shadow
+  // `HTTPS_PROXY` from `generated` (or `Path` shadow `PATH`).
+  const overlayByUpper = new Map<string, [string, string]>()
+  const putOverlay = (entries: Record<string, string | undefined>) => {
+    for (const [k, v] of Object.entries(entries)) {
+      if (v === undefined) continue
+      const upper = k.toUpperCase()
+      // Replace existing key (preserving latest layer's casing and precedence).
+      overlayByUpper.delete(upper)
+      overlayByUpper.set(upper, [k, v])
+    }
   }
-  for (const [k, v] of Object.entries(overlay)) {
-    if (v !== undefined) argv.push('--env', `${k}=${v}`)
+  putOverlay({ PATH: process.env.PATH, PATHEXT: process.env.PATHEXT })
+  if (p.setEnvVars) putOverlay(p.setEnvVars)
+  // Strip lowercase proxy twins from `--env` argv (srt-win's build_env_block
+  // synthesizes them via add_proxy_case_twins), cutting argv size and reducing
+  // proxyAuthToken copies in Windows process-creation logs.
+  const {
+    http_proxy: _hp,
+    https_proxy: _hsp,
+    all_proxy: _ap,
+    ftp_proxy: _fp,
+    grpc_proxy: _gp,
+    ...generatedForArgv
+  } = generated
+  putOverlay(generatedForArgv)
+  putOverlay(gitCfg)
+  for (const [k, v] of overlayByUpper.values()) {
+    argv.push('--env', `${k}=${v}`)
   }
   argv.push('--')
 
@@ -1376,10 +1448,31 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
   argv.push(sh.exe, ...sh.args, p.command)
 
   // CreateProcessW's lpCommandLine is capped at 32 767 WCHARs.
-  // Node's `shell:false` spawn builds it by MSVCRT-quoting each
-  // argv element and joining with spaces; ~30 000 leaves headroom
-  // for the quote overhead the estimate doesn't model.
-  const cmdlineEstimate = argv.reduce((n, a) => n + a.length + 3, 0)
+  // Compute accurate MSVCRT-quoted length (accounting for backslash doubling
+  // before `"` and trailing `\` before closing `"`) with ~2 700 WCHAR headroom.
+  const msvcrtQuotedLen = (arg: string): number => {
+    if (arg.length === 0) return 2
+    if (!/[\s"\t]/.test(arg)) return arg.length
+    let len = 2 // surrounding quotes
+    let backslashes = 0
+    for (let i = 0; i < arg.length; i++) {
+      const ch = arg[i]
+      if (ch === '\\') {
+        backslashes++
+      } else if (ch === '"') {
+        len += backslashes * 2 + 2 // doubled backslashes + \"
+        backslashes = 0
+      } else {
+        len += backslashes + 1
+        backslashes = 0
+      }
+    }
+    return len + backslashes * 2
+  }
+  const cmdlineEstimate = argv.reduce(
+    (n, a, idx) => n + msvcrtQuotedLen(a) + (idx > 0 ? 1 : 0),
+    0,
+  )
   if (cmdlineEstimate > 30_000) {
     throw new Error(
       `Windows sandbox argv is ~${cmdlineEstimate} chars ` +

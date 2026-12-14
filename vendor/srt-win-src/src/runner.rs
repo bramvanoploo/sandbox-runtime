@@ -37,7 +37,11 @@ pub enum RunnerCmd {
     /// write — see [`crate::cert_store`]). Persistent until
     /// `srt-win uninstall` deletes the profile. Exit non-zero on
     /// failure.
-    InstallCa { der: crate::cert_store::CertDer },
+    InstallCa {
+        der: crate::cert_store::CertDer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replace_thumb: Option<String>,
+    },
     /// `wfp verify` probe: attempt a direct TCP connect to `target`
     /// (`host:port`) **as the sandbox user**. The WFP block-user
     /// filter fires at `ALE_AUTH_CONNECT` — before any packet
@@ -122,8 +126,8 @@ pub fn run() -> Result<u32> {
             let exe = std::path::PathBuf::from(&spec.argv[0]);
             launch::run_lockdown(&exe, &spec.argv[1..], &spec.env_overlay)
         }
-        RunnerCmd::InstallCa { der } => {
-            let thumb = crate::cert_store::install_root_ca(&der)?;
+        RunnerCmd::InstallCa { der, replace_thumb } => {
+            let thumb = crate::cert_store::install_root_ca(&der, replace_thumb.as_deref())?;
             eprintln!(
                 "srt-win: runner: CA installed into sandbox-user \
                  CurrentUser\\Root (thumb={thumb})"
@@ -202,11 +206,14 @@ mod tests {
         }
         let ca = RunnerCmd::InstallCa {
             der: crate::cert_store::CertDer::raw(vec![0x30, 0x82]),
+            replace_thumb: Some("AABB".into()),
         };
         let bytes = encode_cmd(&ca).unwrap();
         let back: RunnerCmd = serde_json::from_slice(&bytes[4..]).unwrap();
         assert!(matches!(
-            back, RunnerCmd::InstallCa { der } if der.as_bytes() == [0x30, 0x82]
+            back,
+            RunnerCmd::InstallCa { der, replace_thumb }
+                if der.as_bytes() == [0x30, 0x82] && replace_thumb.as_deref() == Some("AABB")
         ));
         let probe = RunnerCmd::ProbeEgress {
             target: "127.0.0.1:49999".into(),

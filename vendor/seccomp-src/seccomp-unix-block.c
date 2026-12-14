@@ -104,6 +104,23 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    /* Block socketpair(AF_UNIX, SOCK_DGRAM|SOCK_RAW, ...).
+     * SOCK_DGRAM unix sockets can sendto() arbitrary filesystem or abstract
+     * unix socket addresses without calling socket(AF_UNIX). Mask type with
+     * 0xf (SOCK_TYPE_MASK) to ignore SOCK_NONBLOCK/SOCK_CLOEXEC while
+     * preserving SOCK_STREAM and SOCK_SEQPACKET for normal IPC. */
+    const int blocked_pair_types[] = { SOCK_DGRAM, SOCK_RAW };
+    for (size_t i = 0; i < sizeof(blocked_pair_types) / sizeof(blocked_pair_types[0]); i++) {
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(socketpair), 2,
+                              SCMP_A0(SCMP_CMP_MASKED_EQ, 0xffffffff, AF_UNIX),
+                              SCMP_A1(SCMP_CMP_MASKED_EQ, 0xf, blocked_pair_types[i]));
+        if (rc < 0) {
+            fprintf(stderr, "Error: Failed to add socketpair rule: %s\n", strerror(-rc));
+            seccomp_release(ctx);
+            return 1;
+        }
+    }
+
     /* Add rule to block socket(AF_VSOCK, ...) */
     /* The network namespace does not fence VM sockets: on a machine with a
      * vsock transport one connects straight out of the sandbox, past the

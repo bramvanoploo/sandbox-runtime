@@ -15,7 +15,7 @@
  *   - a generic CONNECT-tunnel helper that works over Unix socket, TCP, or TLS
  */
 
-import type { Socket } from 'node:net'
+import type { LookupFunction, Socket } from 'node:net'
 import type { IncomingHttpHeaders } from 'node:http'
 import { BlockList, connect as netConnect, isIP } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
@@ -150,24 +150,30 @@ function parseNoProxy(raw: string): NoProxyRules {
       continue
     }
 
-    // Hostname suffix. Normalise: lowercase, strip brackets (handling the
-    // `[v6]:port` form), strip leading `*.`, strip a trailing `:port` (unless
-    // the entry is an IP literal — IPv6 addresses contain colons).
-    let v = entry.toLowerCase().replace(/\.$/, '')
+    // Hostname suffix or IP literal. Normalise: lowercase, strip brackets
+    // (handling `[v6]:port`), strip leading `*.`, strip `:port` on non-IPv6
+    // forms, then strip any trailing dot before checking `isIP`.
+    let v = entry.toLowerCase()
     const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(v)
-    if (bracketed) v = bracketed[1]!
-    if (v.startsWith('*.')) v = v.slice(1)
-    const bareFam = isIP(v)
-    if (!bareFam) {
+    if (bracketed) {
+      v = bracketed[1]!
+    } else if (!isIP(v)) {
       const colon = v.lastIndexOf(':')
       if (colon !== -1 && /^\d+$/.test(v.slice(colon + 1))) {
         v = v.slice(0, colon)
       }
-    } else {
+    }
+    v = v.replace(/\.$/, '')
+    if (v.startsWith('*.')) v = v.slice(1)
+    if (!v) continue
+    const canonIp = canonicalizeHost(v)
+    const ipCandidate = canonIp && isIP(canonIp) ? canonIp : v
+    const bareFam = isIP(ipCandidate)
+    if (bareFam) {
       // Bare IP literal — store as an exact-match /32 or /128 CIDR so that
       // lookups go through BlockList rather than string suffix matching.
       try {
-        rules.cidr.addAddress(v, bareFam === 6 ? 'ipv6' : 'ipv4')
+        rules.cidr.addAddress(ipCandidate, bareFam === 6 ? 'ipv6' : 'ipv4')
         continue
       } catch {
         // fall through to suffix push
@@ -291,6 +297,9 @@ export function openConnectTunnel(opts: ConnectTunnelOptions): Promise<Socket> {
   }
   if (!Number.isInteger(destPort) || destPort < 1 || destPort > 65535) {
     return Promise.reject(new Error(`Invalid destination port: ${destPort}`))
+  }
+  if (opts.authHeader && /[\r\n]/.test(opts.authHeader)) {
+    return Promise.reject(new Error('Invalid Proxy-Authorization header'))
   }
 
   const authority =
@@ -536,20 +545,30 @@ export function dialDirect(
   port: number,
   timeoutMs = CONNECT_TIMEOUT_MS,
   signal?: AbortSignal,
+  lookup?: LookupFunction,
 ): Promise<Socket> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error('connect aborted'))
       return
     }
-    const s = netConnect(port, host)
+    const s = lookup
+      ? netConnect({ host, port, lookup })
+      : netConnect(port, host)
     let settled = false
     const onAbort = () => done(new Error('connect aborted'))
+    const onTimeout = () => done(new Error('connect timed out'))
+    const onConnect = () => done()
+    const onClose = () => done(new Error('socket closed before connect'))
     const done = (err?: Error) => {
       if (settled) return
       settled = true
       signal?.removeEventListener('abort', onAbort)
       s.setTimeout(0)
+      s.removeListener('timeout', onTimeout)
+      s.removeListener('connect', onConnect)
+      s.removeListener('error', done)
+      s.removeListener('close', onClose)
       if (err) {
         s.destroy()
         reject(err)
@@ -558,9 +577,9 @@ export function dialDirect(
       }
     }
     signal?.addEventListener('abort', onAbort, { once: true })
-    s.setTimeout(timeoutMs, () => done(new Error('connect timed out')))
-    s.once('connect', () => done())
+    s.setTimeout(timeoutMs, onTimeout)
+    s.once('connect', onConnect)
     s.once('error', done)
-    s.once('close', () => done(new Error('socket closed before connect')))
+    s.once('close', onClose)
   })
 }

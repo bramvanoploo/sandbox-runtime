@@ -96,6 +96,7 @@ export function extractAndSubstitute(
   // the duplicate pass never re-invokes the callback.
   const sentinelByCapture = new Map<string, string>()
   const spans: ReplacementSpan[] = []
+  let maxEnd = 0
   for (const m of content.matchAll(re) as IterableIterator<MatchWithIndices>) {
     const cap = m[1]
     if (cap === undefined) {
@@ -109,8 +110,11 @@ export function extractAndSubstitute(
     if (cap.length === 0) continue
     const [start, end] = m.indices[1]!
     // Skip overlapping captures (e.g. from lookahead patterns) so splicing
-    // cannot go backwards and leak unmasked bytes.
-    if (spans.some(s => start < s.end && s.start < end)) continue
+    // cannot go backwards and leak unmasked bytes. Fast path when monotonic.
+    if (start < maxEnd && spans.some(s => start < s.end && s.start < end)) {
+      continue
+    }
+    if (end > maxEnd) maxEnd = end
     let i = indexByCapture.get(cap)
     if (i === undefined) indexByCapture.set(cap, (i = indexByCapture.size))
     const sentinel = sentinelFor(cap, i)

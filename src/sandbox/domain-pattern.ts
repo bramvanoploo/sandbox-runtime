@@ -31,7 +31,11 @@ export function matchesDomainPattern(
   if (pattern.startsWith('*.')) {
     if (isIP(stripBrackets(h))) return false
     const baseDomain = pattern.substring(2).toLowerCase()
-    return h.endsWith('.' + baseDomain)
+    return (
+      h.length > baseDomain.length + 1 &&
+      !h.startsWith('.') &&
+      h.endsWith('.' + baseDomain)
+    )
   }
   return h === pattern.toLowerCase()
 }
@@ -58,6 +62,7 @@ export function isInjectHostCoveredByAllowedDomains(
   }
   const injectBase = injectHost.slice(2).toLowerCase()
   return allowedDomains.some(p => {
+    if (p === '*') return true
     if (!p.startsWith('*.')) return false
     const allowedBase = p.slice(2).toLowerCase()
     return injectBase === allowedBase || injectBase.endsWith('.' + allowedBase)

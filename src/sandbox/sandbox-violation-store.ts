@@ -1,3 +1,4 @@
+import { logForDebugging } from '../utils/debug.js'
 import { type SandboxViolationEvent } from './macos-sandbox-utils.js'
 import { encodeSandboxedCommand } from './sandbox-utils.js'
 
@@ -60,8 +61,19 @@ export class SandboxViolationStore {
   }
 
   private notifyListeners(): void {
-    // Always notify with all violations so listeners can track the full count
+    // Always notify with all violations so listeners can track the full count.
+    // Isolate throwing subscribers so one faulty callback cannot crash the
+    // violation monitor or starve other listeners.
     const violations = this.getViolations()
-    this.listeners.forEach(listener => listener(violations))
+    this.listeners.forEach(listener => {
+      try {
+        listener(violations)
+      } catch (err) {
+        logForDebugging(
+          `[SandboxViolationStore] listener threw: ${err instanceof Error ? err.message : String(err)}`,
+          { level: 'error' },
+        )
+      }
+    })
   }
 }

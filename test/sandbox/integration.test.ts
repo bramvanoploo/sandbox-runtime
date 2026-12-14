@@ -34,6 +34,26 @@ function createTestConfig(testDir: string): SandboxRuntimeConfig {
   }
 }
 
+/**
+ * One sandboxed-curl cycle for the port-gate tests: absolute-form http URL,
+ * so the proxy's HTTP status is directly observable. '403' = denied by
+ * policy; '200' = upstream reached; '502' = gate passed but the upstream is
+ * unreachable (no egress). Anything in GATE_PASSED_CODES proves the gate let
+ * the request through — deterministic with or without network access.
+ */
+const GATE_PASSED_CODES = ['200', '502']
+async function httpCodeThroughSandbox(url: string): Promise<string> {
+  const command = await SandboxManager.wrapWithSandbox(
+    `curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 ${url}`,
+  )
+  const result = await spawnAsync(command, {
+    shell: true,
+    encoding: 'utf8',
+    timeout: 4000,
+  })
+  return result.stdout.trim()
+}
+
 // ============================================================================
 // Helper Function
 // ============================================================================
@@ -686,6 +706,73 @@ describe.if(isLinux)('Sandbox Integration Tests', () => {
           expect(output4).toContain('blocked by network allowlist')
         } finally {
           // Restore the suite's default allowlist for subsequent tests.
+          SandboxManager.updateConfig(baseConfig)
+        }
+      })
+
+      it('should enforce allowedPorts on top of the domain rules', async () => {
+        const baseConfig = createTestConfig(TEST_DIR)
+        const net = { allowedDomains: ['example.com'], deniedDomains: [] }
+        const setAllowedPorts = (allowedPorts: number[]) =>
+          SandboxManager.updateConfig({
+            ...baseConfig,
+            network: { ...net, allowedPorts },
+          })
+        try {
+          // Hard cap: non-listed ports are denied even on an allowlisted
+          // domain, before any upstream dial.
+          setAllowedPorts([443])
+          expect(await httpCodeThroughSandbox('http://example.com:8080')).toBe(
+            '403',
+          )
+          expect(await httpCodeThroughSandbox('http://example.com')).toBe('403')
+
+          // Listed port passes the gate: 200 when the upstream is reachable,
+          // 502 when it is not — never the policy 403.
+          setAllowedPorts([80])
+          expect(GATE_PASSED_CODES).toContain(
+            await httpCodeThroughSandbox('http://example.com'),
+          )
+
+          // Empty allowedPorts blocks every port (same convention as an
+          // empty allowedDomains).
+          setAllowedPorts([])
+          expect(await httpCodeThroughSandbox('http://example.com')).toBe('403')
+        } finally {
+          // Restore the suite's default config for subsequent tests.
+          SandboxManager.updateConfig(baseConfig)
+        }
+      })
+
+      it('should enforce deniedPorts when allowedPorts is unset', async () => {
+        const baseConfig = createTestConfig(TEST_DIR)
+        const net = { allowedDomains: ['example.com'], deniedDomains: [] }
+        try {
+          // deniedPorts carves exceptions out of an otherwise unrestricted
+          // port set (allowedPorts is unset here). The denied port is
+          // rejected before any upstream dial.
+          SandboxManager.updateConfig({
+            ...baseConfig,
+            network: { ...net, deniedPorts: [8080] },
+          })
+          expect(await httpCodeThroughSandbox('http://example.com:8080')).toBe(
+            '403',
+          )
+          expect(GATE_PASSED_CODES).toContain(
+            await httpCodeThroughSandbox('http://example.com'),
+          )
+
+          // allowedPorts wins: with a hard cap set, deniedPorts is ignored,
+          // so 80 stays reachable even though it is also denied.
+          SandboxManager.updateConfig({
+            ...baseConfig,
+            network: { ...net, allowedPorts: [80], deniedPorts: [80] },
+          })
+          expect(GATE_PASSED_CODES).toContain(
+            await httpCodeThroughSandbox('http://example.com'),
+          )
+        } finally {
+          // Restore the suite's default config for subsequent tests.
           SandboxManager.updateConfig(baseConfig)
         }
       })

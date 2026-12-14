@@ -1,12 +1,13 @@
-import type { AddressInfo, Socket } from 'node:net'
+import type { AddressInfo, LookupFunction, Socket } from 'node:net'
 import type { Duplex, Readable } from 'node:stream'
 import type { IncomingMessage, Server } from 'node:http'
 import { Agent, createServer } from 'node:http'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
-import { connect } from 'node:net'
+import { connect, isIP } from 'node:net'
 import { URL } from 'node:url'
 import { logForDebugging } from '../utils/debug.js'
+import { verifyProxyToken } from './proxy-auth.js'
 import { CRL_PATH, type MitmCA } from './mitm-ca.js'
 import {
   decideAndRespond,
@@ -22,6 +23,7 @@ import {
   canonicalizeHost,
   connectViaParentProxy,
   dialDirect,
+  isValidHost,
   openConnectTunnel,
   proxyAuthHeader,
   resolveParentProxyUrl,
@@ -34,7 +36,7 @@ export interface HttpProxyServerOptions {
     port: number,
     host: string,
     socket: Socket | Duplex,
-  ): Promise<boolean> | boolean
+  ): Promise<FilterVerdict> | FilterVerdict
 
   /**
    * Optional function to get the MITM proxy socket path for a given host.
@@ -116,6 +118,31 @@ export interface HttpProxyServerOptions {
    * and reach the filter callback.
    */
   proxyAuthToken?: string
+
+  /**
+   * Optional custom DNS lookup for direct outbound connections (e.g. to
+   * validate resolved IPs against deniedDomains and prevent DNS rebinding).
+   */
+  lookup?: LookupFunction
+}
+
+/**
+ * The filter's verdict. Plain booleans remain valid (plain allow/deny);
+ * an object may carry `reason: 'port'` so the 403 points at the right
+ * config knob — the port gate denied it, not the domain allowlist.
+ */
+export type FilterVerdict = boolean | { allowed: boolean; reason?: 'port' }
+
+function denialResponse(v: FilterVerdict): { error: string; message: string } {
+  return typeof v === 'object' && v.reason === 'port'
+    ? {
+        error: 'blocked-by-port',
+        message: 'Connection blocked by port policy',
+      }
+    : {
+        error: 'blocked-by-allowlist',
+        message: 'Connection blocked by network allowlist',
+      }
 }
 
 export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
@@ -134,7 +161,14 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
     if (!m) return false
     const decoded = Buffer.from(m[1]!, 'base64').toString('utf8')
     const sep = decoded.indexOf(':')
-    return sep > 0 && decoded.slice(sep + 1) === options.proxyAuthToken
+    if (sep <= 0) return false
+    // Match the SOCKS5 proxy's credential shape (verifyProxyToken,
+    // proxy-auth.ts).
+    return verifyProxyToken(
+      decoded.slice(0, sep),
+      decoded.slice(sep + 1),
+      options.proxyAuthToken,
+    )
   }
 
   // Handle CONNECT requests for HTTPS traffic
@@ -163,7 +197,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         return
       }
       const target = parseConnectTarget(req.url!)
-      if (!target) {
+      if (!target || !isValidHost(target.hostname)) {
         logForDebugging(`Invalid CONNECT request: ${req.url}`, {
           level: 'error',
         })
@@ -173,17 +207,19 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       const { hostname: rawHostname, port } = target
       const hostname = canonicalizeHost(rawHostname) ?? rawHostname
 
-      const allowed = await options.filter(port, rawHostname, socket)
+      const verdict = await options.filter(port, rawHostname, socket)
+      const allowed = typeof verdict === 'boolean' ? verdict : verdict.allowed
       if (!allowed) {
         logForDebugging(`Connection blocked to ${hostname}:${port}`, {
           level: 'error',
         })
+        const denial = denialResponse(verdict)
         socket.end(
           'HTTP/1.1 403 Forbidden\r\n' +
             'Content-Type: text/plain\r\n' +
-            'X-Proxy-Error: blocked-by-allowlist\r\n' +
+            `X-Proxy-Error: ${denial.error}\r\n` +
             '\r\n' +
-            'Connection blocked by network allowlist',
+            denial.message,
         )
         return
       }
@@ -204,7 +240,10 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         socket.write('HTTP/1.1 200 Connection Established\r\n\r\n')
         wrote200 = true
         const peeked = await peekForClientHello(socket, head)
-        if (clientGone) return
+        if (clientGone || (peeked.ended && peeked.head.length === 0)) {
+          socket.destroy()
+          return
+        }
         if (peeked.isTLS) {
           terminateAndForward(
             options.mitmCA,
@@ -217,6 +256,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
               port,
               upstreamCA: options.tlsTerminateUpstreamCA,
               parentProxy: options.getParentProxy?.(),
+              lookup: options.lookup,
             },
           )
           return
@@ -270,8 +310,22 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             dialAc.signal,
           )
         } else {
-          upstream = await dialDirect(hostname, port, undefined, dialAc.signal)
+          upstream = await dialDirect(
+            hostname,
+            port,
+            undefined,
+            dialAc.signal,
+            options.lookup,
+          )
         }
+        // Attach error listener immediately so an immediate post-connect RST
+        // cannot fire an unhandled 'error' event before pipe() attaches.
+        upstream.on('error', err => {
+          logForDebugging(`CONNECT tunnel failed: ${err.message}`, {
+            level: 'error',
+          })
+          socket.destroy()
+        })
         upstream.setNoDelay(true)
       } catch (err) {
         logForDebugging(`CONNECT tunnel failed: ${(err as Error).message}`, {
@@ -285,7 +339,6 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       }
 
       if (clientGone) {
-        upstream.on('error', () => {}) // swallow post-resolve errors
         upstream.destroy()
         return
       }
@@ -300,12 +353,6 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       upstream.pipe(socket)
       socket.pipe(upstream)
 
-      upstream.on('error', err => {
-        logForDebugging(`CONNECT tunnel failed: ${err.message}`, {
-          level: 'error',
-        })
-        socket.destroy()
-      })
       socket.on('close', () => upstream.destroy())
       upstream.on('close', () => socket.destroy())
     } catch (err) {
@@ -340,7 +387,14 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         res.end()
         return
       }
-      const url = new URL(req.url!)
+      let url: URL
+      try {
+        url = new URL(req.url!)
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain' })
+        res.end('Bad Request')
+        return
+      }
       if (url.protocol !== 'http:' && url.protocol !== 'https:') {
         res.writeHead(400, { 'Content-Type': 'text/plain' })
         res.end('Bad Request')
@@ -358,29 +412,24 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         ? `${hostBracketed}:${url.port}`
         : hostBracketed
 
-      const allowed = await options.filter(port, rawHostname, req.socket)
+      const verdict = await options.filter(port, rawHostname, req.socket)
+      const allowed = typeof verdict === 'boolean' ? verdict : verdict.allowed
       if (!allowed) {
         logForDebugging(`HTTP request blocked to ${hostname}:${port}`, {
           level: 'error',
         })
+        const denial = denialResponse(verdict)
         res.writeHead(403, {
           'Content-Type': 'text/plain',
-          'X-Proxy-Error': 'blocked-by-allowlist',
+          'X-Proxy-Error': denial.error,
         })
-        res.end('Connection blocked by network allowlist')
+        res.end(denial.message)
         return
       }
 
       // Client may have disconnected while we awaited the filter; bail now
       // rather than dialing an upstream nobody will read from.
       if (req.socket.destroyed) return
-
-      const fwdHeaders = {
-        ...stripHopByHop(req.headers),
-        host: normalizedHostHeader,
-      }
-      const activeMutatePlaintext = options.getMutateHeadersPlaintext?.()
-      activeMutatePlaintext?.(fwdHeaders, hostname)
 
       // Decide upstream route: MITM unix socket > parent HTTP proxy > direct.
       const mitmSocketPath = options.getMitmSocketPath?.(hostname)
@@ -397,6 +446,8 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
 
       // Per-request filter applies to plain HTTP too — otherwise a sandboxed
       // client could bypass it by using http:// where the upstream serves it.
+      // Runs BEFORE credential header mutation so filterRequest never sees
+      // unmasked real secrets.
       const activeFilterRequest = options.getFilterRequest?.()
       let body: Readable = req
       if (activeFilterRequest) {
@@ -412,9 +463,28 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         if (out === null) return
         body = out
       }
+      if (res.destroyed || res.closed || req.socket.destroyed) {
+        if (body !== req) body.destroy()
+        return
+      }
+
+      const fwdHeaders = {
+        ...stripHopByHop(req.headers),
+        host: normalizedHostHeader,
+      }
+      const activeMutatePlaintext = options.getMutateHeadersPlaintext?.()
+      activeMutatePlaintext?.(fwdHeaders, hostname)
 
       const forwardResponse = (proxyRes: IncomingMessage) => {
-        res.writeHead(proxyRes.statusCode!, stripHopByHop(proxyRes.headers))
+        proxyRes.on('error', () => res.destroy())
+        if (res.destroyed || res.headersSent) {
+          proxyRes.destroy()
+          return
+        }
+        res.writeHead(
+          proxyRes.statusCode ?? 502,
+          stripHopByHop(proxyRes.headers),
+        )
         proxyRes.pipe(res)
       }
 
@@ -459,15 +529,31 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
           },
           forwardResponse,
         )
-      } else {
-        const requestFn = url.protocol === 'https:' ? httpsRequest : httpRequest
-        proxyReq = requestFn(
+      } else if (url.protocol === 'https:') {
+        proxyReq = httpsRequest(
           {
             hostname,
             port,
             path: url.pathname + url.search,
             method: req.method,
             headers: fwdHeaders,
+            ...(isIP(hostname) ? {} : { servername: hostname }),
+            ...(options.tlsTerminateUpstreamCA
+              ? { ca: options.tlsTerminateUpstreamCA }
+              : {}),
+            ...(options.lookup ? { lookup: options.lookup } : {}),
+          },
+          forwardResponse,
+        )
+      } else {
+        proxyReq = httpRequest(
+          {
+            hostname,
+            port,
+            path: url.pathname + url.search,
+            method: req.method,
+            headers: fwdHeaders,
+            ...(options.lookup ? { lookup: options.lookup } : {}),
           },
           forwardResponse,
         )
@@ -507,9 +593,18 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
     try {
       const parsed = new URL(rawUrl)
       if (parsed.pathname !== CRL_PATH) return false
-      const addr = server.address() as AddressInfo | null
-      const boundPort = addr?.port ? String(addr.port) : undefined
-      if (boundPort && parsed.port !== boundPort) return false
+      const parsedPort =
+        parsed.port || (parsed.protocol === 'https:' ? '443' : '80')
+      if (options.mitmCA?.crlUrl) {
+        const crlParsed = new URL(options.mitmCA.crlUrl)
+        const expectedPort =
+          crlParsed.port || (crlParsed.protocol === 'https:' ? '443' : '80')
+        if (parsedPort !== expectedPort) return false
+      } else {
+        const addr = server.address()
+        if (!addr || typeof addr !== 'object') return false
+        if (parsedPort !== String((addr as AddressInfo).port)) return false
+      }
       const host = stripBrackets(parsed.hostname.toLowerCase())
       return host === '127.0.0.1' || host === 'localhost' || host === '::1'
     } catch {

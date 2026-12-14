@@ -54,7 +54,16 @@ export type MutateForwardedHeaders = (
   destHost: string,
 ) => void
 
-const BODYLESS_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+const BODYLESS_METHODS = new Set(['GET', 'HEAD'])
+
+function hasRequestBodyHeaders(req: IncomingMessage): boolean {
+  const cl = req.headers['content-length']
+  if (cl !== undefined) {
+    const n = Number(cl)
+    if (!Number.isFinite(n) || n > 0) return true
+  }
+  return req.headers['transfer-encoding'] !== undefined
+}
 
 /**
  * Build a `Request`, run the callback, and if denied write the 403 response
@@ -76,9 +85,27 @@ export async function decideAndRespond(
   url: string,
   signal: AbortSignal,
 ): Promise<Readable | null> {
+  const method = (req.method ?? 'GET').toUpperCase()
   let forCallback: ReadableStream<Uint8Array> | undefined
   let forUpstream: Readable = req
-  if (!BODYLESS_METHODS.has(req.method ?? 'GET')) {
+  if (BODYLESS_METHODS.has(method)) {
+    // Web Fetch forbids attaching a body to GET/HEAD; reject requests that
+    // smuggle a body on these methods rather than forwarding it uninspected.
+    if (hasRequestBodyHeaders(req)) {
+      if (!res.headersSent) {
+        res.writeHead(400, {
+          'Content-Type': 'text/plain',
+          Connection: 'close',
+        })
+        res.end('Bad Request: body not allowed on ' + method + '\n')
+      } else {
+        res.destroy()
+      }
+      req.resume()
+      return null
+    }
+    forUpstream = Readable.from([])
+  } else {
     const web = Readable.toWeb(req) as ReadableStream<Uint8Array>
     const [a, b] = web.tee()
     forCallback = a
@@ -117,19 +144,19 @@ export async function decideAndRespond(
     }
   }
 
-  // If the callback didn't read its branch, cancel it so tee() stops
-  // buffering bytes nobody will consume. If it did, the tee already buffered
-  // whatever was read; the upstream branch sees the same bytes.
-  if (forCallback && !webReq.bodyUsed) {
+  // Cancel the callback's tee branch whenever it is not locked — including
+  // when the callback only read a prefix and released its reader — so tee()
+  // does not buffer an entire large upload in memory.
+  if (forCallback && !forCallback.locked) {
     void forCallback.cancel().catch(() => {})
   }
 
-  if (decision.action === 'allow') {
+  if (decision?.action === 'allow') {
     logForDebugging(`[request-filter] allow ${req.method} ${url}`)
     return forUpstream
   }
 
-  deny(res, decision)
+  deny(res, decision ?? { action: 'deny' })
   forUpstream.destroy()
   return null
 }

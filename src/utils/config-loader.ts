@@ -38,12 +38,18 @@ export type ConfigLoadResult =
  */
 export function loadConfigWithStatus(filePath: string): ConfigLoadResult {
   try {
-    if (!fs.existsSync(filePath)) {
-      return { status: 'missing' }
+    let content: string
+    try {
+      content = fs.readFileSync(filePath, 'utf-8')
+    } catch (readErr) {
+      if ((readErr as NodeJS.ErrnoException).code === 'ENOENT') {
+        return { status: 'missing' }
+      }
+      throw readErr
     }
-    const content = fs.readFileSync(filePath, 'utf-8')
     if (content.trim() === '') {
-      return { status: 'missing' }
+      console.error(`Empty configuration file: ${filePath}`)
+      return { status: 'invalid' }
     }
 
     const parsed = JSON.parse(content)

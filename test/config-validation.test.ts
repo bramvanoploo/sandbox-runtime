@@ -37,6 +37,57 @@ describe('Config Validation', () => {
     expect(result.success).toBe(true)
   })
 
+  test('should accept valid allowedPorts/deniedPorts and omit them by default', () => {
+    const base = {
+      network: { allowedDomains: ['example.com'], deniedDomains: [] },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    }
+
+    // Unset = all ports allowed (backwards compatible).
+    expect(SandboxRuntimeConfigSchema.safeParse(base).success).toBe(true)
+    // Explicit list and explicit empty (block-all) are both valid.
+    expect(
+      SandboxRuntimeConfigSchema.safeParse({
+        ...base,
+        network: { ...base.network, allowedPorts: [80, 443] },
+      }).success,
+    ).toBe(true)
+    expect(
+      SandboxRuntimeConfigSchema.safeParse({
+        ...base,
+        network: { ...base.network, allowedPorts: [] },
+      }).success,
+    ).toBe(true)
+    // deniedPorts: explicit list and explicit empty (deny nothing) valid.
+    expect(
+      SandboxRuntimeConfigSchema.safeParse({
+        ...base,
+        network: { ...base.network, deniedPorts: [25] },
+      }).success,
+    ).toBe(true)
+    expect(
+      SandboxRuntimeConfigSchema.safeParse({
+        ...base,
+        network: { ...base.network, deniedPorts: [] },
+      }).success,
+    ).toBe(true)
+  })
+
+  test('should reject out-of-range or non-integer port lists', () => {
+    const base = {
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    }
+    for (const ports of [[0], [65536], [80.5], ['80'], [-1]]) {
+      for (const field of ['allowedPorts', 'deniedPorts'] as const) {
+        const result = SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: { allowedDomains: [], deniedDomains: [], [field]: ports },
+        })
+        expect(result.success).toBe(false)
+      }
+    }
+  })
+
   test('should reject invalid domain patterns', () => {
     const config = {
       network: {

@@ -487,27 +487,34 @@ describe('buildMaskedFileBinds', () => {
     }
   })
 
-  test('skips a masked file with non-UTF-8 content', () => {
+  test('degrades a masked file with non-UTF-8 content to deny (fail closed)', () => {
     // 0xFF and truncated multi-byte sequences like [0xF0, 0x90, 0x80] are
-    // invalid UTF-8; utf8 decoding would replace them with U+FFFD.
-    for (const [name, bytes] of [
-      ['binary-cred', [0x67, 0x68, 0x70, 0x5f, 0xff, 0xfe]],
-      ['truncated-utf8', [0xf0, 0x90, 0x80]],
-    ] as const) {
-      const binFile = join(FIXTURE_DIR, name)
-      writeFileSync(binFile, Buffer.from(bytes))
-      const reg = new SentinelRegistry()
-      const store = new MaskedFileStore()
-      const { binds, degradeToDenyPaths } = buildMaskedFileBinds(
-        [{ path: binFile, mode: 'mask' }],
-        [],
-        reg,
-        store,
-      )
-      expect(binds).toHaveLength(0)
-      expect(degradeToDenyPaths).toHaveLength(0)
-      expect(reg.size).toBe(0)
-      store.dispose()
+    // invalid UTF-8; utf8 decoding would replace them with U+FFFD. Failing
+    // closed by degrading to deny prevents leaving binary credentials readable.
+    const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      for (const [name, bytes] of [
+        ['binary-cred', [0x67, 0x68, 0x70, 0x5f, 0xff, 0xfe]],
+        ['truncated-utf8', [0xf0, 0x90, 0x80]],
+      ] as const) {
+        const binFile = join(FIXTURE_DIR, name)
+        writeFileSync(binFile, Buffer.from(bytes))
+        const reg = new SentinelRegistry()
+        const store = new MaskedFileStore()
+        const { binds, degradeToDenyPaths } = buildMaskedFileBinds(
+          [{ path: binFile, mode: 'mask' }],
+          [],
+          reg,
+          store,
+        )
+        expect(binds).toHaveLength(0)
+        expect(degradeToDenyPaths).toEqual([realpathSync(binFile)])
+        expect(reg.size).toBe(0)
+        store.dispose()
+      }
+      expect(warnSpy).toHaveBeenCalledTimes(2)
+    } finally {
+      warnSpy.mockRestore()
     }
   })
 

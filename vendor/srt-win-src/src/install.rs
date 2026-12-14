@@ -30,21 +30,39 @@ pub const SETUP_VERSION: u32 = 1;
 /// DACL is the **only** gate on the credential, since machine-scope
 /// DPAPI lets any local account decrypt a readable blob.
 pub fn write_setup(u: &user::ProvisionedUser) -> Result<()> {
-    let conn = state_db::open_db().context("open state DB for setup write")?;
-    state_db::write_setup_info(
-        &conn,
-        &SetupInfo {
-            cred: dpapi::protect_machine(u.password.as_bytes())?,
-            marker_version: SETUP_VERSION,
-            sandbox_user: u.username.clone(),
-            sandbox_user_sid: u.sid.clone(),
-            sandbox_group_sid: u.group_sid.clone(),
-            created_at_unix: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-        },
-    )
+    state_db::with_setup_lock(|| {
+        let dir = state_db::state_dir()?;
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create_dir_all {}", dir.display()))?;
+        let dir_str = dir.to_str().ok_or_else(|| {
+            anyhow!(
+                "state-DB directory path '{}' is not representable as \
+                 UTF-8 (contains unpaired surrogates); not supported",
+                dir.display()
+            )
+        })?;
+        // Fail-closed: machine-scope DPAPI is NOT a confidentiality
+        // boundary against other local accounts, so refuse to persist
+        // the credential unless the broker-only + sandbox-group DENY
+        // DACL actually landed on the state directory.
+        crate::acl::stamp_dir_inheriting(dir_str, Some(&u.group_sid))
+            .with_context(|| format!("stamp state-DB dir '{}' fail-closed", dir.display()))?;
+        let conn = state_db::open_db().context("open state DB for setup write")?;
+        state_db::write_setup_info(
+            &conn,
+            &SetupInfo {
+                cred: dpapi::protect_machine(u.password.as_bytes())?,
+                marker_version: SETUP_VERSION,
+                sandbox_user: u.username.clone(),
+                sandbox_user_sid: u.sid.clone(),
+                sandbox_group_sid: u.group_sid.clone(),
+                created_at_unix: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            },
+        )
+    })
 }
 
 /// Read the install-time setup record (if any) without taking the
@@ -79,7 +97,7 @@ impl Drop for SandboxCred {
     fn drop(&mut self) {
         // SAFETY: writing zeros into the String's bytes keeps it
         // valid UTF-8.
-        unsafe { self.pw.as_mut_vec() }.fill(0);
+        crate::util::zeroize_slice(unsafe { self.pw.as_mut_vec() });
     }
 }
 
@@ -119,23 +137,33 @@ pub fn read_cred() -> Result<SandboxCred> {
 /// install` never touches the CA. Persistent until `srt-win
 /// uninstall` deletes the profile.
 pub fn trust_ca(der: &crate::cert_store::CertDer, cred: &SandboxCred, sb_sid: &str) -> Result<()> {
-    let code = logon::spawn_runner(
-        &cred.user,
-        &cred.pw,
-        sb_sid,
-        None,
-        &runner::RunnerCmd::InstallCa { der: der.clone() },
-        false,
-    )
-    .context("spawn runner for CA install")?;
-    if code != 0 {
-        return Err(anyhow!(
-            "CA install runner exited {code} — the registry write \
-             into the sandbox user's hive failed; CA NOT recorded"
-        ));
-    }
-    let conn = state_db::open_db().context("open state DB for CA write")?;
-    state_db::set_ca_cert(&conn, der)
+    state_db::with_setup_lock(|| {
+        let new_thumb = der.thumb().context("compute new CA thumbprint")?;
+        let replace_thumb = read_ca_cert()?
+            .map(|old| old.thumb())
+            .transpose()?
+            .filter(|old_t| !old_t.eq_ignore_ascii_case(&new_thumb));
+        let code = logon::spawn_runner(
+            &cred.user,
+            &cred.pw,
+            sb_sid,
+            None,
+            &runner::RunnerCmd::InstallCa {
+                der: der.clone(),
+                replace_thumb,
+            },
+            false,
+        )
+        .context("spawn runner for CA install")?;
+        if code != 0 {
+            return Err(anyhow!(
+                "CA install runner exited {code} — the registry write \
+                 into the sandbox user's hive failed; CA NOT recorded"
+            ));
+        }
+        let conn = state_db::open_db().context("open state DB for CA write")?;
+        state_db::set_ca_cert(&conn, der)
+    })
 }
 
 /// Clear the credential and marker rows. Idempotent — no-op when
@@ -143,13 +171,15 @@ pub fn trust_ca(der: &crate::cert_store::CertDer, cred: &SandboxCred, sb_sid: &s
 /// [`write_setup`] this doesn't re-stamp the directory: uninstall
 /// deletes rows, it doesn't need to assert the DACL.
 pub fn clear_setup() -> Result<()> {
-    let path = state_db::state_dir()?.join("state.db");
-    if !path.try_exists().unwrap_or(true) {
-        return Ok(());
-    }
-    // Route through `open_db()` so a v5-schema DB is renamed away
-    // (the rename-on-mismatch chokepoint) rather than written to
-    // by `open_db_at`'s schema-less write path.
-    let conn = state_db::open_db().context("open state DB for setup clear")?;
-    state_db::clear_setup_info(&conn)
+    state_db::with_setup_lock(|| {
+        let path = state_db::state_dir()?.join("state.db");
+        if !path.try_exists().unwrap_or(true) {
+            return Ok(());
+        }
+        // Route through `open_db()` so a v5-schema DB is renamed away
+        // (the rename-on-mismatch chokepoint) rather than written to
+        // by `open_db_at`'s schema-less write path.
+        let conn = state_db::open_db().context("open state DB for setup clear")?;
+        state_db::clear_setup_info(&conn)
+    })
 }

@@ -151,6 +151,7 @@ export function maskJwtClaims(
   // leaves an orphaned registration behind in the caller's registry.
   const matched: Array<[claim: string, value: string]> = []
   for (const claim of claims) {
+    if (!Object.prototype.hasOwnProperty.call(record, claim)) continue
     const value = record[claim]
     if (typeof value === 'string') matched.push([claim, value])
   }

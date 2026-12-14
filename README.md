@@ -4,14 +4,15 @@ Lightweight OS-level sandboxing for enforcing filesystem and network restriction
 
 - **macOS:** `sandbox-exec` with dynamically generated Seatbelt profiles
 - **Linux:** `bubblewrap` (`bwrap`) with network namespace isolation and `seccomp` BPF Unix socket filtering
-- **Windows (alpha):** dedicated `srt-sandbox` account with Windows Filtering Platform (WFP) egress fencing and NTFS ACLs
+- **Windows (alpha):** dedicated `srt-sandbox` account with Windows Filtering Platform (WFP) egress/ingress fencing and NTFS ACLs
 
 ## Key Capabilities
 
 - **Filesystem restrictions:** control which paths processes can read and write
-- **Network restrictions:** allowlist/denylist domains via local HTTP and SOCKS5 proxies
+- **Network restrictions:** allowlist/denylist domains and destination ports via local HTTP and SOCKS5 proxies, with optional `filterRequest` inspection, `tlsTerminate`, and `parentProxy` chaining
+- **Credential protection:** deny or mask declared secret files and env vars with proxy-side sentinel substitution
 - **Unix socket restrictions:** block or selectively allow local IPC sockets
-- **Violation monitoring:** real-time blocked-access alerts on macOS (`SandboxViolationStore`)
+- **Violation monitoring:** real-time blocked-access alerts on macOS and Linux (`SandboxViolationStore`)
 
 ## Prerequisites
 

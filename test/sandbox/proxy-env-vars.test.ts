@@ -156,4 +156,110 @@ describe('generateProxyEnvVars', () => {
       },
     )
   })
+
+  describe('proxy auth token', () => {
+    const token = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6'
+    const cred = `srt:${token}@`
+
+    const varValue = (env: string[], name: string): string | undefined =>
+      env.find(e => e.startsWith(`${name}=`))?.slice(name.length + 1)
+
+    it('embeds the credential in local proxy URLs (both proxies local)', () => {
+      const env = generateProxyEnvVars(3128, 1080, undefined, token)
+      expect(varValue(env, 'HTTP_PROXY')).toBe(`http://${cred}localhost:3128`)
+      expect(varValue(env, 'HTTPS_PROXY')).toBe(`http://${cred}localhost:3128`)
+      expect(varValue(env, 'ALL_PROXY')).toBe(`http://${cred}localhost:3128`)
+      expect(varValue(env, 'FTP_PROXY')).toBe(`socks5h://${cred}localhost:1080`)
+      expect(varValue(env, 'GRPC_PROXY')).toBe(
+        `socks5h://${cred}localhost:1080`,
+      )
+      expect(varValue(env, 'DOCKER_HTTP_PROXY')).toBe(
+        `http://${cred}localhost:3128`,
+      )
+      expect(varValue(env, 'CLOUDSDK_PROXY_USERNAME')).toBe('srt')
+      expect(varValue(env, 'CLOUDSDK_PROXY_PASSWORD')).toBe(token)
+    })
+
+    it('keeps the token off HTTP env vars when the HTTP proxy is external', () => {
+      // External HTTP proxy + local SOCKS mux: the mux SOCKS still needs the
+      // token, but the token must never ride along to the external endpoint.
+      const env = generateProxyEnvVars(
+        3128,
+        1080,
+        undefined,
+        token,
+        undefined,
+        {
+          httpProxyExternal: true,
+        },
+      )
+      expect(varValue(env, 'HTTP_PROXY')).toBe('http://localhost:3128')
+      expect(varValue(env, 'HTTPS_PROXY')).toBe('http://localhost:3128')
+      // ALL_PROXY prefers the HTTP form — must not carry the token either.
+      expect(varValue(env, 'ALL_PROXY')).toBe('http://localhost:3128')
+      expect(varValue(env, 'DOCKER_HTTP_PROXY')).toBe('http://localhost:3128')
+      expect(varValue(env, 'CLOUDSDK_PROXY_USERNAME')).toBeUndefined()
+      expect(varValue(env, 'CLOUDSDK_PROXY_PASSWORD')).toBeUndefined()
+      // The SOCKS leg is still local — it keeps authenticating.
+      expect(varValue(env, 'FTP_PROXY')).toBe(`socks5h://${cred}localhost:1080`)
+      expect(varValue(env, 'GRPC_PROXY')).toBe(
+        `socks5h://${cred}localhost:1080`,
+      )
+    })
+
+    it('keeps the token off SOCKS env vars when the SOCKS proxy is external', () => {
+      const env = generateProxyEnvVars(
+        3128,
+        1080,
+        undefined,
+        token,
+        undefined,
+        {
+          socksProxyExternal: true,
+        },
+      )
+      expect(varValue(env, 'HTTP_PROXY')).toBe(`http://${cred}localhost:3128`)
+      expect(varValue(env, 'FTP_PROXY')).toBe('socks5h://localhost:1080')
+      expect(varValue(env, 'GRPC_PROXY')).toBe('socks5h://localhost:1080')
+      // With an HTTP port present DOCKER speaks HTTP — it keeps the credential.
+      expect(varValue(env, 'DOCKER_HTTP_PROXY')).toBe(
+        `http://${cred}localhost:3128`,
+      )
+    })
+
+    it('keeps the token off the SOCKS-fallback DOCKER and ALL_PROXY vars', () => {
+      // No HTTP port at all: ALL_PROXY falls back to socks5h:// and DOCKER
+      // points at the SOCKS leg — both external here, so no token anywhere.
+      const env = generateProxyEnvVars(
+        undefined,
+        1080,
+        undefined,
+        token,
+        undefined,
+        {
+          socksProxyExternal: true,
+        },
+      )
+      expect(varValue(env, 'ALL_PROXY')).toBe('socks5h://localhost:1080')
+      expect(varValue(env, 'DOCKER_HTTP_PROXY')).toBe('http://localhost:1080')
+    })
+
+    it('embeds nothing when no token is configured', () => {
+      const env = generateProxyEnvVars(3128, 1080)
+      expect(env.some(e => e.includes('srt:'))).toBe(false)
+    })
+
+    it('treats omitted opts as byte-identical legacy behavior', () => {
+      const withOpts = generateProxyEnvVars(
+        3128,
+        1080,
+        undefined,
+        token,
+        undefined,
+        {},
+      )
+      const withoutOpts = generateProxyEnvVars(3128, 1080, undefined, token)
+      expect(withOpts).toEqual(withoutOpts)
+    })
+  })
 })

@@ -173,6 +173,9 @@ static const struct observe_call observe_calls[] = {
     { __NR_fchmodat2,  "fchmodat2",  1, -1, -1,  0, -1 },
     { __NR_fchownat,   "fchownat",   1, -1, -1,  0, -1 },
     { __NR_utimensat,  "utimensat",  1, -1, -1,  0, -1 },
+#ifdef __NR_truncate
+    { __NR_truncate,   "truncate",   0, -1, -1, -1, -1 },
+#endif
 #ifdef __x86_64__
     /* Legacy non-*at entry points: glibc/coreutils still call these directly
      * on x86_64. aarch64 only ever had the *at forms. */
@@ -185,7 +188,6 @@ static const struct observe_call observe_calls[] = {
     { __NR_symlink,    "symlink",    1, -1, -1, -1, -1 },
     { __NR_mkdir,      "mkdir",      0, -1, -1, -1, -1 },
     { __NR_mknod,      "mknod",      0, -1, -1, -1, -1 },
-    { __NR_truncate,   "truncate",   0, -1, -1, -1, -1 },
     { __NR_chmod,      "chmod",      0, -1, -1, -1, -1 },
     { __NR_chown,      "chown",      0, -1, -1, -1, -1 },
     { __NR_lchown,     "lchown",     0, -1, -1, -1, -1 },
@@ -495,9 +497,15 @@ static int connect_observe_sock(const char *path) {
  * even when out_sock < 0, so a missing listener never wedges the workload. */
 static void supervise(pid_t child, int notify_fd, int out_sock,
                       const char *enc, int host_proc_fd) {
-    struct seccomp_notif_sizes sz;
+    struct seccomp_notif_sizes sz = {0};
     if (syscall(SYS_seccomp, SECCOMP_GET_NOTIF_SIZES, 0, &sz) < 0) {
         sz.seccomp_notif = sizeof(struct seccomp_notif);
+        sz.seccomp_notif_resp = sizeof(struct seccomp_notif_resp);
+    }
+    if (sz.seccomp_notif < sizeof(struct seccomp_notif)) {
+        sz.seccomp_notif = sizeof(struct seccomp_notif);
+    }
+    if (sz.seccomp_notif_resp < sizeof(struct seccomp_notif_resp)) {
         sz.seccomp_notif_resp = sizeof(struct seccomp_notif_resp);
     }
     struct seccomp_notif *req = calloc(1, sz.seccomp_notif);
@@ -505,7 +513,10 @@ static void supervise(pid_t child, int notify_fd, int out_sock,
     char *pbuf = malloc(OBS_PATH_MAX);
     char *fbuf1 = malloc(OBS_PATH_MAX * 2);
     char *fbuf2 = malloc(OBS_PATH_MAX * 2);
-    if (!req || !resp || !pbuf || !fbuf1 || !fbuf2) return;
+    if (!req || !resp || !pbuf || !fbuf1 || !fbuf2) {
+        free(req); free(resp); free(pbuf); free(fbuf1); free(fbuf2);
+        return;
+    }
 
     int pidfd = (int)syscall(__NR_pidfd_open, child, 0);
 
@@ -602,6 +613,35 @@ static void die(const char *msg) {
     _exit(1);
 }
 
+/* Clear ambient, bounding, and process capability sets.
+ * bwrap --cap-add places CAP_SETFCAP in the ambient set so it survives exec
+ * (needed on gated kernels for nested userns uid_map). Dropping all caps here
+ * ensures neither the outer stub nor UID 0 workers inside the nested userns
+ * retain CAP_SYS_ADMIN, CAP_SYS_PTRACE, or CAP_SETFCAP. */
+static void drop_all_caps(void) {
+    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) {
+        die("apply-seccomp: prctl(PR_CAP_AMBIENT_CLEAR_ALL)");
+    }
+
+    for (unsigned long cap = 0; ; cap++) {
+        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) {
+            if (errno == EINVAL || errno == EPERM) break;
+            die("apply-seccomp: prctl(PR_CAPBSET_DROP)");
+        }
+    }
+
+    struct __user_cap_header_struct hdr = {
+        .version = _LINUX_CAPABILITY_VERSION_3,
+        .pid = 0,
+    };
+    struct __user_cap_data_struct data[2];
+    memset(data, 0, sizeof(data));
+    if (syscall(SYS_capset, &hdr, data) < 0) {
+        die("apply-seccomp: capset");
+    }
+}
+
+__attribute__((format(printf, 2, 3)))
 static int write_file(const char *path, const char *fmt, ...) {
     char buf[256];
     va_list ap;
@@ -729,6 +769,7 @@ int main(int argc, char *argv[]) {
         ? open("/proc", O_PATH | O_DIRECTORY | O_CLOEXEC)
         : -1;
 
+    int created_userns = 0;
     if (unshare(CLONE_NEWPID | CLONE_NEWNS) < 0) {
         if (errno != EPERM) {
             die("apply-seccomp: unshare(CLONE_NEWPID|CLONE_NEWNS)");
@@ -740,6 +781,7 @@ int main(int argc, char *argv[]) {
         if (unshare(CLONE_NEWUSER) < 0) {
             die("apply-seccomp: unshare(CLONE_NEWUSER)");
         }
+        created_userns = 1;
         if (write_file("/proc/self/setgroups", "deny") < 0) {
             die("apply-seccomp: write /proc/self/setgroups "
                 "(nested userns is capability-restricted; "
@@ -762,9 +804,19 @@ int main(int argc, char *argv[]) {
     }
 
     if (child > 0) {
-        /* Outer stub: still in bwrap's PID namespace. Forward signals,
-         * optionally service the USER_NOTIF observation fd, then relay the
-         * child's exit status. Never under either seccomp filter. */
+        /* Outer stub: still in bwrap's PID namespace. Harden against ptrace
+         * and /proc/<outer_pid>/mem access from a worker sharing this userns
+         * (e.g. under enableWeakerNestedSandbox where /proc remount EPERMs),
+         * then forward signals, optionally service the USER_NOTIF observation
+         * fd, and relay the child's exit status. Never under either seccomp
+         * filter. */
+        if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) < 0) {
+            die("apply-seccomp: outer prctl(PR_SET_DUMPABLE)");
+        }
+        drop_all_caps();
+        if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
+            die("apply-seccomp: outer prctl(PR_SET_NO_NEW_PRIVS)");
+        }
         if (sp[1] >= 0) close(sp[1]);
         install_forwarders(child);
 
@@ -830,41 +882,19 @@ int main(int argc, char *argv[]) {
         die("apply-seccomp: mount(MS_PRIVATE)");
     }
     /* EPERM here means a masked /proc is underneath (unprivileged Docker)
-     * and the kernel domination check refused the overmount. The nested
-     * userns above is the isolation boundary; this remount only hides
-     * outer PIDs from `ls /proc`. enableWeakerNestedSandbox targets
-     * exactly this environment. */
+     * and the kernel domination check refused the overmount. Only ignore
+     * EPERM when we created a nested userns above (enableWeakerNestedSandbox
+     * targets this environment); without a nested userns, /proc overmount is
+     * required for PID isolation so EPERM must remain fatal. */
     if (mount("proc", "/proc", "proc", MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) < 0
-        && errno != EPERM) {
+        && !(created_userns && errno == EPERM)) {
         die("apply-seccomp: mount(/proc)");
     }
 
-    /* bwrap --cap-add places CAP_SYS_ADMIN in the ambient set so it survives
-     * exec. Clear it now that the mount is done; combined with
-     * PR_SET_NO_NEW_PRIVS, the worker's execve drops to zero capabilities. */
-    if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) < 0) {
-        die("apply-seccomp: prctl(PR_CAP_AMBIENT_CLEAR_ALL)");
-    }
-
-    /* Drop bounding and process capability sets so UID 0 workers inside the
-     * nested userns cannot retain CAP_SYS_ADMIN / CAP_SYS_PTRACE across exec. */
-    for (unsigned long cap = 0; ; cap++) {
-        if (prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) < 0) {
-            if (errno == EINVAL || errno == EPERM) break;
-            die("apply-seccomp: prctl(PR_CAPBSET_DROP)");
-        }
-    }
-    {
-        struct __user_cap_header_struct hdr = {
-            .version = _LINUX_CAPABILITY_VERSION_3,
-            .pid = 0,
-        };
-        struct __user_cap_data_struct data[2];
-        memset(data, 0, sizeof(data));
-        if (syscall(SYS_capset, &hdr, data) < 0) {
-            die("apply-seccomp: capset");
-        }
-    }
+    /* Drop ambient (CAP_SETFCAP from bwrap --cap-add), bounding, and process
+     * capability sets now that the mount is done; combined with
+     * PR_SET_NO_NEW_PRIVS, the worker's execve runs with zero capabilities. */
+    drop_all_caps();
 
     /* Fork the real workload so PID 1 can stay as a non-dumpable reaper. */
     pid_t worker = fork();

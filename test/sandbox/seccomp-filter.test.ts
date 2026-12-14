@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'bun:test'
+import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { whichSync } from '../../src/utils/which.js'
 import { getApplySeccompBinaryPath } from '../../src/sandbox/generate-seccomp-filter.js'
@@ -128,5 +129,43 @@ describe.if(isLinux)('Sandbox Integration', () => {
         seccompConfig: { argv0: 'apply-seccomp' },
       }),
     ).rejects.toThrow('seccompConfig.argv0 requires seccompConfig.applyPath')
+  })
+})
+
+describe.if(isLinux)('AF_UNIX socketpair Filtering', () => {
+  it('blocks socketpair(AF_UNIX, SOCK_DGRAM) with EPERM while allowing SOCK_STREAM', () => {
+    const applySeccomp = getApplySeccompBinaryPath()
+    expect(applySeccomp).toBeTruthy()
+
+    const script = [
+      'import errno, socket',
+      'def attempt(label, kind):',
+      '    try:',
+      '        a, b = socket.socketpair(socket.AF_UNIX, kind)',
+      '        a.close()',
+      '        b.close()',
+      '        print(label + "=OK")',
+      '    except OSError as e:',
+      '        print(label + "=" + errno.errorcode.get(e.errno, str(e.errno)))',
+      'attempt("DGRAM", socket.SOCK_DGRAM)',
+      'attempt("DGRAM_FLAGS", socket.SOCK_DGRAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)',
+      'attempt("RAW", socket.SOCK_RAW)',
+      'attempt("STREAM", socket.SOCK_STREAM)',
+      'attempt("STREAM_FLAGS", socket.SOCK_STREAM | socket.SOCK_NONBLOCK | socket.SOCK_CLOEXEC)',
+      'attempt("SEQPACKET", socket.SOCK_SEQPACKET)',
+    ].join('\n')
+
+    const r = spawnSync(applySeccomp!, ['python3', '-c', script], {
+      encoding: 'utf8',
+      timeout: 10000,
+    })
+
+    expect(r.status).toBe(0)
+    expect(r.stdout).toContain('DGRAM=EPERM')
+    expect(r.stdout).toContain('DGRAM_FLAGS=EPERM')
+    expect(r.stdout).toContain('RAW=EPERM')
+    expect(r.stdout).toContain('STREAM=OK')
+    expect(r.stdout).toContain('STREAM_FLAGS=OK')
+    expect(r.stdout).toContain('SEQPACKET=OK')
   })
 })

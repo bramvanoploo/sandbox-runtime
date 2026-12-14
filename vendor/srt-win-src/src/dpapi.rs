@@ -87,7 +87,9 @@ fn take_blob(out: CRYPT_INTEGER_BLOB) -> Vec<u8> {
     if out.pbData.is_null() {
         return Vec::new();
     }
-    let v = unsafe { std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec() };
+    let slice = unsafe { std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize) };
+    let v = slice.to_vec();
+    crate::util::zeroize_slice(slice);
     unsafe {
         let _ = LocalFree(Some(HLOCAL(out.pbData as *mut core::ffi::c_void)));
     }

@@ -563,6 +563,29 @@ export const NetworkConfigSchema = z
       .describe(
         'List of denied domains. Unlike allowedDomains, a bare "*" is accepted here (deny-all).',
       ),
+    allowedPorts: z
+      .array(z.number().int().min(1).max(65535))
+      .optional()
+      .describe(
+        'Destination ports allowed for outbound connections (1-65535). ' +
+          'If unset, all ports are allowed. An empty array blocks all ports ' +
+          '(same convention as an empty allowedDomains). The port check is a ' +
+          'hard cap applied before the domain rules: a connection to a port ' +
+          'outside this list is denied even for allowedDomains hosts. ' +
+          'Only enforced when a network config (allowedDomains) is set — ' +
+          'without one no proxy runs, so port rules never apply. ' +
+          'Session-level only — set via initialize()/updateConfig(); ' +
+          'per-call network overrides do not apply port rules.',
+      ),
+    deniedPorts: z
+      .array(z.number().int().min(1).max(65535))
+      .optional()
+      .describe(
+        'Destination ports to block (1-65535), e.g. [25] to stop SMTP ' +
+          'egress. Applies only when allowedPorts is unset — with an ' +
+          'allowedPorts list every non-listed port is already denied, so ' +
+          'deniedPorts is ignored. Empty array = deny no ports.',
+      ),
     strictAllowlist: z
       .boolean()
       .optional()
@@ -609,7 +632,7 @@ export const NetworkConfigSchema = z
       .max(65535)
       .optional()
       .describe(
-        'Port of an external HTTP proxy to use instead of starting a local one. When provided, the library will skip starting its own HTTP proxy and use this port. The external proxy must handle domain filtering.',
+        'Port of an external HTTP proxy to use instead of starting a local one. When provided, the library will skip starting its own HTTP proxy and use this port. The external proxy must handle domain and port filtering.',
       ),
     socksProxyPort: z
       .number()
@@ -618,7 +641,7 @@ export const NetworkConfigSchema = z
       .max(65535)
       .optional()
       .describe(
-        'Port of an external SOCKS proxy to use instead of starting a local one. When provided, the library will skip starting its own SOCKS proxy and use this port. The external proxy must handle domain filtering.',
+        'Port of an external SOCKS proxy to use instead of starting a local one. When provided, the library will skip starting its own SOCKS proxy and use this port. The external proxy must handle domain and port filtering.',
       ),
     allowUnauthenticatedSocksProxy: z
       .boolean()

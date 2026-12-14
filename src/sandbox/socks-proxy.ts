@@ -1,13 +1,18 @@
-import type { Socket } from 'net'
+import type { LookupFunction, Socket } from 'net'
 import { createServer } from '@pondwader/socks5-server'
 import { logForDebugging } from '../utils/debug.js'
+import { verifyProxyToken } from './proxy-auth.js'
 import type { ResolvedParentProxy } from './parent-proxy.js'
 import {
+  canonicalizeHost,
   connectViaParentProxy,
   dialDirect,
   isValidHost,
   resolveParentProxyUrl,
 } from './parent-proxy.js'
+
+const SOCKS_HANDSHAKE_TIMEOUT_MS = 30_000
+const MAX_EARLY_BUFFER_BYTES = 64 * 1024
 
 export interface SocksProxyServerOptions {
   filter(port: number, host: string): Promise<boolean> | boolean
@@ -33,6 +38,12 @@ export interface SocksProxyServerOptions {
    * HTTP request inspection via an opaque SOCKS tunnel.
    */
   isBlocked?: () => boolean
+
+  /**
+   * Optional custom DNS lookup for direct outbound connections (e.g. to
+   * validate resolved IPs against deniedDomains and prevent DNS rebinding).
+   */
+  lookup?: LookupFunction
 }
 
 export interface SocksProxyWrapper {
@@ -68,8 +79,10 @@ export function createSocksProxyServer(
   }
 
   if (options.proxyAuthToken) {
+    // Same credential shape as the HTTP proxy's checkAuth (proxy-auth.ts).
+    const token = options.proxyAuthToken
     socksServer.setAuthHandler((conn, accept, deny) => {
-      if (conn.username === 'srt' && conn.password === options.proxyAuthToken) {
+      if (verifyProxyToken(conn.username, conn.password ?? '', token)) {
         accept()
       } else {
         logForDebugging('SOCKS auth rejected', { level: 'error' })
@@ -101,6 +114,12 @@ export function createSocksProxyServer(
         )
         return false
       }
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        logForDebugging(`Rejecting invalid SOCKS port: ${port}`, {
+          level: 'error',
+        })
+        return false
+      }
 
       logForDebugging(`Connection request to ${hostname}:${port}`)
 
@@ -127,19 +146,37 @@ export function createSocksProxyServer(
   // HTTP proxy when one is configured. The default handler does a straight
   // net.connect() which fails when direct egress is blocked.
   socksServer.setConnectionHandler((conn, sendStatus) => {
-    const host = conn.destAddress
+    if (conn.socket.destroyed) return
+    const host = canonicalizeHost(conn.destAddress) ?? conn.destAddress
     const port = conn.destPort
 
     // Track client liveness so we can abort the upstream dial if they bail.
     let clientGone = false
     let upstreamRef: Socket | undefined
     const dialAc = new AbortController()
+
+    // @pondwader/socks5-server calls socket.resume() synchronously right after
+    // connectionHandler returns; buffer any pipelined client bytes that arrive
+    // while our async upstream dial is still in flight so they are not dropped.
+    const earlyChunks: Buffer[] = []
+    let earlyBytes = 0
+    const onEarlyData = (chunk: Buffer) => {
+      earlyChunks.push(chunk)
+      earlyBytes += chunk.length
+      if (earlyBytes >= MAX_EARLY_BUFFER_BYTES) {
+        conn.socket.pause()
+      }
+    }
+    conn.socket.on('data', onEarlyData)
+
     conn.socket.once('close', () => {
       clientGone = true
+      conn.socket.removeListener('data', onEarlyData)
       dialAc.abort()
       upstreamRef?.destroy()
     })
     conn.socket.on('error', () => {
+      conn.socket.removeListener('data', onEarlyData)
       dialAc.abort()
       upstreamRef?.destroy()
     })
@@ -152,27 +189,36 @@ export function createSocksProxyServer(
 
     const open = parentUrl
       ? connectViaParentProxy(parentUrl, host, port, dialAc.signal)
-      : dialDirect(host, port, undefined, dialAc.signal)
+      : dialDirect(host, port, undefined, dialAc.signal, options.lookup)
 
     open
       .then(upstream => {
         upstreamRef = upstream
+        upstream.setNoDelay(true)
         upstream.on('error', () => conn.socket.destroy())
-        if (clientGone) {
+        conn.socket.removeListener('data', onEarlyData)
+        if (clientGone || conn.socket.destroyed) {
           upstream.destroy()
           return
         }
+        ;(conn.socket as Socket).setTimeout?.(0)
         sendStatus('REQUEST_GRANTED')
+        for (const chunk of earlyChunks) {
+          upstream.write(chunk)
+        }
+        earlyChunks.length = 0
         upstream.pipe(conn.socket)
         conn.socket.pipe(upstream)
         upstream.on('close', () => conn.socket.destroy())
       })
       .catch(err => {
+        conn.socket.removeListener('data', onEarlyData)
+        earlyChunks.length = 0
         logForDebugging(
           `SOCKS connect to ${host}:${port} failed: ${(err as Error).message}`,
           { level: 'error' },
         )
-        if (!clientGone) {
+        if (!clientGone && !conn.socket.destroyed) {
           try {
             sendStatus('HOST_UNREACHABLE')
           } catch {
@@ -192,6 +238,12 @@ export function createSocksProxyServer(
   return {
     handleConnection(socket: Socket): void {
       socket.setNoDelay()
+      // Guard against stalled SOCKS5 handshakes leaking FDs indefinitely;
+      // cleared once REQUEST_GRANTED transitions the socket into relay mode.
+      socket.setTimeout(SOCKS_HANDSHAKE_TIMEOUT_MS, () => {
+        logForDebugging('SOCKS handshake timed out; destroying socket')
+        socket.destroy()
+      })
       openSockets.add(socket)
       socket.once('close', () => openSockets.delete(socket))
       socksServer._handleConnection(socket)

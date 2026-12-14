@@ -5,11 +5,12 @@ import { Command } from 'commander'
 import { SandboxManager } from './index.js'
 import type { SandboxRuntimeConfig } from './sandbox/sandbox-config.js'
 import { spawn } from 'child_process'
-import { logForDebugging } from './utils/debug.js'
+import { logForDebugging, redactSecrets } from './utils/debug.js'
 import {
   loadConfigFromString,
   loadConfigWithStatus,
 } from './utils/config-loader.js'
+import { redactUrl } from './sandbox/parent-proxy.js'
 import * as readline from 'readline'
 import * as fs from 'fs'
 import * as path from 'path'
@@ -40,6 +41,55 @@ function getDefaultConfig(): SandboxRuntimeConfig {
   }
 }
 
+function parseControlFd(val: string): number {
+  if (!/^\d+$/.test(val)) {
+    throw new Error(
+      `Invalid --control-fd value: ${val} (expected a non-negative integer)`,
+    )
+  }
+  return Number.parseInt(val, 10)
+}
+
+function redactConfigForDebug(cfg: SandboxRuntimeConfig): string {
+  const clone = redactSecrets(cfg) as SandboxRuntimeConfig
+  const parentProxy = clone.network.parentProxy
+  if (parentProxy) {
+    if (parentProxy.http !== undefined) {
+      parentProxy.http = safeRedactProxyString(parentProxy.http)
+    }
+    if (parentProxy.https !== undefined) {
+      parentProxy.https = safeRedactProxyString(parentProxy.https)
+    }
+  }
+  return JSON.stringify(clone)
+}
+
+function safeRedactProxyString(raw: string): string {
+  try {
+    const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw)
+      ? raw
+      : `http://${raw}`
+    return redactUrl(new URL(withScheme))
+  } catch {
+    return raw.replace(/\/\/[^@/]*@/, '//***:***@')
+  }
+}
+
+/**
+ * Quote one argument for `cmd.exe /d /s /c` + MSVCRT argv parsing.
+ * Rejects `"`, `\r`, `\n`, and `%` (which cannot be passed safely through
+ * `cmd.exe` without corruption or env-variable expansion).
+ */
+function quoteWindowsArg(arg: string): string {
+  if (arg === '') return '""'
+  if (/[\s&|<>^()!]/.test(arg)) {
+    // Double any backslashes immediately before the closing quote so MSVCRT
+    // does not treat `\"` as an escaped literal quote.
+    const escaped = arg.replace(/(\\*)$/, '$1$1')
+    return `"${escaped}"`
+  }
+  return arg
+}
 function getCliVersion(): string {
   try {
     const require = createRequire(import.meta.url)
@@ -60,6 +110,8 @@ async function main(): Promise<void> {
       'Run commands in a sandbox with network and filesystem restrictions',
     )
     .version(getCliVersion())
+    .enablePositionalOptions()
+    .passThroughOptions()
 
   // ── Windows install/uninstall ─────────────────────────────────
   // Self-elevating one-shot install (one UAC prompt). Also
@@ -163,7 +215,7 @@ async function main(): Promise<void> {
     .option(
       '--control-fd <fd>',
       'read config updates from file descriptor (JSON lines protocol)',
-      parseInt,
+      parseControlFd,
     )
     .allowUnknownOption()
     .action(
@@ -176,12 +228,54 @@ async function main(): Promise<void> {
           controlFd?: number
         },
       ) => {
+        let sandboxInitialized = false
         try {
           // Enable debug logging if requested. logForDebugging() reads
           // SRT_DEBUG (not DEBUG, to avoid clashing with the npm `debug`
           // package and other tools) — keep this in sync with utils/debug.ts.
           if (options.debug) {
             process.env.SRT_DEBUG = 'true'
+          }
+
+          // Validate command presence & Windows-unsafe args BEFORE initializing
+          // proxies/bridges/ACLs so invalid invocations never spin up resources.
+          if (options.c === undefined && commandArgs.length === 0) {
+            console.error(
+              'Error: No command specified. Use -c <command> or provide command arguments.',
+            )
+            process.exit(1)
+          }
+
+          let preparedCommand: string
+          if (process.platform === 'win32') {
+            if (options.c !== undefined) {
+              preparedCommand = options.c
+              logForDebugging(`Command string mode (-c): ${preparedCommand}`)
+            } else {
+              // Double quotes, CR/LF, and %VAR% cannot pass safely through
+              // cmd.exe /d /s /c + MSVCRT argv parsing without corruption or
+              // injection. Reject loudly; -c mode lets the caller own escaping.
+              const unsafeArg = commandArgs.find(arg => /["\r\n%]/.test(arg))
+              if (unsafeArg !== undefined) {
+                console.error(
+                  'Error: command argument contains characters (", %, or newline) ' +
+                    `that cannot be passed through safely on Windows: ${JSON.stringify(unsafeArg)}\n` +
+                    'Use -c <command> with cmd.exe escaping, or avoid ' +
+                    'those characters in arguments.',
+                )
+                process.exit(1)
+              }
+              preparedCommand = commandArgs.map(quoteWindowsArg).join(' ')
+              logForDebugging(`Original command (win32): ${preparedCommand}`)
+            }
+          } else {
+            if (options.c !== undefined) {
+              preparedCommand = options.c
+              logForDebugging(`Command string mode (-c): ${preparedCommand}`)
+            } else {
+              preparedCommand = quote(commandArgs)
+              logForDebugging(`Original command: ${preparedCommand}`)
+            }
           }
 
           // Load config from file. Always fail closed when an existing file
@@ -207,6 +301,7 @@ async function main(): Promise<void> {
           // Initialize sandbox with config
           logForDebugging('Initializing sandbox...')
           await SandboxManager.initialize(runtimeConfig)
+          sandboxInitialized = true
 
           // Set up control fd for dynamic config updates if specified
           let controlReader: readline.Interface | null = null
@@ -223,14 +318,22 @@ async function main(): Promise<void> {
               controlReader.on('line', line => {
                 const newConfig = loadConfigFromString(line)
                 if (newConfig) {
-                  logForDebugging(
-                    `Config updated from control fd: ${JSON.stringify(newConfig)}`,
-                  )
-                  SandboxManager.updateConfig(newConfig)
+                  try {
+                    SandboxManager.updateConfig(newConfig)
+                    logForDebugging(
+                      `Config updated from control fd: ${redactConfigForDebug(newConfig)}`,
+                    )
+                  } catch (err) {
+                    logForDebugging(
+                      `Failed to apply config from control fd (ignored): ${err instanceof Error ? err.message : String(err)}`,
+                      { level: 'warn' },
+                    )
+                  }
                 } else if (line.trim()) {
-                  // Only log non-empty lines that failed to parse
+                  // Only log non-empty lines that failed to parse; omit raw
+                  // line contents so credentials in malformed JSON aren't logged.
                   logForDebugging(
-                    `Invalid config on control fd (ignored): ${line}`,
+                    `Invalid config on control fd (ignored, ${line.length} bytes)`,
                   )
                 }
               })
@@ -256,66 +359,15 @@ async function main(): Promise<void> {
 
           let child
           if (process.platform === 'win32') {
-            let winCommand: string
-            if (options.c) {
-              winCommand = options.c
-              logForDebugging(`Command string mode (-c): ${winCommand}`)
-            } else if (commandArgs.length > 0) {
-              // A literal `"` in an argument cannot survive the trip
-              // through cmd.exe /d /s /c and the target's MSVCRT argv
-              // parser — both consume it (`""` collapses away), so the
-              // command would silently run with corrupted arguments.
-              // Reject loudly instead; -c mode lets the caller own the
-              // escaping.
-              const withQuote = commandArgs.find(arg => arg.includes('"'))
-              if (withQuote !== undefined) {
-                console.error(
-                  'Error: command argument contains a double quote, which ' +
-                    `cannot be passed through safely on Windows: ${withQuote}\n` +
-                    'Use -c <command> with cmd.exe escaping, or avoid ' +
-                    'double quotes in arguments.',
-                )
-                process.exit(1)
-              }
-              // On Windows, cmd.exe /d /s /c treats POSIX single quotes as
-              // literal characters; quote each argument with double quotes
-              // and cmd metacharacter escaping.
-              winCommand = commandArgs
-                .map(arg =>
-                  /[\s"&|<>^()%!]/.test(arg)
-                    ? `"${arg.replace(/"/g, '""')}"`
-                    : arg,
-                )
-                .join(' ')
-              logForDebugging(`Original command (win32): ${winCommand}`)
-            } else {
-              console.error(
-                'Error: No command specified. Use -c <command> or provide command arguments.',
-              )
-              process.exit(1)
-            }
             // env carries the proxy vars the sandboxed child must inherit.
             const { argv, env } =
-              await SandboxManager.wrapWithSandboxArgv(winCommand)
+              await SandboxManager.wrapWithSandboxArgv(preparedCommand)
             child = spawn(argv[0], argv.slice(1), {
               shell: false,
               stdio: 'inherit',
               env,
             })
           } else {
-            let command: string
-            if (options.c) {
-              command = options.c
-              logForDebugging(`Command string mode (-c): ${command}`)
-            } else if (commandArgs.length > 0) {
-              command = quote(commandArgs)
-              logForDebugging(`Original command: ${command}`)
-            } else {
-              console.error(
-                'Error: No command specified. Use -c <command> or provide command arguments.',
-              )
-              process.exit(1)
-            }
             logForDebugging(
               JSON.stringify(
                 SandboxManager.getNetworkRestrictionConfig(),
@@ -324,7 +376,7 @@ async function main(): Promise<void> {
               ),
             )
             const sandboxedCommand =
-              await SandboxManager.wrapWithSandbox(command)
+              await SandboxManager.wrapWithSandbox(preparedCommand)
             child = spawn(sandboxedCommand, {
               shell: true,
               stdio: 'inherit',
@@ -349,8 +401,12 @@ async function main(): Promise<void> {
             process.exit(code ?? 0)
           })
 
-          child.on('error', error => {
+          child.on('error', async error => {
             console.error(`Failed to execute command: ${error.message}`)
+            if (sandboxInitialized) {
+              SandboxManager.cleanupAfterCommand()
+              await SandboxManager.reset().catch(() => {})
+            }
             process.exit(1)
           })
 
@@ -366,6 +422,10 @@ async function main(): Promise<void> {
           console.error(
             `Error: ${error instanceof Error ? error.message : String(error)}`,
           )
+          if (sandboxInitialized) {
+            SandboxManager.cleanupAfterCommand()
+            await SandboxManager.reset().catch(() => {})
+          }
           process.exit(1)
         }
       },

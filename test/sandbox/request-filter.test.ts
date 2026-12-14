@@ -13,9 +13,11 @@ import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
 import { createSocksProxyServer } from '../../src/sandbox/socks-proxy.js'
 import { createMitmCA } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
-import type {
-  FilterRequestCallback,
-  RequestDecision,
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import {
+  decideAndRespond,
+  type FilterRequestCallback,
+  type RequestDecision,
 } from '../../src/sandbox/request-filter.js'
 
 const FIXTURE_DIR = join(import.meta.dir, '..', 'fixtures', 'tls-terminate')
@@ -524,3 +526,118 @@ async function curl(
   }
   return { exit, status, headers, body }
 }
+
+describe('decideAndRespond: fail-closed edge cases (unit)', () => {
+  const signal = new AbortController().signal
+
+  function fakeReq(
+    headers: Record<string, string | string[] | undefined> = {},
+  ): IncomingMessage {
+    return {
+      method: 'GET',
+      headers,
+      destroy() {},
+    } as unknown as IncomingMessage
+  }
+
+  function fakeRes() {
+    const res = {
+      headersSent: false,
+      destroyed: false,
+      statusCode: 0,
+      headers: {} as Record<string, string>,
+      body: '',
+      writeHead(status: number, h: Record<string, string>) {
+        res.statusCode = status
+        res.headers = h
+      },
+      end(chunk?: string) {
+        res.body = chunk ?? ''
+      },
+      destroy() {
+        res.destroyed = true
+      },
+    }
+    return res
+  }
+
+  test('malformed request URL denies with 403 and never calls the callback', async () => {
+    let called = false
+    const res = fakeRes()
+    const out = await decideAndRespond(
+      async () => {
+        called = true
+        return { action: 'allow' }
+      },
+      fakeReq(),
+      res as unknown as ServerResponse,
+      'not a valid url',
+      signal,
+    )
+    expect(out).toBeNull()
+    expect(called).toBe(false)
+    expect(res.statusCode).toBe(403)
+    expect(res.headers['X-Proxy-Error']).toBe('blocked-by-sandbox-runtime')
+    expect(res.body).toContain('malformed request')
+  })
+
+  test('a throwing callback denies (fail-closed contract)', async () => {
+    const res = fakeRes()
+    const out = await decideAndRespond(
+      async () => {
+        throw new Error('policy bug')
+      },
+      fakeReq(),
+      res as unknown as ServerResponse,
+      'http://example.com/',
+      signal,
+    )
+    expect(out).toBeNull()
+    expect(res.statusCode).toBe(403)
+    expect(res.body).toContain('filterRequest threw')
+    expect(res.body).toContain('policy bug')
+  })
+
+  test('deny after headersSent destroys the socket instead of writing 403', async () => {
+    const res = fakeRes()
+    res.headersSent = true
+    const out = await decideAndRespond(
+      async () => ({ action: 'deny', reason: 'too late' }),
+      fakeReq(),
+      res as unknown as ServerResponse,
+      'http://example.com/',
+      signal,
+    )
+    expect(out).toBeNull()
+    expect(res.destroyed).toBe(true)
+    expect(res.statusCode).toBe(0) // writeHead never ran
+  })
+
+  test('duplicate (array) headers reach the callback joined; undefined values skipped', async () => {
+    let seen: Request | undefined
+    const out = await decideAndRespond(
+      async r => {
+        seen = r
+        return { action: 'allow' }
+      },
+      fakeReq({
+        cookie: ['a=1', 'b=2'],
+        'x-multi': ['1', '2'],
+        'x-gone': undefined,
+      }),
+      fakeRes() as unknown as ServerResponse,
+      'http://example.com/',
+      signal,
+    )
+    expect(out).not.toBeNull()
+    // Headers.append joins repeated values with a runtime-specific separator
+    // (Node/undici ', ', Bun '; ') — assert membership, not the join char.
+    const cookie = seen!.headers.get('cookie') ?? ''
+    expect(cookie).toContain('a=1')
+    expect(cookie).toContain('b=2')
+    const multi = seen!.headers.get('x-multi') ?? ''
+    expect(multi).toContain('1')
+    expect(multi).toContain('2')
+    expect(seen!.headers.get('x-gone')).toBeNull()
+  })
+})

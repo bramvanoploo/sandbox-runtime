@@ -123,6 +123,65 @@ describe('parent-proxy: HTTP CONNECT tunnelling', () => {
       await new Promise<void>(r => rewritingParent.close(() => r()))
     }
   })
+
+  test('plain HTTP (absolute-form) forwards through the parent with proxy auth', async () => {
+    const seen: Array<{ path?: string; auth?: string }> = []
+    const parent = createHttpServer((req, res) => {
+      seen.push({ path: req.url, auth: req.headers['proxy-authorization'] })
+      res.writeHead(200, { 'content-type': 'text/plain' })
+      res.end('from-parent')
+    })
+    await new Promise<void>(r => parent.listen(0, '127.0.0.1', r))
+    const parentPort = (parent.address() as AddressInfo).port
+
+    const srt = createHttpProxyServer({
+      filter: () => true,
+      getParentProxy: () =>
+        resolveParentProxy({
+          http: `http://puser:ppass@127.0.0.1:${parentPort}`,
+          noProxy: '',
+        }),
+    })
+    await new Promise<void>(r => srt.listen(0, '127.0.0.1', r))
+    const srtPort = (srt.address() as AddressInfo).port
+
+    try {
+      const body = await new Promise<string>((resolve, reject) => {
+        const sock = connect(srtPort, '127.0.0.1', () => {
+          sock.write(
+            'GET http://upstream.example:80/some/path HTTP/1.1\r\n' +
+              'Host: upstream.example\r\n' +
+              'X-Test: yes\r\n' +
+              'Connection: close\r\n\r\n',
+          )
+        })
+        let buf = ''
+        const timer = setTimeout(() => reject(new Error('timeout')), 5_000)
+        sock.on('data', c => (buf += c.toString()))
+        sock.on('end', () => {
+          clearTimeout(timer)
+          resolve(buf)
+        })
+        sock.on('error', err => {
+          clearTimeout(timer)
+          reject(err)
+        })
+      })
+      expect(body).toContain('from-parent')
+      expect(seen).toHaveLength(1)
+      // Absolute-form path, rebuilt from canonicalized components (the
+      // default :80 port is dropped in the process).
+      expect(seen[0]!.path).toBe('http://upstream.example/some/path')
+      // Parent userinfo becomes a Proxy-Authorization header upstream.
+      expect(seen[0]!.auth).toBe(
+        `Basic ${Buffer.from('puser:ppass').toString('base64')}`,
+      )
+    } finally {
+      await new Promise<void>(r => srt.close(() => r()))
+      parent.closeAllConnections?.()
+      await new Promise<void>(r => parent.close(() => r()))
+    }
+  })
 })
 
 /** Issue CONNECT to proxyPort, then GET path over the tunnel. Returns body. */

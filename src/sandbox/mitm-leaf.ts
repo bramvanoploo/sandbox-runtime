@@ -12,7 +12,6 @@ import { isIP } from 'node:net'
 import { createSecureContext, type SecureContext } from 'node:tls'
 import { logForDebugging } from '../utils/debug.js'
 import {
-  caSubjectKeyId,
   daysFromNow,
   randomSerial,
   signCertificateNative,
@@ -52,9 +51,19 @@ export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
     return cached
   }
 
-  const keys = pki.rsa.generateKeyPair(2048)
+  // Reuse a single per-session RSA-2048 leaf keypair per CA so cache misses
+  // only pay ~1-2 ms native signing instead of stalling the event loop with
+  // 50-300 ms synchronous RSA keygen per hostname.
+  if (!ca.leafKeyPair) {
+    const generated = pki.rsa.generateKeyPair(2048)
+    ca.leafKeyPair = {
+      publicKey: generated.publicKey,
+      keyPem: pki.privateKeyToPem(generated.privateKey),
+    }
+  }
+  const { publicKey, keyPem } = ca.leafKeyPair
   const cert = pki.createCertificate()
-  cert.publicKey = keys.publicKey
+  cert.publicKey = publicKey
   cert.serialNumber = randomSerial()
   const notBefore = daysFromNow(-1)
   cert.validity.notBefore = notBefore
@@ -77,7 +86,7 @@ export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
     // don't enforce this, but requests/urllib3/httpx/google-auth all reject
     // a leaf without AKI under 3.13. See caSubjectKeyId() in mitm-ca.ts for
     // why we can't just pass the CA's stored SKI value through.
-    { name: 'authorityKeyIdentifier', keyIdentifier: caSubjectKeyId(ca.cert) },
+    { name: 'authorityKeyIdentifier', keyIdentifier: ca.subjectKeyId },
     // Schannel (Windows System32 curl, git's default backend, cargo) checks
     // revocation on the LEAF and hard-fails CRYPT_E_NO_REVOCATION_CHECK when
     // there's no CDP to consult. Point it at the empty CRL the proxy serves
@@ -100,7 +109,7 @@ export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
 
   const leaf: LeafCert = {
     certPem: pki.certificateToPem(cert) + ca.certPem,
-    keyPem: pki.privateKeyToPem(keys.privateKey),
+    keyPem,
   }
   setBounded(ca.leafCerts, cacheKey, leaf)
   logForDebugging(`[mitm-leaf] minted RSA leaf for ${cacheKey}`)

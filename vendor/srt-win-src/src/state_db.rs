@@ -420,10 +420,10 @@ pub(crate) fn open_db_at(path: &std::path::Path) -> Result<Connection> {
     // — the named mutex already serializes whole operations across
     // brokers, but a brief contention inside one process (tests)
     // shouldn't error.
+    conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.execute_batch(SCHEMA_SQL).context("apply schema")?;
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(conn)
@@ -588,6 +588,15 @@ fn state_dir_from(local_app_data: Option<std::ffi::OsString>) -> Result<PathBuf>
         );
     }
     Ok(dir)
+}
+
+/// Run `f` under the init mutex without opening the DB or running ACL
+/// crash recovery. Used by `install::write_setup`,
+/// `install::clear_setup`, and `install::trust_ca` to serialize
+/// state-DB setup writes against concurrent `acl` / `install` ops.
+pub fn with_setup_lock<R>(f: impl FnOnce() -> Result<R>) -> Result<R> {
+    let _mutex = InitMutex::acquire()?;
+    f()
 }
 
 /// Run `f` under the init mutex with the DB open. Crash recovery is
@@ -805,14 +814,17 @@ impl Locked {
         // and partial-failure rollback (`with_broker_registration`)
         // would leak its row. SQLite's UPSERT `changes()` returns
         // 1 for both branches, so probe first.
-        let already_held: bool = self
+        let prev_want_mask: Option<String> = self
             .conn
             .prepare_cached(
-                "SELECT 1 FROM ace_holders WHERE \
+                "SELECT want_mask FROM ace_holders WHERE \
                  canonical_path = ?1 AND kind = ?2 AND pid = ?3 \
                  LIMIT 1",
             )?
-            .exists(params![canon, want.kind(), self.holder_pid.0 as i64])
+            .query_row(params![canon, want.kind(), self.holder_pid.0 as i64], |r| {
+                r.get(0)
+            })
+            .optional()
             .context("SELECT ace_holders (held?)")?;
         self.conn
             .prepare_cached(
@@ -829,7 +841,7 @@ impl Locked {
                 want.as_str()
             ])
             .context("UPSERT ace_holders")?;
-        let holder_added = !already_held;
+        let holder_added = prev_want_mask.is_none();
         let eff = self.effective_ace(canon, want.kind())?.unwrap_or(want);
         self.conn
             .prepare_cached(
@@ -847,7 +859,42 @@ impl Locked {
                 eff.as_str()
             ])
             .context("UPSERT working_aces")?;
-        recompose_at(&self.conn, canon, sandbox_sid)?;
+        if let Err(e) = recompose_at(&self.conn, canon, sandbox_sid) {
+            // Disk recomposition failed: roll back the holder mutation
+            // and recompute/delete `working_aces` so a failed stamp/grant
+            // never leaves a phantom row behind.
+            if let Some(old_mask) = prev_want_mask {
+                let _ = self.conn.execute(
+                    "UPDATE ace_holders SET want_mask = ?4 \
+                     WHERE canonical_path = ?1 AND kind = ?2 AND pid = ?3",
+                    params![canon, want.kind(), self.holder_pid.0 as i64, old_mask],
+                );
+            } else {
+                let _ = self.conn.execute(
+                    "DELETE FROM ace_holders \
+                     WHERE canonical_path = ?1 AND kind = ?2 AND pid = ?3",
+                    params![canon, want.kind(), self.holder_pid.0 as i64],
+                );
+            }
+            match self.effective_ace(canon, want.kind()) {
+                Ok(Some(prev_eff)) => {
+                    let _ = self.conn.execute(
+                        "UPDATE working_aces SET mask = ?3 \
+                         WHERE canonical_path = ?1 AND kind = ?2",
+                        params![canon, want.kind(), prev_eff.as_str()],
+                    );
+                }
+                Ok(None) => {
+                    let _ = self.conn.execute(
+                        "DELETE FROM working_aces \
+                         WHERE canonical_path = ?1 AND kind = ?2",
+                        params![canon, want.kind()],
+                    );
+                }
+                Err(_) => {}
+            }
+            return Err(e);
+        }
         Ok(AceWitness {
             canon: canon.to_string(),
             ace: eff,
@@ -859,13 +906,34 @@ impl Locked {
 
     /// `MAX(want_mask)` across live holders of `(canon, kind)`.
     fn effective_ace(&self, canon: &str, kind: &str) -> Result<Option<SbAce>> {
-        let masks: Vec<String> = query_vec(
-            &self.conn,
-            "SELECT want_mask FROM ace_holders \
-             WHERE canonical_path = ?1 AND kind = ?2",
-            params![canon, kind],
-            |r| r.get(0),
-        )?;
+        self.effective_ace_excluding(canon, kind, None)
+    }
+
+    /// `MAX(want_mask)` across live holders of `(canon, kind)`,
+    /// optionally excluding `exclude_pid` (for computing the post-release
+    /// effective mask in memory before deleting DB rows).
+    fn effective_ace_excluding(
+        &self,
+        canon: &str,
+        kind: &str,
+        exclude_pid: Option<HolderPid>,
+    ) -> Result<Option<SbAce>> {
+        let masks: Vec<String> = match exclude_pid {
+            Some(pid) => query_vec(
+                &self.conn,
+                "SELECT want_mask FROM ace_holders \
+                 WHERE canonical_path = ?1 AND kind = ?2 AND pid != ?3",
+                params![canon, kind, pid.0 as i64],
+                |r| r.get(0),
+            )?,
+            None => query_vec(
+                &self.conn,
+                "SELECT want_mask FROM ace_holders \
+                 WHERE canonical_path = ?1 AND kind = ?2",
+                params![canon, kind],
+                |r| r.get(0),
+            )?,
+        };
         masks
             .iter()
             .map(|m| SbAce::parse(kind, m))
@@ -881,14 +949,14 @@ impl Locked {
     /// object is NOT touched — except for `Grant`, where we
     /// best-effort `locate_by_file_id` and revoke at the moved path
     /// so the sandbox user does not keep stale access.
+    ///
+    /// Disk-before-DB-delete: computes the post-release `SbAceSet` in
+    /// memory, validates `identity_gate`, and runs `recompose_*` FIRST;
+    /// only commits the `ace_holders` / `working_aces` delete/update
+    /// once disk recomposition succeeds. On `IdGate::Unreadable` or
+    /// disk error, leaves DB rows intact so retry / `acl recover` can
+    /// clean them up.
     fn release_one_ace(&self, canon: &str, kind: &str, sandbox_sid: &str) -> Result<AceRelease> {
-        self.conn
-            .prepare_cached(
-                "DELETE FROM ace_holders WHERE canonical_path = ?1 \
-                 AND kind = ?2 AND pid = ?3",
-            )?
-            .execute(params![canon, kind, self.holder_pid.0 as i64])
-            .context("DELETE ace_holders (self)")?;
         let row: Option<(Vec<u8>, String)> = self
             .conn
             .prepare_cached(
@@ -898,32 +966,50 @@ impl Locked {
             .query_row(params![canon, kind], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
         let Some((fid, stored)) = row else {
+            self.conn
+                .prepare_cached(
+                    "DELETE FROM ace_holders WHERE canonical_path = ?1 \
+                     AND kind = ?2 AND pid = ?3",
+                )?
+                .execute(params![canon, kind, self.holder_pid.0 as i64])
+                .context("DELETE ace_holders (self, no working_aces row)")?;
             return Ok(AceRelease::NoRow);
         };
-        let new_eff = self.effective_ace(canon, kind)?;
-        // Row update first (record-first), then converge disk.
-        match new_eff {
-            Some(e) => self
-                .conn
-                .execute(
-                    "UPDATE working_aces SET mask = ?3 \
-                     WHERE canonical_path = ?1 AND kind = ?2",
-                    params![canon, kind, e.as_str()],
-                )
-                .context("UPDATE working_aces (downgrade)")?,
-            None => self
-                .conn
-                .execute(
-                    "DELETE FROM working_aces \
-                     WHERE canonical_path = ?1 AND kind = ?2",
-                    params![canon, kind],
-                )
-                .context("DELETE working_aces")?,
+        let new_eff = self.effective_ace_excluding(canon, kind, Some(self.holder_pid))?;
+        let commit_db = || -> Result<()> {
+            self.conn
+                .prepare_cached(
+                    "DELETE FROM ace_holders WHERE canonical_path = ?1 \
+                     AND kind = ?2 AND pid = ?3",
+                )?
+                .execute(params![canon, kind, self.holder_pid.0 as i64])
+                .context("DELETE ace_holders (self)")?;
+            match new_eff {
+                Some(e) => self
+                    .conn
+                    .execute(
+                        "UPDATE working_aces SET mask = ?3 \
+                         WHERE canonical_path = ?1 AND kind = ?2",
+                        params![canon, kind, e.as_str()],
+                    )
+                    .context("UPDATE working_aces (downgrade)")?,
+                None => self
+                    .conn
+                    .execute(
+                        "DELETE FROM working_aces \
+                         WHERE canonical_path = ?1 AND kind = ?2",
+                        params![canon, kind],
+                    )
+                    .context("DELETE working_aces")?,
+            };
+            Ok(())
         };
+
         let want_id = FileId::from_bytes(&fid)?;
         match identity_gate(canon, want_id) {
             IdGate::Match => {
-                recompose_at(&self.conn, canon, sandbox_sid)?;
+                recompose_with_override(&self.conn, canon, sandbox_sid, (kind, new_eff))?;
+                commit_db()?;
                 Ok(match new_eff {
                     Some(e) if e.as_str() == stored => AceRelease::StillHeld,
                     Some(_) => AceRelease::Downgraded,
@@ -931,29 +1017,34 @@ impl Locked {
                 })
             }
             IdGate::Mismatch if kind == "grant" => {
-                // The granted object moved. The ALLOW ACE travels
-                // with the inode → the sandbox user still has
-                // access at the new path. Chase by file_id and
-                // revoke there (then re-converge if the new path
-                // happens to be tracked too). DENY/FDC are left in
-                // place on the moved inode (fail-closed).
-                Ok(match path_id::locate_by_file_id(&want_id) {
+                // The granted object moved. When this was the last
+                // holder, chase by file_id and revoke at the moved path
+                // so the sandbox user does not keep stale access.
+                // DENY/FDC are left in place on the moved inode
+                // (fail-closed).
+                if new_eff.is_some() {
+                    commit_db()?;
+                    return Ok(AceRelease::Mismatch);
+                }
+                match path_id::locate_by_file_id(&want_id) {
                     Some(at) => {
                         eprintln!(
                             "srt-win: grant '{canon}': file_id moved \
                              to '{at}'; revoking there"
                         );
                         recompose_at(&self.conn, &at, sandbox_sid)?;
-                        AceRelease::Relocated { moved_to: at }
+                        commit_db()?;
+                        Ok(AceRelease::Relocated { moved_to: at })
                     }
                     None => {
                         eprintln!(
                             "srt-win: grant '{canon}': file_id not \
                              found on volume; dropping row"
                         );
-                        AceRelease::Missing
+                        commit_db()?;
+                        Ok(AceRelease::Missing)
                     }
-                })
+                }
             }
             IdGate::Mismatch => {
                 eprintln!(
@@ -961,15 +1052,13 @@ impl Locked {
                      path substituted; not touching ACE on the \
                      foreign object (fail-closed)"
                 );
+                commit_db()?;
                 Ok(AceRelease::Mismatch)
             }
-            IdGate::Unreadable => {
-                eprintln!(
-                    "srt-win: {kind} '{canon}': open failed; \
-                     dropping row"
-                );
-                Ok(AceRelease::Missing)
-            }
+            IdGate::Unreadable => Err(anyhow!(
+                "{kind} '{canon}': open failed; leaving row intact \
+                 (use `acl recover --force`)"
+            )),
         }
     }
 
@@ -1025,12 +1114,14 @@ impl Locked {
     }
 }
 
-/// Read all `working_aces` rows for `canon` and converge the on-disk
-/// ACEs for `sandbox_sid` to exactly that set. The single chokepoint
-/// for sandbox-user ACE state — every add/drop/crash-recover routes
-/// here so a path with both a grant AND a deny (or a parent that is
-/// both granted and `deny_fdc`'d) is handled consistently.
-fn recompose_at(conn: &Connection, canon: &str, sandbox_sid: &str) -> Result<()> {
+/// Compute the effective [`acl::SbAceSet`] for `canon` from
+/// `working_aces`, optionally overriding one `kind` (`Some(Some(ace))`
+/// = downgrade/replace, `Some(None)` = remove) without mutating the DB.
+fn planned_ace_set(
+    conn: &Connection,
+    canon: &str,
+    override_kind: Option<(&str, Option<SbAce>)>,
+) -> Result<acl::SbAceSet> {
     let rows: Vec<(String, String)> = query_vec(
         conn,
         "SELECT kind, mask FROM working_aces \
@@ -1040,12 +1131,47 @@ fn recompose_at(conn: &Connection, canon: &str, sandbox_sid: &str) -> Result<()>
     )?;
     let mut set = acl::SbAceSet::default();
     for (k, m) in &rows {
+        if let Some((ov_k, _)) = override_kind
+            && k == ov_k
+        {
+            continue;
+        }
         match SbAce::parse(k, m)? {
             SbAce::Grant(g) => set.grant = Some(g),
             SbAce::Deny(d) => set.deny = Some(d),
             SbAce::DenyFdc => set.deny_fdc = true,
         }
     }
+    if let Some((_, Some(ov_ace))) = override_kind {
+        match ov_ace {
+            SbAce::Grant(g) => set.grant = Some(g),
+            SbAce::Deny(d) => set.deny = Some(d),
+            SbAce::DenyFdc => set.deny_fdc = true,
+        }
+    }
+    Ok(set)
+}
+
+/// Read all `working_aces` rows for `canon` and converge the on-disk
+/// ACEs for `sandbox_sid` to exactly that set. The single chokepoint
+/// for sandbox-user ACE state — every add/drop/crash-recover routes
+/// here so a path with both a grant AND a deny (or a parent that is
+/// both granted and `deny_fdc`'d) is handled consistently.
+fn recompose_at(conn: &Connection, canon: &str, sandbox_sid: &str) -> Result<()> {
+    let set = planned_ace_set(conn, canon, None)?;
+    acl::apply_sandbox_aces(canon, sandbox_sid, set)
+        .with_context(|| format!("recompose '{canon}' ({set:?})"))
+}
+
+/// Converge the on-disk ACEs for `canon` using the in-memory
+/// post-release `SbAceSet` (before committing the DB delete/update).
+fn recompose_with_override(
+    conn: &Connection,
+    canon: &str,
+    sandbox_sid: &str,
+    override_kind: (&str, Option<SbAce>),
+) -> Result<()> {
+    let set = planned_ace_set(conn, canon, Some(override_kind))?;
     acl::apply_sandbox_aces(canon, sandbox_sid, set)
         .with_context(|| format!("recompose '{canon}' ({set:?})"))
 }
@@ -1160,34 +1286,70 @@ fn crash_recovery(conn: &Connection, force: bool) -> Result<RecoveryReport> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         for (canon, kind, fid) in orphan_aces {
-            conn.execute(
-                "DELETE FROM working_aces \
-                 WHERE canonical_path = ?1 AND kind = ?2",
-                params![&canon, &kind],
-            )
-            .context("DELETE working_aces (orphan)")?;
             let want = FileId::from_bytes(&fid)?;
-            match identity_gate(&canon, want) {
-                IdGate::Match => {
-                    if let Err(e) = recompose_at(conn, &canon, &sb) {
+            let should_delete = match identity_gate(&canon, want) {
+                IdGate::Match => match recompose_with_override(conn, &canon, &sb, (&kind, None)) {
+                    Ok(()) => true,
+                    Err(e) => {
                         eprintln!(
                             "srt-win: orphaned {kind} '{canon}': \
-                             recompose failed ({e:#})"
+                             recompose failed ({e:#}); {}",
+                            if force {
+                                "dropping row (--force)"
+                            } else {
+                                "leaving row for retry (use `acl recover --force`)"
+                            }
                         );
-                        continue;
+                        force
                     }
-                }
+                },
                 IdGate::Mismatch if kind == "grant" => {
                     if let Some(at) = path_id::locate_by_file_id(&want) {
-                        let _ = recompose_at(conn, &at, &sb);
+                        match recompose_at(conn, &at, &sb) {
+                            Ok(()) => true,
+                            Err(e) => {
+                                eprintln!(
+                                    "srt-win: orphaned grant '{canon}' (relocated to '{at}'): \
+                                     recompose failed ({e:#}); {}",
+                                    if force {
+                                        "dropping row (--force)"
+                                    } else {
+                                        "leaving row for retry (use `acl recover --force`)"
+                                    }
+                                );
+                                force
+                            }
+                        }
+                    } else {
+                        true // file gone on volume; drop row
                     }
                 }
-                _ => {} // gone/substituted — nothing on disk to do
+                IdGate::Mismatch => true, // gone/substituted — leave foreign object untouched
+                IdGate::Unreadable => {
+                    if force {
+                        if let Err(e) = recompose_with_override(conn, &canon, &sb, (&kind, None)) {
+                            eprintln!(
+                                "srt-win: orphaned {kind} '{canon}': \
+                                 --force recompose failed ({e:#}); dropping row anyway"
+                            );
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if should_delete {
+                conn.execute(
+                    "DELETE FROM working_aces \
+                     WHERE canonical_path = ?1 AND kind = ?2",
+                    params![&canon, &kind],
+                )
+                .context("DELETE working_aces (orphan)")?;
+                report.aces_revoked += 1;
             }
-            report.aces_revoked += 1;
         }
     }
-    let _ = force; // reserved for a future "force-recompose" mode
     Ok(report)
 }
 

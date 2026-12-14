@@ -21,6 +21,7 @@ import { getApplySeccompBinaryPath } from './generate-seccomp-filter.js'
 import type { SeccompConfig } from './sandbox-config.js'
 
 export interface LinuxNetworkBridgeContext {
+  bridgeDir?: string
   httpSocketPath: string
   socksSocketPath: string
   httpBridgeProcess: ChildProcess
@@ -38,6 +39,12 @@ export interface LinuxSandboxParams {
   socksProxyPort?: number
   /** Per-session proxy auth token; embedded in proxy env URLs. */
   proxyAuthToken?: string
+  /** httpProxyPort points at an external proxy, not the local mux — the
+   * auth token must not be embedded in HTTP proxy env URLs. */
+  httpProxyExternal?: boolean
+  /** socksProxyPort points at an external proxy, not the local mux — the
+   * auth token must not be embedded in SOCKS proxy env URLs. */
+  socksProxyExternal?: boolean
   /** Path to the TLS-termination CA cert; injected as trust env vars. */
   caCertPath?: string
   readConfig?: FsReadRestrictionConfig
@@ -72,6 +79,20 @@ export interface LinuxSandboxParams {
   observeSocketPath?: string
 }
 
+/** True if `p` equals `prefix` or is a descendant of `prefix` (handles `'/'`). */
+function isAtOrUnder(p: string, prefix: string): boolean {
+  if (p === prefix) return true
+  const sep = prefix === '/' ? '/' : prefix + '/'
+  return p.startsWith(sep)
+}
+
+/** True if `p` is strictly deeper than `prefix` (handles `'/'`). */
+function isStrictlyUnder(p: string, prefix: string): boolean {
+  if (p === prefix) return false
+  const sep = prefix === '/' ? '/' : prefix + '/'
+  return p.startsWith(sep)
+}
+
 /**
  * Find if any component of the path is a symlink within the allowed write paths.
  * Returns the symlink path if found, or null if no symlinks.
@@ -94,9 +115,8 @@ function findSymlinkInPath(
       const stats = fs.lstatSync(nextPath)
       if (stats.isSymbolicLink()) {
         // Check if this symlink is within an allowed write path
-        const isWithinAllowedPath = allowedWritePaths.some(
-          allowedPath =>
-            nextPath.startsWith(allowedPath + '/') || nextPath === allowedPath,
+        const isWithinAllowedPath = allowedWritePaths.some(allowedPath =>
+          isAtOrUnder(nextPath, allowedPath),
         )
         if (isWithinAllowedPath) {
           return nextPath
@@ -186,13 +206,14 @@ function resolveSymlinkedDenyPath(targetPath: string): string | null {
 }
 
 /**
- * Check if any existing component in the path is a file (not a directory).
- * If so, the target path can never be created because you can't mkdir under a file.
+ * Find the first existing component in `targetPath` that is not a directory
+ * (e.g. a regular `.git` file in a git worktree when denying `.git/hooks`),
+ * or null if all existing ancestors are directories.
  *
- * This handles the git worktree case: .git is a file, so .git/hooks can never
- * exist and there's nothing to deny.
+ * Returning the file path lets callers bind-mount that ancestor file read-only
+ * so a sandboxed process cannot overwrite or unlink-and-mkdir over it.
  */
-function hasFileAncestor(targetPath: string): boolean {
+function findFileAncestor(targetPath: string): string | null {
   const parts = targetPath.split(path.sep)
   let currentPath = ''
 
@@ -202,8 +223,7 @@ function hasFileAncestor(targetPath: string): boolean {
     try {
       const stat = fs.statSync(nextPath)
       if (!stat.isDirectory()) {
-        // Not a directory (file, FIFO, socket, etc.) — nothing below it can be created
-        return true
+        return nextPath
       }
     } catch {
       // Path doesn't exist — stop checking
@@ -212,7 +232,7 @@ function hasFileAncestor(targetPath: string): boolean {
     currentPath = nextPath
   }
 
-  return false
+  return null
 }
 
 /**
@@ -444,6 +464,7 @@ function canMountPrivateProc(bwrapPath?: string): boolean {
 
 function isExecutable(p: string): boolean {
   try {
+    if (!fs.statSync(p).isFile()) return false
     fs.accessSync(p, fs.constants.X_OK)
     return true
   } catch {
@@ -477,11 +498,17 @@ export function checkLinuxDependencies(
     errors.push('socat not installed')
   }
 
-  if (
-    !seccompConfig?.argv0 &&
-    getApplySeccompBinaryPath(seccompConfig?.applyPath) === null
-  ) {
-    warnings.push('seccomp not available - unix socket access not restricted')
+  if (!seccompConfig?.argv0) {
+    const resolvedSeccomp = getApplySeccompBinaryPath(seccompConfig?.applyPath)
+    if (seccompConfig?.applyPath) {
+      if (!resolvedSeccomp) {
+        errors.push(
+          `apply-seccomp binary not executable at ${seccompConfig.applyPath}`,
+        )
+      }
+    } else if (resolvedSeccomp === null) {
+      warnings.push('seccomp not available - unix socket access not restricted')
+    }
   }
 
   // Secure mode mounts a private /proc (--proc /proc). In unprivileged
@@ -538,6 +565,7 @@ function escapeSocatAddr(addr: string): string {
 function cleanupFailedBridge(
   procs: Array<ChildProcess | undefined>,
   paths: string[],
+  bridgeDir?: string,
 ): void {
   for (const proc of procs) {
     if (proc?.pid && proc.exitCode === null && proc.signalCode === null) {
@@ -547,6 +575,14 @@ function cleanupFailedBridge(
         // Ignore
       }
     }
+  }
+  if (bridgeDir) {
+    try {
+      fs.rmSync(bridgeDir, { recursive: true, force: true })
+    } catch {
+      // Ignore
+    }
+    return
   }
   for (const p of paths) {
     try {
@@ -564,14 +600,17 @@ export async function initializeLinuxNetworkBridge(
 ): Promise<LinuxNetworkBridgeContext> {
   const socat = socatPath ?? 'socat'
   const socketId = randomBytes(8).toString('hex')
-  const httpSocketPath = join(tmpdir(), `claude-http-${socketId}.sock`)
+  // Create bridge sockets inside a private 0700 directory with perm=0600 so
+  // other local users on multi-user systems cannot connect to the host proxy.
+  const bridgeDir = fs.mkdtempSync(join(tmpdir(), 'claude-bridge-'))
+  const httpSocketPath = join(bridgeDir, `claude-http-${socketId}.sock`)
   // Only allocated when ports differ; in the mux case the SOCKS side
   // reuses httpSocketPath.
-  const socksSocketPath = join(tmpdir(), `claude-socks-${socketId}.sock`)
+  const socksSocketPath = join(bridgeDir, `claude-socks-${socketId}.sock`)
 
   // Start HTTP bridge
   const httpSocatArgs = [
-    `UNIX-LISTEN:${escapeSocatAddr(httpSocketPath)},fork,reuseaddr`,
+    `UNIX-LISTEN:${escapeSocatAddr(httpSocketPath)},fork,reuseaddr,perm=0600`,
     `TCP:localhost:${httpProxyPort},nodelay,keepalive,keepidle=10,keepintvl=5,keepcnt=3`,
   ]
 
@@ -598,6 +637,7 @@ export async function initializeLinuxNetworkBridge(
   })
 
   if (!httpBridgeProcess.pid) {
+    cleanupFailedBridge([httpBridgeProcess], [httpSocketPath], bridgeDir)
     throw new Error('Failed to start HTTP bridge process')
   }
 
@@ -615,7 +655,7 @@ export async function initializeLinuxNetworkBridge(
   } else {
     socksSockPath = socksSocketPath
     const socksSocatArgs = [
-      `UNIX-LISTEN:${escapeSocatAddr(socksSocketPath)},fork,reuseaddr`,
+      `UNIX-LISTEN:${escapeSocatAddr(socksSocketPath)},fork,reuseaddr,perm=0600`,
       `TCP:localhost:${socksProxyPort},nodelay,keepalive,keepidle=10,keepintvl=5,keepcnt=3`,
     ]
 
@@ -643,6 +683,7 @@ export async function initializeLinuxNetworkBridge(
       cleanupFailedBridge(
         [httpBridgeProcess, socksBridgeProcess],
         [httpSocketPath, socksSockPath],
+        bridgeDir,
       )
       throw new Error('Failed to start SOCKS bridge process')
     }
@@ -663,6 +704,7 @@ export async function initializeLinuxNetworkBridge(
       cleanupFailedBridge(
         [httpBridgeProcess, socksBridgeProcess],
         [httpSocketPath, socksSockPath],
+        bridgeDir,
       )
       throw new Error('Linux bridge process died unexpectedly')
     }
@@ -683,16 +725,18 @@ export async function initializeLinuxNetworkBridge(
       cleanupFailedBridge(
         [httpBridgeProcess, socksBridgeProcess],
         [httpSocketPath, socksSockPath],
+        bridgeDir,
       )
       throw new Error(
         `Failed to create bridge sockets after ${maxAttempts} attempts`,
       )
     }
 
-    await new Promise(resolve => setTimeout(resolve, i * 100))
+    await new Promise(resolve => setTimeout(resolve, (i + 1) * 100))
   }
 
   return {
+    bridgeDir,
     httpSocketPath,
     socksSocketPath: socksSockPath,
     httpBridgeProcess,
@@ -716,15 +760,30 @@ export async function initializeLinuxNetworkBridge(
 function resolveApplySeccompPrefix(
   applyPath: string | undefined,
   argv0: string | undefined,
-): string | undefined {
+): { prefix: string; binaryPath?: string } | undefined {
   if (argv0) {
     if (!applyPath) {
       throw new Error('seccompConfig.argv0 requires seccompConfig.applyPath')
     }
-    return `ARGV0=${quote([argv0])} ${quote([applyPath])} `
+    return {
+      prefix: `ARGV0=${quote([argv0])} ${quote([applyPath])} `,
+      binaryPath: fs.existsSync(applyPath) ? applyPath : undefined,
+    }
   }
-  const binary = getApplySeccompBinaryPath(applyPath)
-  return binary ? `${quote([binary])} ` : undefined
+  if (applyPath) {
+    // Explicit override must fail closed rather than falling back to
+    // user-writable global npm paths or disabling seccomp silently.
+    if (!isExecutable(applyPath)) {
+      throw new Error(
+        `seccompConfig.applyPath is not an executable file: ${applyPath}`,
+      )
+    }
+    return { prefix: `${quote([applyPath])} `, binaryPath: applyPath }
+  }
+  const binary = getApplySeccompBinaryPath()
+  return binary
+    ? { prefix: `${quote([binary])} `, binaryPath: binary }
+    : undefined
 }
 
 /**
@@ -751,25 +810,25 @@ function buildSandboxCommand(
     `UNIX-CONNECT:${escapeSocatAddr(socksSocketPath)}`,
   ])
   const socatCommands = [
-    `${socat} TCP-LISTEN:3128,fork,reuseaddr,nodelay ${httpConnectArg} >/dev/null 2>&1 &`,
-    `${socat} TCP-LISTEN:1080,fork,reuseaddr,nodelay ${socksConnectArg} >/dev/null 2>&1 &`,
-    // Save and re-exit with the script's status: under zsh a bare `exit` in
-    // an EXIT trap takes the kill's status, so failures reported 0.
-    "trap 'rc=$?; kill %1 %2 2>/dev/null; exit $rc' EXIT",
+    `${socat} TCP-LISTEN:3128,fork,reuseaddr,nodelay ${httpConnectArg} >/dev/null 2>&1 & _srt_p1=$!`,
+    `${socat} TCP-LISTEN:1080,fork,reuseaddr,nodelay ${socksConnectArg} >/dev/null 2>&1 & _srt_p2=$!`,
+    // Capture PIDs instead of non-portable job specs (%1/%2 fails in POSIX sh/dash).
+    // Save and re-exit with the command's status so zsh EXIT traps preserve exit codes.
+    "trap 'rc=$?; kill $_srt_p1 $_srt_p2 2>/dev/null; exit $rc' EXIT",
   ]
 
   // apply-seccomp runs after socat so socat can still create Unix sockets.
+  // Returned directly as the script for the outer `shell -c` (no extra shell).
   if (applySeccompPrefix) {
     const applySeccompCmd =
       applySeccompPrefix + quote([shellPath, '-c', userCommand])
-    const innerScript = [...socatCommands, applySeccompCmd].join('\n')
-    return `${quotedShell} -c ${quote([innerScript])}`
-  } else {
-    const innerScript = [...socatCommands, `eval ${quote([userCommand])}`].join(
-      '\n',
-    )
-    return `${quotedShell} -c ${quote([innerScript])}`
+    return [...socatCommands, applySeccompCmd].join('\n')
   }
+  // Run userCommand in a child shell rather than `eval` so `trap - EXIT` in
+  // the workload cannot clobber socat cleanup.
+  return [...socatCommands, `${quotedShell} -c ${quote([userCommand])}`].join(
+    '\n',
+  )
 }
 
 /**
@@ -837,9 +896,7 @@ function pushReadDenyDirMounts(
       // its own ro-bind here.
       if (
         allowedWritePaths.some(
-          w =>
-            w.startsWith(denySep) &&
-            (allowPath === w || allowPath.startsWith(w + '/')),
+          w => w.startsWith(denySep) && isAtOrUnder(allowPath, w),
         )
       ) {
         continue
@@ -906,6 +963,10 @@ interface FilesystemArgsState {
    * get its host contents re-bound on top of its own tmpfs.
    */
   tmpfsDirs: string[]
+  /** Symlink alias map built during applyReadDenyAndMaskArgs for restacking. */
+  tmpfsAliases: Map<string, string[]>
+  /** True when getEmptyReadOnlyDir() was used, so we --ro-bind it over itself. */
+  usedEmptyReadOnlyDir: boolean
 }
 
 function collectWriteAndDenyWriteArgs(
@@ -992,11 +1053,14 @@ function collectWriteAndDenyWriteArgs(
     const rawPath = normalizePathForSandbox(pathPattern)
     if (rawPath.startsWith('/dev/')) continue
 
+    // Detect symlinks inside allowedWritePaths BEFORE resolveSymlinkedDenyPath
+    // canonicalizes them away.
+    const symlinkInRaw = findSymlinkInPath(rawPath, allowedWritePaths)
+
     const normalizedPath = resolveSymlinkedDenyPath(rawPath)
     if (normalizedPath === null) {
-      const unresolvableSymlink = findSymlinkInPath(rawPath, allowedWritePaths)
-      if (unresolvableSymlink) {
-        mountDevNullAtSymlink(unresolvableSymlink, rawPath)
+      if (symlinkInRaw) {
+        mountDevNullAtSymlink(symlinkInRaw, rawPath)
       }
       logForDebugging(
         `[Sandbox Linux] Deny path could not be resolved through symlinks, failing closed: ${rawPath}`,
@@ -1013,20 +1077,27 @@ function collectWriteAndDenyWriteArgs(
     if (processedDenyPaths.has(normalizedPath)) continue
     processedDenyPaths.add(normalizedPath)
 
-    const symlinkInPath = findSymlinkInPath(normalizedPath, allowedWritePaths)
-    if (symlinkInPath) {
-      mountDevNullAtSymlink(symlinkInPath, rawPath)
-      logForDebugging(
-        `[Sandbox Linux] Mounted /dev/null at symlink ${symlinkInPath} to prevent symlink replacement attack`,
-      )
-      continue
-    }
-
     if (!fs.existsSync(normalizedPath)) {
-      if (hasFileAncestor(normalizedPath)) {
-        logForDebugging(
-          `[Sandbox Linux] Skipping deny path with file ancestor (cannot create paths under a file): ${normalizedPath}`,
-        )
+      const fileAncestor = findFileAncestor(normalizedPath)
+      if (fileAncestor !== null) {
+        // Protect the existing non-directory ancestor (e.g. a git worktree's
+        // `.git` file for `.git/hooks`) read-only so the sandbox cannot
+        // overwrite it or unlink-and-mkdir over it.
+        if (
+          allowedWritePaths.some(ap => isAtOrUnder(fileAncestor, ap)) &&
+          !mountedDenyDests.has(fileAncestor)
+        ) {
+          mountedDenyDests.add(fileAncestor)
+          denyWriteArgs.push('--ro-bind', fileAncestor, fileAncestor)
+          denyWriteRawDests.set(fileAncestor, rawPath)
+          logForDebugging(
+            `[Sandbox Linux] Mounted file ancestor read-only to protect ${normalizedPath}: ${fileAncestor}`,
+          )
+        } else {
+          logForDebugging(
+            `[Sandbox Linux] Skipping deny path with file ancestor outside allowed paths: ${normalizedPath}`,
+          )
+        }
         continue
       }
 
@@ -1037,9 +1108,8 @@ function collectWriteAndDenyWriteArgs(
 
       const ancestorIsWithinAllowedPath = allowedWritePaths.some(
         allowedPath =>
-          ancestorPath.startsWith(allowedPath + '/') ||
-          ancestorPath === allowedPath ||
-          normalizedPath.startsWith(allowedPath + '/'),
+          isAtOrUnder(ancestorPath, allowedPath) ||
+          isStrictlyUnder(normalizedPath, allowedPath),
       )
 
       if (ancestorIsWithinAllowedPath) {
@@ -1050,6 +1120,7 @@ function collectWriteAndDenyWriteArgs(
         mountedDenyDests.add(firstNonExistent)
 
         if (firstNonExistent !== normalizedPath) {
+          state.usedEmptyReadOnlyDir = true
           denyWriteArgs.push(
             '--ro-bind',
             getEmptyReadOnlyDir(),
@@ -1070,6 +1141,25 @@ function collectWriteAndDenyWriteArgs(
             `[Sandbox Linux] Mounted /dev/null at ${firstNonExistent} to block creation of ${normalizedPath}`,
           )
         }
+      } else if (symlinkInRaw) {
+        // Symlink lives inside a writable tree but points outside allowedWritePaths.
+        // Without protection, the sandbox can unlink the symlink and create a
+        // real writable file/dir at the denied path. Protect its parent dir if
+        // strictly below all covering allowWrite roots, else fail closed.
+        const parentDir = path.dirname(symlinkInRaw)
+        const parentDeeperThanAllow = allowedWritePaths
+          .filter(ap => isAtOrUnder(symlinkInRaw, ap))
+          .every(ap => isStrictlyUnder(parentDir, ap))
+        if (parentDeeperThanAllow && !mountedDenyDests.has(parentDir)) {
+          mountedDenyDests.add(parentDir)
+          denyWriteArgs.push('--ro-bind', parentDir, parentDir)
+          denyWriteRawDests.set(parentDir, rawPath)
+          logForDebugging(
+            `[Sandbox Linux] Mounted symlink parent ${parentDir} read-only to prevent symlink replacement at ${symlinkInRaw}`,
+          )
+        } else if (!parentDeeperThanAllow) {
+          mountDevNullAtSymlink(symlinkInRaw, rawPath)
+        }
       } else {
         logForDebugging(
           `[Sandbox Linux] Skipping non-existent deny path not within allowed paths: ${normalizedPath}`,
@@ -1078,10 +1168,8 @@ function collectWriteAndDenyWriteArgs(
       continue
     }
 
-    const isWithinAllowedPath = allowedWritePaths.some(
-      allowedPath =>
-        normalizedPath.startsWith(allowedPath + '/') ||
-        normalizedPath === allowedPath,
+    const isWithinAllowedPath = allowedWritePaths.some(allowedPath =>
+      isAtOrUnder(normalizedPath, allowedPath),
     )
 
     if (isWithinAllowedPath) {
@@ -1089,6 +1177,23 @@ function collectWriteAndDenyWriteArgs(
         mountedDenyDests.add(normalizedPath)
         denyWriteArgs.push('--ro-bind', normalizedPath, normalizedPath)
         denyWriteRawDests.set(normalizedPath, rawPath)
+      }
+    } else if (symlinkInRaw) {
+      // Existing symlink inside allowedWritePaths resolving to a target outside
+      // allowedWritePaths: prevent unlink-and-recreate bypass at rawPath.
+      const parentDir = path.dirname(symlinkInRaw)
+      const parentDeeperThanAllow = allowedWritePaths
+        .filter(ap => isAtOrUnder(symlinkInRaw, ap))
+        .every(ap => isStrictlyUnder(parentDir, ap))
+      if (parentDeeperThanAllow && !mountedDenyDests.has(parentDir)) {
+        mountedDenyDests.add(parentDir)
+        denyWriteArgs.push('--ro-bind', parentDir, parentDir)
+        denyWriteRawDests.set(parentDir, rawPath)
+        logForDebugging(
+          `[Sandbox Linux] Mounted symlink parent ${parentDir} read-only to prevent symlink replacement at ${symlinkInRaw}`,
+        )
+      } else if (!parentDeeperThanAllow) {
+        mountDevNullAtSymlink(symlinkInRaw, rawPath)
       }
     } else {
       logForDebugging(
@@ -1103,8 +1208,14 @@ function applyReadDenyAndMaskArgs(
   maskedFileBinds: Array<{ realPath: string; fakePath: string }> | undefined,
   state: FilesystemArgsState,
 ): void {
-  const { args, allowedWritePaths, readAllowPaths, maskedFiles, tmpfsDirs } =
-    state
+  const {
+    args,
+    allowedWritePaths,
+    readAllowPaths,
+    maskedFiles,
+    tmpfsDirs,
+    tmpfsAliases,
+  } = state
   const readDenyPaths: string[] = []
 
   // --tmpfs / would wipe all prior mounts (ro-bind /, write binds, deny binds).
@@ -1113,19 +1224,43 @@ function applyReadDenyAndMaskArgs(
   // caller after this function returns. Skip /sys: kernel interface, tmpfs
   // over it breaks tooling and the host /sys is already read-only via ro-bind.
   const rootSkip = new Set(['proc', 'dev', 'sys'])
+  // Track usr-merged root symlinks (e.g. /bin -> /usr/bin) so allowRead: ['/bin']
+  // translates to /usr/bin when /usr is masked by tmpfs.
+  const rootSymlinks: Array<{ link: string; target: string }> = []
   for (const p of readConfig?.denyOnly || []) {
     if (normalizePathForSandbox(p) === '/') {
       for (const child of fs.readdirSync('/')) {
         if (rootSkip.has(child)) continue
-        // A top-level symlink (/bin -> usr/bin on usr-merged systems) points
-        // under another top-level directory that is masked in its own right.
-        // Masking it again at its target would re-hide that subtree after an
-        // allowRead such as /usr had restored it.
-        if (isSymlink('/' + child)) continue
-        readDenyPaths.push('/' + child)
+        const childPath = '/' + child
+        if (isSymlink(childPath)) {
+          const target = resolveDenyDest(childPath)
+          if (target !== childPath && target !== '/') {
+            rootSymlinks.push({ link: childPath, target })
+          }
+          continue
+        }
+        readDenyPaths.push(childPath)
       }
     } else {
       readDenyPaths.push(p)
+    }
+  }
+
+  // Augment readAllowPaths with resolved targets of top-level root symlinks
+  // (e.g. allowRead: ['/bin'] -> also allow '/usr/bin' on usr-merged systems).
+  if (rootSymlinks.length > 0 && readAllowPaths.length > 0) {
+    const extraAllow: string[] = []
+    for (const allowPath of readAllowPaths) {
+      for (const { link, target } of rootSymlinks) {
+        if (isAtOrUnder(allowPath, link)) {
+          extraAllow.push(target + allowPath.slice(link.length))
+        }
+      }
+    }
+    for (const extra of extraAllow) {
+      if (!readAllowPaths.includes(extra)) {
+        readAllowPaths.push(extra)
+      }
     }
   }
 
@@ -1133,14 +1268,25 @@ function applyReadDenyAndMaskArgs(
     readDenyPaths.push('/etc/ssh/ssh_config.d')
   }
 
-  const depth = (p: string) => resolveDenyDest(p).split('/').length
-  const normalizedDenyPaths = readDenyPaths
-    .map(p => normalizePathForSandbox(p))
-    .sort((a, b) => depth(a) - depth(b))
+  // Precompute resolveDenyDest once per path instead of O(N log N) inside sort.
+  const normalizedRaw = readDenyPaths.map(p => normalizePathForSandbox(p))
+  const resolvedDestMap = new Map<string, string>()
+  const getResolvedDest = (p: string): string => {
+    let dest = resolvedDestMap.get(p)
+    if (dest === undefined) {
+      dest = resolveDenyDest(p)
+      resolvedDestMap.set(p, dest)
+    }
+    return dest
+  }
+  const normalizedDenyPaths = normalizedRaw.sort(
+    (a, b) =>
+      getResolvedDest(a).split('/').length -
+      getResolvedDest(b).split('/').length,
+  )
 
-  const tmpfsAliases = new Map<string, string[]>()
   for (const denyPath of normalizedDenyPaths) {
-    const target = resolveDenyDest(denyPath)
+    const target = getResolvedDest(denyPath)
     if (target === denyPath || target === '/') continue
     tmpfsAliases.set(target, [...(tmpfsAliases.get(target) ?? []), denyPath])
   }
@@ -1148,7 +1294,7 @@ function applyReadDenyAndMaskArgs(
     const aliases = tmpfsAliases.get(dir) ?? []
     const translated = aliases.flatMap(alias =>
       paths
-        .filter(p => p === alias || p.startsWith(alias + '/'))
+        .filter(p => isAtOrUnder(p, alias))
         .map(p => dir + p.slice(alias.length)),
     )
     return translated.length ? [...new Set([...paths, ...translated])] : paths
@@ -1164,7 +1310,7 @@ function applyReadDenyAndMaskArgs(
 
     const readDenyStat = fs.statSync(normalizedPath)
     if (readDenyStat.isDirectory()) {
-      const resolvedDir = resolveDenyDest(normalizedPath)
+      const resolvedDir = getResolvedDest(normalizedPath)
       const denyDir = resolvedDir === '/' ? normalizedPath : resolvedDir
       if (tmpfsDirs.includes(denyDir)) {
         logForDebugging(
@@ -1186,7 +1332,7 @@ function applyReadDenyAndMaskArgs(
         )
         continue
       }
-      const denyDest = resolveDenyDest(normalizedPath)
+      const denyDest = getResolvedDest(normalizedPath)
       args.push('--ro-bind', '/dev/null', denyDest)
       maskedFiles.set(denyDest, '/dev/null')
       maskedFiles.set(normalizedPath, '/dev/null')
@@ -1194,7 +1340,7 @@ function applyReadDenyAndMaskArgs(
   }
 
   for (const { realPath, fakePath } of maskedFileBinds ?? []) {
-    const dest = resolveDenyDest(realPath)
+    const dest = getResolvedDest(realPath)
     args.push('--ro-bind', fakePath, dest)
     maskedFiles.set(dest, fakePath)
     maskedFiles.set(realPath, fakePath)
@@ -1210,16 +1356,25 @@ function layerDenyWriteAndRestackArgs(state: FilesystemArgsState): void {
     denyWriteRawDests,
     maskedFiles,
     tmpfsDirs,
+    tmpfsAliases,
   } = state
+
+  const throughAliases = (dir: string, paths: string[]): string[] => {
+    const aliases = tmpfsAliases.get(dir) ?? []
+    const translated = aliases.flatMap(alias =>
+      paths
+        .filter(p => isAtOrUnder(p, alias))
+        .map(p => dir + p.slice(alias.length)),
+    )
+    return translated.length ? [...new Set([...paths, ...translated])] : paths
+  }
 
   const isHiddenByTmpfs = (dest: string): boolean =>
     tmpfsDirs.some(tmpfsDir => {
-      const underTmpfs = dest === tmpfsDir || dest.startsWith(tmpfsDir + '/')
-      if (!underTmpfs) return false
+      if (!isAtOrUnder(dest, tmpfsDir)) return false
       const reExposedByWriteBind = allowedWritePaths.some(
         writePath =>
-          (writePath === tmpfsDir || writePath.startsWith(tmpfsDir + '/')) &&
-          (dest === writePath || dest.startsWith(writePath + '/')),
+          isAtOrUnder(writePath, tmpfsDir) && isAtOrUnder(dest, writePath),
       )
       return !reExposedByWriteBind
     })
@@ -1241,17 +1396,32 @@ function layerDenyWriteAndRestackArgs(state: FilesystemArgsState): void {
   }
 
   for (const tmpfsDir of tmpfsDirs) {
-    if (emittedDenyWriteDests.some(dest => tmpfsDir.startsWith(dest + '/'))) {
+    if (emittedDenyWriteDests.some(dest => isStrictlyUnder(tmpfsDir, dest))) {
       logForDebugging(
         `[Sandbox Linux] Re-applying denyRead tmpfs re-exposed by denyWrite bind: ${tmpfsDir}`,
       )
       // Do not re-emit write binds underneath a write-denied ancestor.
-      pushReadDenyDirMounts(args, tmpfsDir, [], readAllowPaths)
+      pushReadDenyDirMounts(
+        args,
+        tmpfsDir,
+        [],
+        throughAliases(tmpfsDir, readAllowPaths),
+      )
     }
   }
   for (const [maskedFile, source] of maskedFiles) {
-    if (emittedDenyWriteDests.some(dest => maskedFile.startsWith(dest + '/'))) {
+    if (emittedDenyWriteDests.some(dest => isStrictlyUnder(maskedFile, dest))) {
       if (resolveDenyDest(maskedFile) !== maskedFile) continue
+      // Skip files already hidden inside a read-denied tmpfs (unless
+      // re-exposed by an allowRead entry) so we don't leak ghost filenames.
+      const hiddenByReadDeny = tmpfsDirs.some(
+        tmpfsDir =>
+          isAtOrUnder(maskedFile, tmpfsDir) &&
+          !throughAliases(tmpfsDir, readAllowPaths).some(a =>
+            isAtOrUnder(maskedFile, a),
+          ),
+      )
+      if (hiddenByReadDeny) continue
       logForDebugging(
         `[Sandbox Linux] Re-applying file mask re-exposed by denyWrite bind: ${maskedFile}`,
       )
@@ -1263,12 +1433,12 @@ function layerDenyWriteAndRestackArgs(state: FilesystemArgsState): void {
 /**
  * Generate filesystem bind mount arguments for bwrap
  */
-async function generateFilesystemArgs(
+function generateFilesystemArgs(
   readConfig: FsReadRestrictionConfig | undefined,
   writeConfig: FsWriteRestrictionConfig | undefined,
   maskedFileBinds: Array<{ realPath: string; fakePath: string }> | undefined,
   maskedFileStoreDir: string | undefined,
-): Promise<string[]> {
+): string[] {
   const state: FilesystemArgsState = {
     args: [],
     allowedWritePaths: [],
@@ -1279,20 +1449,22 @@ async function generateFilesystemArgs(
     denyWriteRawDests: new Map(),
     maskedFiles: new Map(),
     tmpfsDirs: [],
+    tmpfsAliases: new Map(),
+    usedEmptyReadOnlyDir: false,
   }
 
   collectWriteAndDenyWriteArgs(writeConfig, state)
   applyReadDenyAndMaskArgs(readConfig, maskedFileBinds, state)
   layerDenyWriteAndRestackArgs(state)
 
-  // INVARIANT: the fake-file store directory must never be writable from
-  // inside the sandbox. If it were, a sandboxed process could plant a
-  // symlink at a fake path and a later host-side write() would follow it,
-  // or replace a fake's content so the bind exposes attacker bytes. Emit
-  // last so it overlays any earlier --bind that covers the store dir
-  // (e.g. allowWrite: ['/tmp'] when the store is under os.tmpdir()).
+  // INVARIANT: the fake-file store directory and shared empty read-only dir
+  // must never be writable from inside the sandbox. Emit last so they overlay
+  // any earlier --bind covering them (e.g. allowWrite: ['/tmp']).
   if (maskedFileStoreDir !== undefined) {
     state.args.push('--ro-bind', maskedFileStoreDir, maskedFileStoreDir)
+  }
+  if (state.usedEmptyReadOnlyDir && emptyReadOnlyDir !== undefined) {
+    state.args.push('--ro-bind', emptyReadOnlyDir, emptyReadOnlyDir)
   }
 
   return state.args
@@ -1360,6 +1532,8 @@ export async function wrapCommandWithSandboxLinux(
     httpProxyPort,
     socksProxyPort,
     proxyAuthToken,
+    httpProxyExternal,
+    socksProxyExternal,
     caCertPath,
     readConfig,
     writeConfig,
@@ -1406,18 +1580,25 @@ export async function wrapCommandWithSandboxLinux(
   activeSandboxCount++
   const countedAfter = forcedCleanupCount
 
-  const bwrapArgs: string[] = ['--new-session', '--die-with-parent']
+  const bwrapArgs: string[] = [
+    '--new-session',
+    '--die-with-parent',
+    '--unshare-ipc',
+  ]
   let applySeccompPrefix: string | undefined
+  let applySeccompBinaryPath: string | undefined
 
   try {
     // ========== SECCOMP FILTER (Unix Socket Blocking) ==========
     // apply-seccomp wraps the workload and applies the baked-in BPF filter
     // that blocks socket(AF_UNIX, ...). Skipped when allowAllUnixSockets is true.
     if (!allowAllUnixSockets) {
-      applySeccompPrefix = resolveApplySeccompPrefix(
+      const resolvedSeccomp = resolveApplySeccompPrefix(
         seccompConfig?.applyPath,
         seccompConfig?.argv0,
       )
+      applySeccompPrefix = resolvedSeccomp?.prefix
+      applySeccompBinaryPath = resolvedSeccomp?.binaryPath
 
       if (!applySeccompPrefix) {
         logForDebugging(
@@ -1511,6 +1692,9 @@ export async function wrapCommandWithSandboxLinux(
           caCertPath,
           proxyAuthToken,
           writeConfig === undefined,
+          // The socat bridges forward to the host endpoint, which may be
+          // an external proxy — the token must not ride along to it.
+          { httpProxyExternal, socksProxyExternal },
         )
         bwrapArgs.push(
           ...proxyEnv.flatMap((env: string) => {
@@ -1542,13 +1726,24 @@ export async function wrapCommandWithSandboxLinux(
     }
 
     // ========== FILESYSTEM RESTRICTIONS ==========
-    const fsArgs = await generateFilesystemArgs(
+    const fsArgs = generateFilesystemArgs(
       readConfig,
       writeConfig,
       maskedFileBinds,
       maskedFileStoreDir,
     )
     bwrapArgs.push(...fsArgs)
+
+    // Bind apply-seccomp binary read-only AFTER fsArgs so it cannot be
+    // overwritten when allowWrite covers its directory (e.g. local node_modules)
+    // and remains accessible under denyRead: ['/'] / ['~'].
+    if (applySeccompBinaryPath) {
+      bwrapArgs.push(
+        '--ro-bind',
+        applySeccompBinaryPath,
+        applySeccompBinaryPath,
+      )
+    }
 
     // Bind observe & network bridge sockets AFTER fsArgs so denyRead: ['/']
     // or ['/tmp'] tmpfs mounts do not wipe them out.
@@ -1610,16 +1805,10 @@ export async function wrapCommandWithSandboxLinux(
       // and hits the gate; --cap-drop ALL would otherwise zero it. apply-seccomp
       // drops every cap (bounding + effective) before exec'ing the worker and
       // sets PR_SET_NO_NEW_PRIVS, so the sandboxed command still runs cap-free.
-      bwrapArgs.push(
-        '--unshare-user',
-        '--cap-drop',
-        'ALL',
-        '--cap-add',
-        'CAP_SETFCAP',
-        '--bind',
-        '/proc',
-        '/proc',
-      )
+      bwrapArgs.push('--unshare-user', '--cap-drop', 'ALL')
+      if (applySeccompPrefix) {
+        bwrapArgs.push('--cap-add', 'CAP_SETFCAP', '--bind', '/proc', '/proc')
+      }
     }
 
     // apply-seccomp obtains CAP_SYS_ADMIN for its nested PID+mount unshare

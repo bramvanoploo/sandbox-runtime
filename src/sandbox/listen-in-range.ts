@@ -35,9 +35,10 @@ export function listenInRange(
         // The paired 'listening' once-listener never fired; drop it
         // so retries don't accumulate stale listeners.
         server.removeListener('listening', onListening)
+        const code = (err as NodeJS.ErrnoException)?.code
         if (
           range &&
-          (err as NodeJS.ErrnoException)?.code === 'EADDRINUSE' &&
+          (code === 'EADDRINUSE' || code === 'EACCES') &&
           port < hi
         ) {
           port++
@@ -48,7 +49,13 @@ export function listenInRange(
       }
       server.once('error', onError)
       server.once('listening', onListening)
-      doListen(range ? port : 0)
+      try {
+        doListen(range ? port : 0)
+      } catch (err) {
+        server.removeListener('error', onError)
+        server.removeListener('listening', onListening)
+        reject(err)
+      }
     }
     tryNext()
   })

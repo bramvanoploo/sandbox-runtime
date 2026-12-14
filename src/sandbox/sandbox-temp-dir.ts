@@ -1,6 +1,6 @@
 import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 
 export const DEFAULT_SANDBOX_TMPDIR = '/tmp/agents'
 
@@ -68,11 +68,29 @@ function assertNoSymlinkedParents(directory: string): void {
 }
 
 export function ensureSandboxTempDirectory(directory: string): void {
-  assertNoSymlinkedParents(directory)
-  mkdirSync(directory, { recursive: true, mode: 0o700 })
-  const stat = lstatSync(directory)
+  if (!isAbsolute(directory)) {
+    throw new Error(
+      `Sandbox temporary path must be an absolute path: ${directory}`,
+    )
+  }
+  const segments = directory.split('/')
+  if (segments.includes('..')) {
+    throw new Error(
+      `Sandbox temporary path must not contain '..' segments: ${directory}`,
+    )
+  }
+  // Strip trailing slashes (except root '/') so POSIX lstatSync() and
+  // dirname() cannot dereference a symlink at the target path itself.
+  const cleaned = directory.replace(/\/+$/, '') || '/'
+  assertNoSymlinkedParents(cleaned)
+  mkdirSync(cleaned, { recursive: true, mode: 0o700 })
+  const stat = lstatSync(cleaned)
 
-  if (!stat.isDirectory() || stat.uid !== process.getuid?.()) {
+  if (
+    stat.isSymbolicLink() ||
+    !stat.isDirectory() ||
+    stat.uid !== process.getuid?.()
+  ) {
     throw new Error(
       `Sandbox temporary path must be a real directory owned by the current user: ${directory}`,
     )

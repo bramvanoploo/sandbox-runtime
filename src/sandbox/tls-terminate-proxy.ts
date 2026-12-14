@@ -16,10 +16,11 @@ import {
 } from 'node:https'
 import {
   request as httpRequest,
+  Agent,
   type IncomingMessage,
   type ServerResponse,
 } from 'node:http'
-import { connect, isIP, type Socket } from 'node:net'
+import { connect, isIP, type LookupFunction, type Socket } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { unlink } from 'node:fs'
 import type { Duplex, Readable } from 'node:stream'
@@ -74,35 +75,41 @@ const PEEK_TIMEOUT_MS = 10_000
 export function peekForClientHello(
   socket: Duplex,
   head: Buffer,
-): Promise<{ isTLS: boolean; head: Buffer }> {
+): Promise<{ isTLS: boolean; head: Buffer; ended: boolean }> {
   if (head.length >= 3) {
-    return Promise.resolve({ isTLS: looksLikeClientHello(head), head })
+    return Promise.resolve({
+      isTLS: looksLikeClientHello(head),
+      head,
+      ended: false,
+    })
   }
   return new Promise(resolve => {
     let buf = head
     let settled = false
-    const done = () => {
+    const done = (ended = false) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
+      socket.pause()
       socket.removeListener('data', onData)
-      socket.removeListener('end', done)
-      socket.removeListener('close', done)
-      resolve({ isTLS: looksLikeClientHello(buf), head: buf })
+      socket.removeListener('end', onEnd)
+      socket.removeListener('close', onEnd)
+      resolve({ isTLS: looksLikeClientHello(buf), head: buf, ended })
     }
-    const timer = setTimeout(done, PEEK_TIMEOUT_MS)
+    const onEnd = () => done(true)
+    const timer = setTimeout(() => done(false), PEEK_TIMEOUT_MS)
     timer.unref?.()
     const onData = (chunk: Buffer) => {
       // Pause synchronously so anything after this chunk buffers for the
       // downstream pipe() rather than being dropped in flowing mode.
       socket.pause()
       buf = buf.length ? Buffer.concat([buf, chunk]) : chunk
-      if (buf.length >= 3) return done()
+      if (buf.length >= 3) return done(false)
       socket.resume()
     }
     socket.on('data', onData)
-    socket.once('end', done)
-    socket.once('close', done)
+    socket.once('end', onEnd)
+    socket.once('close', onEnd)
   })
 }
 
@@ -117,6 +124,8 @@ export type TerminateTarget = {
   upstreamCA?: string | Buffer | Array<string | Buffer>
   /** Optional parent HTTP(S) proxy to tunnel upstream TLS through. */
   parentProxy?: ResolvedParentProxy
+  /** Optional custom DNS lookup (e.g. resolved-IP denylist enforcement). */
+  lookup?: LookupFunction
 }
 
 /**
@@ -267,6 +276,23 @@ export function terminateAndForward(
   inner.unref()
 }
 
+/**
+ * Per-request Agent that hands back a pre-built tunnel socket. `agent: false`
+ * would silently disable createConnection (the one-off agent falls back to a
+ * plain TCP connect to the default host); a fresh instance per request keeps
+ * the no-pooling semantics agent:false was meant to provide.
+ */
+class TunnelAgent extends Agent {
+  constructor(private readonly tunnel: Socket) {
+    super()
+  }
+  override createConnection(): Socket {
+    return this.tunnel
+  }
+}
+
+const TLS_HANDSHAKE_TIMEOUT_MS = 30_000
+
 async function forwardUpstream(
   filterRequest: FilterRequestCallback | undefined,
   mutateHeaders: MutateForwardedHeaders | undefined,
@@ -286,10 +312,11 @@ async function forwardUpstream(
   const host =
     target.port === 443 ? hostBracketed : `${hostBracketed}:${target.port}`
 
+  const reqAc = new AbortController()
+  res.once('close', () => reqAc.abort())
+
   let body: Readable = req
   if (filterRequest) {
-    const ac = new AbortController()
-    res.once('close', () => ac.abort())
     // Always derive the URL from the verified CONNECT target so
     // filterRequest sees the actual upstream destination.
     const out = await decideAndRespond(
@@ -297,10 +324,14 @@ async function forwardUpstream(
       req,
       res,
       `https://${host}${path}`,
-      ac.signal,
+      reqAc.signal,
     )
     if (out === null) return
     body = out
+  }
+  if (res.destroyed || res.closed) {
+    if (body !== req) body.destroy()
+    return
   }
 
   // Bun's https.request verifies the upstream cert against headers.host
@@ -314,10 +345,19 @@ async function forwardUpstream(
   // written, so mutated headers never reach an unverified server.
   mutateHeaders?.(fwdHeaders, target.hostname)
 
+  const handleUpRes = (upRes: IncomingMessage) => {
+    upRes.on('error', () => res.destroy())
+    if (res.destroyed || res.headersSent) {
+      upRes.destroy()
+      return
+    }
+    res.writeHead(upRes.statusCode ?? 502, stripHopByHop(upRes.headers))
+    upRes.pipe(res)
+  }
+
   const parentUrl = resolveParentProxyUrl(target.parentProxy, target.hostname, {
     isHttps: true,
   })
-
   let upstream: ReturnType<typeof httpsRequest>
   if (parentUrl) {
     let tunnelSocket: Socket
@@ -326,13 +366,14 @@ async function forwardUpstream(
         parentUrl,
         target.hostname,
         target.port,
+        reqAc.signal,
       )
     } catch (err) {
       logForDebugging(
         `[tls-terminate] parent proxy connect to ${target.hostname}:${target.port} failed: ${(err as Error).message}`,
         { level: 'error' },
       )
-      if (!res.headersSent) {
+      if (!res.destroyed && !res.headersSent) {
         res.writeHead(502, { 'Content-Type': 'text/plain' })
         res.end('Bad Gateway')
       } else {
@@ -340,34 +381,74 @@ async function forwardUpstream(
       }
       return
     }
-    if (res.destroyed) {
+    // Attach error listener immediately after resolve to avoid an unhandled
+    // error event if the parent proxy RSTs before tlsConnect attaches.
+    const swallowTunnelErr = () => {}
+    tunnelSocket.on('error', swallowTunnelErr)
+    if (res.destroyed || res.closed) {
       tunnelSocket.destroy()
       return
     }
     const tlsSocket = await new Promise<ReturnType<typeof tlsConnect>>(
       (resolve, reject) => {
+        if (reqAc.signal.aborted) {
+          tunnelSocket.destroy()
+          reject(new Error('client closed before TLS handshake'))
+          return
+        }
         const ts = tlsConnect({
           socket: tunnelSocket,
+          // Always pass host so checkServerIdentity verifies target.hostname
+          // (not tunnelSocket.remoteAddress, which is the parent proxy IP)
+          // even when servername is omitted for IP literals per RFC 6066.
+          host: target.hostname,
           ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
           ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
         })
-        const onErr = (err: Error) => {
+        tunnelSocket.removeListener('error', swallowTunnelErr)
+        let settled = false
+        const cleanup = () => {
+          clearTimeout(timer)
+          reqAc.signal.removeEventListener('abort', onAbort)
+          ts.removeListener('error', onErr)
+          ts.removeListener('close', onClose)
+          ts.removeListener('secureConnect', onSecure)
+        }
+        const fail = (err: Error) => {
+          if (settled) return
+          settled = true
+          cleanup()
           ts.destroy()
           tunnelSocket.destroy()
           reject(err)
         }
-        ts.once('error', onErr)
-        ts.once('secureConnect', () => {
-          ts.removeListener('error', onErr)
+        const onErr = (err: Error) => fail(err)
+        const onClose = () =>
+          fail(new Error('TLS socket closed during handshake'))
+        const onAbort = () =>
+          fail(new Error('client closed during TLS handshake'))
+        const onSecure = () => {
+          if (settled) return
+          settled = true
+          cleanup()
           resolve(ts)
-        })
+        }
+        const timer = setTimeout(
+          () => fail(new Error('upstream TLS handshake timed out')),
+          TLS_HANDSHAKE_TIMEOUT_MS,
+        )
+        timer.unref?.()
+        reqAc.signal.addEventListener('abort', onAbort, { once: true })
+        ts.once('error', onErr)
+        ts.once('close', onClose)
+        ts.once('secureConnect', onSecure)
       },
     ).catch(err => {
       logForDebugging(
         `[tls-terminate] upstream TLS over parent proxy failed: ${(err as Error).message}`,
         { level: 'error' },
       )
-      if (!res.headersSent) {
+      if (!res.destroyed && !res.headersSent) {
         res.writeHead(502, { 'Content-Type': 'text/plain' })
         res.end('Bad Gateway')
       } else {
@@ -376,19 +457,21 @@ async function forwardUpstream(
       return null
     })
     if (!tlsSocket) return
+    if (res.destroyed || res.closed) {
+      tlsSocket.on('error', () => {})
+      tlsSocket.destroy()
+      return
+    }
+    const tunnel: Socket = tlsSocket
     fwdHeaders.host = host
     upstream = httpRequest(
       {
-        createConnection: () => tlsSocket,
         path,
         method: req.method,
         headers: fwdHeaders,
-        agent: false,
+        agent: new TunnelAgent(tunnel),
       },
-      upRes => {
-        res.writeHead(upRes.statusCode ?? 502, stripHopByHop(upRes.headers))
-        upRes.pipe(res)
-      },
+      handleUpRes,
     )
   } else {
     upstream = httpsRequest(
@@ -400,12 +483,10 @@ async function forwardUpstream(
         headers: fwdHeaders,
         ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
         ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
+        ...(target.lookup ? { lookup: target.lookup } : {}),
         agent: upstreamAgent,
       },
-      upRes => {
-        res.writeHead(upRes.statusCode ?? 502, stripHopByHop(upRes.headers))
-        upRes.pipe(res)
-      },
+      handleUpRes,
     )
   }
 

@@ -138,6 +138,36 @@ describe('SandboxManager.updateConfig', () => {
     expect(config?.network.allowedDomains).not.toContain('example.com')
   })
 
+  it('rejects proxy topology changes via updateConfig', async () => {
+    // Topology is fixed at initialize(): env URLs and the external-leg
+    // flags come from the initialize-time managerContext, so a half-applied
+    // port change could embed the auth token in a URL aimed at an external
+    // proxy. The update must throw and leave the live config untouched.
+    await SandboxManager.initialize({
+      network: { allowedDomains: ['example.com'], deniedDomains: [] },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    })
+    expect(() =>
+      SandboxManager.updateConfig({
+        network: {
+          allowedDomains: ['example.com'],
+          deniedDomains: [],
+          httpProxyPort: 9999,
+        },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+      }),
+    ).toThrow(/cannot change after initialize/)
+    expect(SandboxManager.getConfig()?.network.httpProxyPort).toBeUndefined()
+    // Domain policy still swaps live when the topology is unchanged.
+    SandboxManager.updateConfig({
+      network: { allowedDomains: ['other.com'], deniedDomains: [] },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    })
+    expect(SandboxManager.getConfig()?.network.allowedDomains).toContain(
+      'other.com',
+    )
+  })
+
   it('should update network restriction config dynamically', async () => {
     // Initialize with no allowed domains
     await SandboxManager.initialize({

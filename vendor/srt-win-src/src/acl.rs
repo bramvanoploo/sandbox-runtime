@@ -34,10 +34,11 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{
     ACE_FLAGS, ACE_HEADER, ACE_REVISION, ACL, ACL_REVISION, ACL_SIZE_INFORMATION,
     AclSizeInformation, AddAccessAllowedAceEx, AddAccessDeniedAceEx, AddAce, CONTAINER_INHERIT_ACE,
-    DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid, InitializeAcl,
-    InitializeSecurityDescriptor, OBJECT_INHERIT_ACE, PROTECTED_DACL_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR,
-    SetSecurityDescriptorControl, SetSecurityDescriptorDacl, UNPROTECTED_DACL_SECURITY_INFORMATION,
+    DACL_SECURITY_INFORMATION, GetAce, GetAclInformation, GetLengthSid,
+    GetSecurityDescriptorControl, InitializeAcl, InitializeSecurityDescriptor, OBJECT_INHERIT_ACE,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SetSecurityDescriptorControl,
+    SetSecurityDescriptorDacl, UNPROTECTED_DACL_SECURITY_INFORMATION,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
@@ -73,6 +74,7 @@ impl Mask {
     pub const DELETE: Self = Self(0x0001_0000);
     pub const READ_CONTROL: Self = Self(0x0002_0000);
     pub const WRITE_DAC: Self = Self(0x0004_0000);
+    pub const WRITE_OWNER: Self = Self(0x0008_0000);
     pub const SYNCHRONIZE: Self = Self(0x0010_0000);
 
     // Generic — resolved via the object's GENERIC_MAPPING.
@@ -147,12 +149,13 @@ impl Allow<'static> {
     pub const OWNER_RIGHTS: Self = Allow(SID_OWNER_RIGHTS, Mask::READ_CONTROL, NO_INHERIT);
 }
 
-/// Self-owning ACL: `buf` holds the `ACL` header + ACEs.
+/// Self-owning ACL: `buf` holds the `ACL` header + ACEs, backed by
+/// `Vec<u32>` so `*const ACL` / `*mut ACL` is always DWORD-aligned.
 /// `AddAccessAllowedAceEx` copies SID bytes inline into each ACE
 /// (`SidStart` embeds the SID — see the size calc in
 /// [`build_allow_dacl`]), so once built `buf` is self-contained.
 pub struct BuiltAcl {
-    buf: Vec<u8>,
+    buf: Vec<u32>,
 }
 
 impl BuiltAcl {
@@ -283,7 +286,7 @@ pub(crate) fn rebuild_acl(
         total += ACE_FIXED + unsafe { GetLengthSid(a.sid()) } as usize;
     }
     total = dword_align(total);
-    let mut buf = vec![0u8; total];
+    let mut buf = vec![0u32; total / 4];
     let acl = buf.as_mut_ptr() as *mut ACL;
     unsafe { InitializeAcl(acl, total as u32, rev) }.context("InitializeAcl")?;
     let add = |a: &NewAce| match *a {
@@ -555,6 +558,9 @@ impl DenyMask {
             DenyMask::WriteDeny => Mask::FILE_GENERIC_WRITE
                 .with(Mask::DELETE)
                 .with(Mask::FILE_WRITE_ATTRIBUTES)
+                .with(Mask::FILE_DELETE_CHILD)
+                .with(Mask::WRITE_DAC)
+                .with(Mask::WRITE_OWNER)
                 .without(Mask::SYNCHRONIZE)
                 .without(Mask::READ_CONTROL)
                 .bits(),
@@ -622,16 +628,26 @@ pub struct SbAceSet {
 }
 
 impl SbAceSet {
-    /// The set's entries as [`NewAce`]s for `sid`, in canonical
-    /// deny → deny-fdc → allow order. All carry [`OICI`].
-    fn head_aces(&self, sid: PSID) -> Vec<NewAce> {
-        let mut v = Vec::with_capacity(3);
+    /// The set's DENY entries as [`NewAce`]s for `sid` (deny →
+    /// deny-fdc), placed ahead of kept explicit ACEs. All carry
+    /// [`OICI`].
+    fn head_denies(&self, sid: PSID) -> Vec<NewAce> {
+        let mut v = Vec::with_capacity(2);
         if let Some(m) = self.deny {
             v.push(NewAce::Deny(sid, m.bits(), OICI));
         }
         if self.deny_fdc {
             v.push(NewAce::Deny(sid, Mask::FILE_DELETE_CHILD.bits(), OICI));
         }
+        v
+    }
+
+    /// The set's ALLOW entry (if any) as a [`NewAce`] for `sid`,
+    /// placed AFTER kept explicit ACEs so pre-existing explicit DENY
+    /// ACEs on the path stay ahead of `srt-sandbox`'s ALLOW ACE.
+    /// Carries [`OICI`].
+    fn tail_allows(&self, sid: PSID) -> Vec<NewAce> {
+        let mut v = Vec::with_capacity(1);
         if let Some(m) = self.grant {
             v.push(NewAce::Allow(sid, m.bits(), OICI));
         }
@@ -641,10 +657,14 @@ impl SbAceSet {
 
 /// Converge `canonical_path`'s explicit ACEs for `sandbox_sid` to
 /// exactly `set`. Idempotent — every existing explicit ACE for the
-/// SID (allow AND deny) is dropped, then `set`'s entries are
-/// prepended in canonical (deny-before-allow) order. Inherited ACEs
-/// are dropped too; `SetNamedSecurityInfoW` without `PROTECTED_`
-/// re-derives them from the parent.
+/// SID (allow AND deny) is dropped, then `set`'s DENY entries are
+/// prepended before surviving explicit ACEs and `set`'s ALLOW entry
+/// is appended after them (preserving Windows canonical order so
+/// pre-existing explicit DENY ACEs remain ahead of `srt-sandbox`'s
+/// ALLOW). Inherited ACEs are dropped too; `SE_DACL_PROTECTED` is
+/// preserved from the original SD (`Protection::Protected` if set,
+/// `Protection::Unprotected` otherwise so the kernel re-derives
+/// inherited ACEs from the parent).
 ///
 /// `SetEntriesInAclW(REVOKE_ACCESS)` is NOT used: per MSDN it
 /// removes `ACCESS_ALLOWED_ACE`/`SYSTEM_AUDIT_ACE` for the trustee,
@@ -659,21 +679,34 @@ pub fn apply_sandbox_aces(canonical_path: &str, sandbox_sid: &str, set: SbAceSet
     let sid = LocalPsid::from_string(sandbox_sid)
         .with_context(|| format!("parse sandbox SID '{sandbox_sid}'"))?;
     let sid_bytes = sid.as_bytes();
-    // 1. Read the current DACL. `_sd` owns the buffer `old`/`keep`
+    // 1. Read the current DACL. `sd` owns the buffer `old`/`kept`
     //    point into; it's freed after step 4's write.
-    let (_sd, old) =
+    let (sd, old) =
         read_file_dacl(canonical_path).with_context(|| format!("recompose '{canonical_path}'"))?;
+    let mut ctrl = 0u16;
+    let mut rev = 0u32;
+    unsafe {
+        GetSecurityDescriptorControl(sd.ptr, &mut ctrl, &mut rev)
+            .with_context(|| format!("GetSecurityDescriptorControl('{canonical_path}')"))?;
+    }
+    let prot = if ctrl & SE_DACL_PROTECTED.0 != 0 {
+        Protection::Protected
+    } else {
+        Protection::Unprotected
+    };
     // 2. Collect surviving explicit ACEs (drop inherited and any
     //    explicit ACE whose SID == sandbox_sid — allow AND deny).
     let kept = filter_aces(old, |hdr, body| {
         hdr.AceFlags & INHERITED_ACE == 0 && !ace_sid_is(body, sid_bytes)
     })?;
-    // 3. Build fresh ACL: set's entries (deny-first canonical order)
-    //    then surviving explicit ACEs.
-    let new = rebuild_acl(kept.2, &set.head_aces(sid.as_psid()), &kept, &[])?;
-    // 4. Write back. UNPROTECTED so the kernel re-derives inherited
-    //    ACEs from the parent.
-    write_file_dacl(canonical_path, new.as_ptr(), Protection::Unprotected)
+    // 3. Build fresh ACL: sandbox DENYs first, then surviving
+    //    explicit ACEs (including any pre-existing explicit DENYs),
+    //    then sandbox ALLOW last.
+    let head_denies = set.head_denies(sid.as_psid());
+    let tail_allows = set.tail_allows(sid.as_psid());
+    let new = rebuild_acl(kept.2, &head_denies, &kept, &tail_allows)?;
+    // 4. Write back, preserving the original SD's protection bit.
+    write_file_dacl(canonical_path, new.as_ptr(), prot)
         .with_context(|| format!("recompose '{canonical_path}'"))
 }
 
@@ -700,8 +733,9 @@ mod tests {
     use super::*;
 
     fn ace_count(d: &BuiltAcl) -> u16 {
-        // ACL.AceCount is bytes 4–5 (LE u16).
-        u16::from_le_bytes([d.buf[4], d.buf[5]])
+        // ACL.AceCount is bytes 4–5 (LE u16), i.e. low 16 bits of buf[1].
+        let b = d.buf[1].to_le_bytes();
+        u16::from_le_bytes([b[0], b[1]])
     }
 
     /// IsolatedDesk's `[broker, sb, SY]:GA` DACL — 3 ACEs,
@@ -716,7 +750,7 @@ mod tests {
             Allow(SID_SYSTEM, Mask::GENERIC_ALL, NO_INHERIT),
         ])
         .unwrap();
-        assert_eq!(d.buf[0], 2, "AclRevision");
+        assert_eq!(d.buf[0].to_le_bytes()[0], 2, "AclRevision");
         assert_eq!(ace_count(&d), 3);
     }
 

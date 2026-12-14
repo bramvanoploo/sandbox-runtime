@@ -28,7 +28,10 @@ export function containsGlobChars(pathPattern: string): boolean {
  * be silently dropped). Only `*` and `?` trigger expansion.
  */
 export function containsGlobCharsWin(p: string): boolean {
-  return p.includes('*') || p.includes('?')
+  // Ignore a leading Win32 extended-length prefix (`\\?\` or `//?/`) whose
+  // `?` is a literal namespace sigil rather than a glob wildcard.
+  const body = p.replace(/^[/\\]{2}\?[/\\]/, '')
+  return body.includes('*') || body.includes('?')
 }
 
 /** Platform-appropriate glob-char check. */
@@ -48,8 +51,12 @@ function containsGlobCharsForPlatform(p: string): boolean {
  * through to the 4-char strip and yield a cwd-relative residue).
  */
 export function stripExtendedPathPrefix(p: string): string {
-  if (/^\\\\\?\\unc\\/i.test(p)) return '\\\\' + p.slice(8)
-  if (p.startsWith('\\\\?\\')) return p.slice(4)
+  if (/^[/\\]{2}\?[/\\]unc[/\\]/i.test(p)) {
+    return '\\\\' + p.slice(8)
+  }
+  if (/^[/\\]{2}\?[/\\](?=[A-Za-z]:)/.test(p)) {
+    return p.slice(4)
+  }
   return p
 }
 
@@ -121,39 +128,45 @@ export function isSymlinkOutsideBoundary(
   originalPath: string,
   resolvedPath: string,
 ): boolean {
-  const toSlash = (p: string) =>
-    getPlatform() === 'windows' ? p.replace(/\\/g, '/') : p
-  const normalizedOriginal = toSlash(path.normalize(originalPath))
-  const normalizedResolved = toSlash(path.normalize(resolvedPath))
+  const isWin = getPlatform() === 'windows'
+  const norm = (p: string) => {
+    const s = isWin ? p.replace(/\\/g, '/').toLowerCase() : p
+    return s.length > 1 ? s.replace(/\/+$/, '') : s
+  }
+  const normalizedOriginal = norm(path.normalize(originalPath))
+  const normalizedResolved = norm(path.normalize(resolvedPath))
 
   // Same path after normalization - OK
   if (normalizedResolved === normalizedOriginal) {
     return false
   }
 
-  // Handle macOS /tmp -> /private/tmp and /var -> /private/var canonical resolution
+  // Handle macOS /tmp -> /private/tmp, /var -> /private/var, and
+  // /etc -> /private/etc canonical resolution (both exact and prefix forms).
+  const isMacPrivateRoot = (p: string): boolean =>
+    p === '/tmp' ||
+    p.startsWith('/tmp/') ||
+    p === '/var' ||
+    p.startsWith('/var/') ||
+    p === '/etc' ||
+    p.startsWith('/etc/')
+
   if (
-    normalizedOriginal.startsWith('/tmp/') &&
-    normalizedResolved === '/private' + normalizedOriginal
-  ) {
-    return false
-  }
-  if (
-    normalizedOriginal.startsWith('/var/') &&
+    isMacPrivateRoot(normalizedOriginal) &&
     normalizedResolved === '/private' + normalizedOriginal
   ) {
     return false
   }
 
   // If resolved path is root ("/" or "C:/") it's outside expected boundaries
-  if (normalizedResolved === '/' || /^[A-Za-z]:\/?$/.test(normalizedResolved)) {
+  if (normalizedResolved === '/' || /^[a-z]:\/?$/i.test(normalizedResolved)) {
     return true
   }
 
   // If resolved path is very short (single component like /tmp, /usr, /var, or C:/Windows),
   // it's likely outside expected boundaries
   const resolvedParts = normalizedResolved.split('/').filter(Boolean)
-  const minDepth = /^[A-Za-z]:/.test(normalizedResolved) ? 2 : 1
+  const minDepth = /^[a-z]:/i.test(normalizedResolved) ? 2 : 1
   if (resolvedParts.length <= minDepth) {
     return true
   }
@@ -169,12 +182,9 @@ export function isSymlinkOutsideBoundary(
 
   // Also check the canonical form of the original path for macOS
   // e.g., /tmp/claude should also be checked as /private/tmp/claude
-  let canonicalOriginal = normalizedOriginal
-  if (normalizedOriginal.startsWith('/tmp/')) {
-    canonicalOriginal = '/private' + normalizedOriginal
-  } else if (normalizedOriginal.startsWith('/var/')) {
-    canonicalOriginal = '/private' + normalizedOriginal
-  }
+  const canonicalOriginal = isMacPrivateRoot(normalizedOriginal)
+    ? '/private' + normalizedOriginal
+    : normalizedOriginal
 
   if (
     canonicalOriginal !== normalizedOriginal &&
@@ -216,7 +226,7 @@ export function expandTilde(p: string): string {
   if (p === '~') return homedir()
   if (
     p.startsWith('~/') ||
-    (process.platform === 'win32' && p.startsWith('~\\'))
+    (getPlatform() === 'windows' && p.startsWith('~\\'))
   ) {
     return homedir() + p.slice(1)
   }
@@ -272,14 +282,16 @@ export function normalizePathForSandbox(pathPattern: string): string {
 
   if (normalizedPath !== pathPattern) {
     // tilde was expanded above
-  } else if (pathPattern.startsWith('./') || pathPattern.startsWith('../')) {
-    // Convert relative to absolute based on current working directory
-    normalizedPath = path.resolve(cwd, pathPattern)
   } else if (!path.isAbsolute(pathPattern)) {
-    // Handle other relative paths (e.g., ".", "..", "foo/bar")
+    // Convert relative paths (., .., ./foo, ../foo, foo/bar) to absolute
     normalizedPath = path.resolve(cwd, pathPattern)
   }
   normalizedPath = path.normalize(normalizedPath)
+  // Strip trailing slashes (except root "/" or drive root "C:\") so Seatbelt
+  // (subpath ...) and prefix checks never see "/foo/".
+  if (normalizedPath.length > 1 && !/^[A-Za-z]:[/\\]$/.test(normalizedPath)) {
+    normalizedPath = normalizedPath.replace(/[/\\]+$/, '')
+  }
 
   // For glob patterns, resolve symlinks for the directory portion only
   if (containsGlobCharsForPlatform(normalizedPath)) {
@@ -302,19 +314,36 @@ export function normalizePathForSandbox(pathPattern: string): string {
     return normalizedPath
   }
 
-  // Resolve symlinks to real paths to avoid bwrap issues
-  // Validate that the resolution stays within expected boundaries
+  // Resolve symlinks to real paths to avoid bwrap/Seatbelt mismatches.
+  // Validate that the resolution stays within expected boundaries.
   try {
     const resolvedPath = fs.realpathSync(normalizedPath)
 
     // Only use resolved path if it doesn't cross boundary (e.g., symlink to parent dir)
-    if (isSymlinkOutsideBoundary(normalizedPath, resolvedPath)) {
-      // Symlink points outside expected boundaries - keep original path
-    } else {
+    if (!isSymlinkOutsideBoundary(normalizedPath, resolvedPath)) {
       normalizedPath = resolvedPath
     }
-  } catch {
-    // If path doesn't exist or can't be resolved, keep the normalized path
+  } catch (err) {
+    // For non-existent paths (e.g. /tmp/claude/locked.txt on macOS where /tmp
+    // is a symlink to /private/tmp), resolve the deepest existing ancestor so
+    // Seatbelt/bwrap rules match the canonical kernel path upon creation.
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      const tail: string[] = []
+      let cur = normalizedPath
+      while (cur && cur !== path.dirname(cur)) {
+        tail.unshift(path.basename(cur))
+        cur = path.dirname(cur)
+        try {
+          const resolvedAncestor = fs.realpathSync(cur)
+          if (!isSymlinkOutsideBoundary(cur, resolvedAncestor)) {
+            normalizedPath = path.join(resolvedAncestor, ...tail)
+          }
+          break
+        } catch (ancestorErr) {
+          if ((ancestorErr as NodeJS.ErrnoException).code !== 'ENOENT') break
+        }
+      }
+    }
   }
 
   return normalizedPath
@@ -330,6 +359,11 @@ export function normalizePathForSandbox(pathPattern: string): string {
 export function getDefaultWritePaths(): string[] {
   const homeDir = homedir()
   const activeTmpdir = resolveSandboxTmpdir()
+  const isMac = getPlatform() === 'macos'
+  const macPrivateAlias = (p: string): string[] =>
+    isMac && (p.startsWith('/tmp/') || p.startsWith('/var/'))
+      ? [`/private${p}`]
+      : []
   const recommendedPaths = [
     '/dev/stdout',
     '/dev/stderr',
@@ -338,9 +372,9 @@ export function getDefaultWritePaths(): string[] {
     '/dev/dtracehelper',
     '/dev/autofs_nowait',
     DEFAULT_SANDBOX_TMPDIR,
-    `/private${DEFAULT_SANDBOX_TMPDIR}`,
+    ...macPrivateAlias(DEFAULT_SANDBOX_TMPDIR),
     ...(activeTmpdir !== DEFAULT_SANDBOX_TMPDIR
-      ? [activeTmpdir, `/private${activeTmpdir}`]
+      ? [activeTmpdir, ...macPrivateAlias(activeTmpdir)]
       : []),
     path.join(homeDir, '.npm/_logs'),
     path.join(homeDir, '.claude/debug'),
@@ -381,11 +415,23 @@ export function generateProxyEnvVars(
   caCertPath?: string,
   proxyAuthToken?: string,
   skipTmpdir?: boolean,
+  opts?: {
+    /** httpProxyPort points at an external proxy, not the local mux. */
+    httpProxyExternal?: boolean
+    /** socksProxyPort points at an external proxy, not the local mux. */
+    socksProxyExternal?: boolean
+  },
 ): string[] {
-  // When the proxy requires auth, embed the credential in the URL so clients
+  // When a proxy requires auth, embed the credential in the URL so clients
   // send Proxy-Authorization automatically. Only the sandbox child sees this
-  // env, so the token never reaches host processes.
-  const auth = proxyAuthToken ? `srt:${proxyAuthToken}@` : ''
+  // env, so the token never reaches host processes. The token authenticates
+  // the child to the LOCAL mux only: an external proxy endpoint must not
+  // receive it — it is meaningless there and would leak the local secret to
+  // a third party.
+  const httpLocalAuth = Boolean(proxyAuthToken) && !opts?.httpProxyExternal
+  const socksLocalAuth = Boolean(proxyAuthToken) && !opts?.socksProxyExternal
+  const httpAuth = httpLocalAuth ? `srt:${proxyAuthToken}@` : ''
+  const socksAuth = socksLocalAuth ? `srt:${proxyAuthToken}@` : ''
   const envVars: string[] = [`SANDBOX_RUNTIME=1`]
   // TMPDIR is overridden so temp-file writers land in a path the FS sandbox
   // allows (getDefaultWritePaths). When filesystem policy is disabled
@@ -430,12 +476,12 @@ export function generateProxyEnvVars(
   envVars.push(`no_proxy=${noProxyAddresses}`)
 
   if (httpProxyPort) {
-    envVars.push(`HTTP_PROXY=http://${auth}localhost:${httpProxyPort}`)
-    envVars.push(`HTTPS_PROXY=http://${auth}localhost:${httpProxyPort}`)
+    envVars.push(`HTTP_PROXY=http://${httpAuth}localhost:${httpProxyPort}`)
+    envVars.push(`HTTPS_PROXY=http://${httpAuth}localhost:${httpProxyPort}`)
     // Lowercase versions for compatibility with some tools
-    envVars.push(`http_proxy=http://${auth}localhost:${httpProxyPort}`)
-    envVars.push(`https_proxy=http://${auth}localhost:${httpProxyPort}`)
-    if (proxyAuthToken) {
+    envVars.push(`http_proxy=http://${httpAuth}localhost:${httpProxyPort}`)
+    envVars.push(`https_proxy=http://${httpAuth}localhost:${httpProxyPort}`)
+    if (httpLocalAuth) {
       // Pre-send Basic so git never gets a 407 and never invokes a
       // credential helper for the proxy URL (Windows GCM intercepts the
       // challenge and the URL-embedded password doesn't survive it).
@@ -453,8 +499,8 @@ export function generateProxyEnvVars(
   // Falls back to socks5h:// only when no HTTP proxy port exists, which no
   // current caller configures.
   const allProxy = httpProxyPort
-    ? `http://${auth}localhost:${httpProxyPort}`
-    : `socks5h://${auth}localhost:${socksProxyPort}`
+    ? `http://${httpAuth}localhost:${httpProxyPort}`
+    : `socks5h://${socksAuth}localhost:${socksProxyPort}`
   envVars.push(`ALL_PROXY=${allProxy}`)
   envVars.push(`all_proxy=${allProxy}`)
 
@@ -481,15 +527,15 @@ export function generateProxyEnvVars(
       // Linux: use socat HTTP CONNECT via the HTTP proxy bridge.
       // socat is already a required Linux sandbox dependency, and PROXY: is
       // portable across all socat versions (unlike SOCKS5-CONNECT which needs >= 1.8.0).
-      const socatAuth = proxyAuthToken ? `,proxyauth=srt:${proxyAuthToken}` : ''
+      const socatAuth = httpLocalAuth ? `,proxyauth=srt:${proxyAuthToken}` : ''
       envVars.push(
         `GIT_SSH_COMMAND=ssh ${sshMuxOverride} -o ProxyCommand='socat - PROXY:localhost:%h:%p,proxyport=${httpProxyPort}${socatAuth}'`,
       )
     }
 
     // FTP proxy support (use socks5h for DNS resolution through proxy)
-    envVars.push(`FTP_PROXY=socks5h://${auth}localhost:${socksProxyPort}`)
-    envVars.push(`ftp_proxy=socks5h://${auth}localhost:${socksProxyPort}`)
+    envVars.push(`FTP_PROXY=socks5h://${socksAuth}localhost:${socksProxyPort}`)
+    envVars.push(`ftp_proxy=socks5h://${socksAuth}localhost:${socksProxyPort}`)
 
     // rsync proxy support — RSYNC_PROXY is host:port only, no userinfo. With
     // proxy auth on, rsync via this var fails at the CONNECT (407); use SSH
@@ -501,11 +547,14 @@ export function generateProxyEnvVars(
 
     // Docker CLI uses HTTP for the API
     // This makes Docker use the HTTP proxy for registry operations
+    // Docker speaks HTTP to these vars; the credential only belongs to the
+    // endpoint that actually terminates the connection.
+    const dockerAuth = httpProxyPort ? httpAuth : socksAuth
     envVars.push(
-      `DOCKER_HTTP_PROXY=http://${auth}localhost:${httpProxyPort || socksProxyPort}`,
+      `DOCKER_HTTP_PROXY=http://${dockerAuth}localhost:${httpProxyPort || socksProxyPort}`,
     )
     envVars.push(
-      `DOCKER_HTTPS_PROXY=http://${auth}localhost:${httpProxyPort || socksProxyPort}`,
+      `DOCKER_HTTPS_PROXY=http://${dockerAuth}localhost:${httpProxyPort || socksProxyPort}`,
     )
 
     // Kubernetes kubectl - uses standard HTTPS_PROXY
@@ -523,7 +572,7 @@ export function generateProxyEnvVars(
       envVars.push(`CLOUDSDK_PROXY_TYPE=http`)
       envVars.push(`CLOUDSDK_PROXY_ADDRESS=localhost`)
       envVars.push(`CLOUDSDK_PROXY_PORT=${httpProxyPort}`)
-      if (proxyAuthToken) {
+      if (httpLocalAuth) {
         envVars.push(`CLOUDSDK_PROXY_USERNAME=srt`)
         envVars.push(`CLOUDSDK_PROXY_PASSWORD=${proxyAuthToken}`)
       }
@@ -536,8 +585,8 @@ export function generateProxyEnvVars(
     // Terraform respects HTTP_PROXY/HTTPS_PROXY which we already set above
 
     // gRPC-based tools - use standard proxy vars
-    envVars.push(`GRPC_PROXY=socks5h://${auth}localhost:${socksProxyPort}`)
-    envVars.push(`grpc_proxy=socks5h://${auth}localhost:${socksProxyPort}`)
+    envVars.push(`GRPC_PROXY=socks5h://${socksAuth}localhost:${socksProxyPort}`)
+    envVars.push(`grpc_proxy=socks5h://${socksAuth}localhost:${socksProxyPort}`)
   }
 
   // Do not set HTTP_PROXY/HTTPS_PROXY to SOCKS URLs in the SOCKS-only path:
@@ -582,13 +631,19 @@ function isValidCharClassBody(body: string): boolean {
   let idx = 0
   if (body[0] === '!' || body[0] === '^') idx++
   if (idx >= body.length) return false
-  // Check for reversed ranges like [z-a] (ignoring leading/trailing '-')
+  // Check for reversed ranges (e.g. [z-a]), chained ranges (e.g. [a-b-c],
+  // invalid in POSIX ERE / Seatbelt), and ranges spanning '/' (ASCII 47).
+  let prevWasRangeEnd = false
   for (let k = idx + 1; k < body.length - 1; k++) {
     if (body[k] === '-') {
+      if (prevWasRangeEnd) return false
       const lo = body.charCodeAt(k - 1)
       const hi = body.charCodeAt(k + 1)
-      if (lo > hi) return false
+      if (lo > hi || (lo <= 47 && 47 <= hi)) return false
+      prevWasRangeEnd = true
       k++
+    } else {
+      prevWasRangeEnd = false
     }
   }
   return true
@@ -601,6 +656,19 @@ export function globToRegex(
   let out = '^'
   for (let i = 0; i < globPattern.length; i++) {
     const ch = globPattern[i]!
+    // Trailing `/**` matches both the directory itself and everything under it
+    // (e.g. `/Users/*/.ssh/**` matches `/Users/alice/.ssh` AND
+    // `/Users/alice/.ssh/id_rsa`).
+    if (
+      ch === '/' &&
+      globPattern[i + 1] === '*' &&
+      globPattern[i + 2] === '*' &&
+      i + 3 === globPattern.length
+    ) {
+      out += '(/.*)?'
+      i += 2
+      continue
+    }
     if (ch === '*') {
       if (globPattern[i + 1] === '*') {
         if (globPattern[i + 2] === '/') {
@@ -632,7 +700,12 @@ export function globToRegex(
         isValidCharClassBody(globPattern.slice(i + 1, closeIdx))
       ) {
         const rawBody = globPattern.slice(i + 1, closeIdx)
-        const neg = rawBody[0] === '!' ? '^' + rawBody.slice(1) : rawBody
+        // Negated character classes must also exclude '/' so a single-segment
+        // class never crosses directory boundaries.
+        const neg =
+          rawBody[0] === '!' || rawBody[0] === '^'
+            ? '^/' + rawBody.slice(1)
+            : rawBody
         out += `[${neg.replace(/\\/g, '\\\\')}]`
         i = closeIdx
       } else {
@@ -678,7 +751,7 @@ export function expandGlobPattern(
   globPath: string,
   opts: ExpandGlobOptions = {},
 ): string[] {
-  const isWin = process.platform === 'win32'
+  const isWin = getPlatform() === 'windows'
   // Normalize to `/` separators throughout so {@link globToRegex}
   // (which treats `/` as the segment boundary) and the static-prefix
   // split work on Windows paths. Gated to win32: `\` is a valid
@@ -702,19 +775,30 @@ export function expandGlobPattern(
 
   const results: string[] = []
   try {
+    const flags = opts.caseInsensitive ? 'i' : ''
     const regex = new RegExp(
       globToRegex(normalizedPattern, { literalBrackets: isWin }),
-      opts.caseInsensitive ? 'i' : '',
+      flags,
     )
     const suffix = normalizedPattern.slice(baseDir.length).replace(/^\/+/, '')
-    const recursive = suffix.includes('**') || suffix.includes('/')
+    const hasGlobstar = suffix.includes('**')
+    const segments = hasGlobstar ? null : suffix.split('/').filter(Boolean)
+    const segmentRegexes = segments
+      ? segments.map(
+          seg =>
+            new RegExp(globToRegex(seg, { literalBrackets: isWin }), flags),
+        )
+      : null
 
     // Walk iteratively with per-directory try/catch so a single unreadable
     // subdirectory (e.g., EACCES junction) skips only itself instead of
-    // dropping all matches across the pattern.
-    const stack: string[] = [baseDir]
+    // dropping all matches across the pattern. When there is no `**`, prune
+    // subdirectories by segment regex and cap depth to segments.length.
+    const stack: Array<{ dir: string; depth: number }> = [
+      { dir: baseDir, depth: 0 },
+    ]
     while (stack.length > 0) {
-      const dir = stack.pop()!
+      const { dir, depth } = stack.pop()!
       let entries: fs.Dirent[]
       try {
         entries = fs.readdirSync(dir, { withFileTypes: true })
@@ -724,13 +808,20 @@ export function expandGlobPattern(
         )
         continue
       }
+      const segRe = segmentRegexes?.[depth]
+      const canDescend = hasGlobstar
+        ? true
+        : segmentRegexes !== null && depth + 1 < segmentRegexes.length
       for (const entry of entries) {
+        if (segRe && !segRe.test(entry.name)) {
+          continue
+        }
         const fullPath = path.join(dir, entry.name)
         if (regex.test(toFwd(fullPath))) {
           results.push(fullPath)
         }
-        if (recursive && entry.isDirectory()) {
-          stack.push(fullPath)
+        if (canDescend && entry.isDirectory()) {
+          stack.push({ dir: fullPath, depth: depth + 1 })
         }
       }
     }

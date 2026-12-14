@@ -8,36 +8,16 @@ import { logForDebugging } from '../utils/debug.js'
 // Cache for path lookups (key: explicit path or empty string, value: resolved path or null)
 const applySeccompPathCache = new Map<string, string | null>()
 
-// Cache for global npm paths (computed once per process)
+// Cache for global npm paths (cached on success only; failures retry)
 let cachedGlobalNpmPaths: string[] | null = null
 
 /**
  * Get paths to check for globally installed @bramvanoploo/sandbox-runtime package.
  * This is used as a fallback when the binaries aren't bundled (e.g., native builds).
  */
-function getGlobalNpmPaths(): string[] {
-  if (cachedGlobalNpmPaths) return cachedGlobalNpmPaths
-
-  const paths: string[] = []
-
-  // Try to get the actual global npm root
-  try {
-    const npmRoot = execSync('npm root -g', {
-      encoding: 'utf8',
-      timeout: 5000,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    }).trim()
-    if (npmRoot) {
-      paths.push(join(npmRoot, '@bramvanoploo', 'sandbox-runtime'))
-    }
-  } catch {
-    // npm not available or failed
-  }
-
-  // Common global npm locations as fallbacks
+function getStaticGlobalNpmPaths(): string[] {
   const home = homedir()
-  paths.push(
-    // npm global (Linux/macOS)
+  return [
     join('/usr', 'lib', 'node_modules', '@bramvanoploo', 'sandbox-runtime'),
     join(
       '/usr',
@@ -47,16 +27,6 @@ function getGlobalNpmPaths(): string[] {
       '@bramvanoploo',
       'sandbox-runtime',
     ),
-    // npm global with prefix (common on macOS with homebrew)
-    join(
-      '/opt',
-      'homebrew',
-      'lib',
-      'node_modules',
-      '@bramvanoploo',
-      'sandbox-runtime',
-    ),
-    // User-local npm global
     join(
       home,
       '.npm',
@@ -73,10 +43,38 @@ function getGlobalNpmPaths(): string[] {
       '@bramvanoploo',
       'sandbox-runtime',
     ),
-  )
+  ]
+}
 
-  cachedGlobalNpmPaths = paths
-  return paths
+function getDynamicNpmGlobalPath(): string | null {
+  if (cachedGlobalNpmPaths) return cachedGlobalNpmPaths[0] ?? null
+  try {
+    const npmRoot = execSync('npm root -g', {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    }).trim()
+    if (npmRoot) {
+      const resolved = join(npmRoot, '@bramvanoploo', 'sandbox-runtime')
+      cachedGlobalNpmPaths = [resolved]
+      return resolved
+    }
+  } catch {
+    // npm not available or failed
+  }
+  // Don't cache the failure: npm can appear later in the process (PATH
+  // changes), and getApplySeccompBinaryPath already caches the resolved path.
+  return null
+}
+
+/**
+ * Get paths to check for globally installed @bramvanoploo/sandbox-runtime package.
+ * Checks fast static locations before invoking `npm root -g`.
+ */
+function getGlobalNpmPaths(): string[] {
+  const staticPaths = getStaticGlobalNpmPaths()
+  const dynamicPath = getDynamicNpmGlobalPath()
+  return dynamicPath ? [...staticPaths, dynamicPath] : staticPaths
 }
 
 /**

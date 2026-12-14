@@ -10,16 +10,39 @@
 
 import { randomUUID } from 'node:crypto'
 import type { IncomingHttpHeaders } from 'node:http'
+import { logForDebugging } from '../utils/debug.js'
 
 export const SENTINEL_PREFIX = 'fake_value_'
 
 /** Predicate matching a destination host against one injectHosts pattern. */
 export type HostMatcher = (host: string, pattern: string) => boolean
 
+// Matches any character disallowed in HTTP header values (control bytes
+// including CR/LF/NUL/DEL and non-Latin-1 code points > 0xff), matching
+// Node's validateHeaderValue so injection never throws ERR_INVALID_CHAR or
+// smuggles headers.
+const HEADER_UNSAFE_RE = /[^\t\x20-\x7e\x80-\xff]/
+
+// Injection is skipped for header-unsafe values (fail closed), which would
+// otherwise look like a mystery auth failure upstream — say why once, by name
+// only (never the value).
+function warnIfHeaderUnsafe(name: string, headerSafe: boolean): void {
+  if (!headerSafe) {
+    logForDebugging(
+      `[credential-sentinel] credential "${name}" has a value with characters ` +
+        'not allowed in HTTP header values; injection is skipped for it ' +
+        '(the placeholder passes through and upstream auth will fail)',
+      { level: 'warn' },
+    )
+  }
+}
+
 interface SentinelEntry {
   readonly name: string
   readonly sentinel: string
+  readonly hasPrefix: boolean
   realValue: string
+  headerSafe: boolean
   injectHosts: readonly string[]
 }
 
@@ -38,10 +61,6 @@ interface SentinelEntry {
 export class SentinelRegistry {
   private readonly byName = new Map<string, SentinelEntry>()
   private readonly bySentinel = new Map<string, SentinelEntry>()
-  // True while every registered sentinel starts with SENTINEL_PREFIX, which
-  // keeps the substring fast path in substituteInString() valid. A
-  // caller-minted sentinel (e.g. a JWT-shaped fake) clears it.
-  private allSentinelsPrefixed = true
 
   /**
    * Return the sentinel for the credential named `name`, minting a fresh one
@@ -88,16 +107,46 @@ export class SentinelRegistry {
     const existing = this.byName.get(name)
     if (existing !== undefined) {
       existing.realValue = realValue
+      existing.headerSafe = !HEADER_UNSAFE_RE.test(realValue)
       existing.injectHosts = injectHosts
+      warnIfHeaderUnsafe(name, existing.headerSafe)
       return existing.sentinel
     }
-    if (!sentinel.startsWith(SENTINEL_PREFIX)) {
-      this.allSentinelsPrefixed = false
+    if (this.bySentinel.has(sentinel)) {
+      throw new Error(
+        `SentinelRegistry: sentinel collision when registering "${name}"`,
+      )
     }
-    const entry: SentinelEntry = { name, sentinel, realValue, injectHosts }
+    const hasPrefix = sentinel.startsWith(SENTINEL_PREFIX)
+    const headerSafe = !HEADER_UNSAFE_RE.test(realValue)
+    const entry: SentinelEntry = {
+      name,
+      sentinel,
+      hasPrefix,
+      realValue,
+      headerSafe,
+      injectHosts,
+    }
+    warnIfHeaderUnsafe(name, headerSafe)
     this.byName.set(name, entry)
     this.bySentinel.set(sentinel, entry)
     return sentinel
+  }
+
+  /**
+   * Update `injectHosts` on surviving entries in place (e.g. on live
+   * `updateConfig()`). Entries for which `resolve(name)` returns undefined
+   * are left untouched.
+   */
+  updateInjectHosts(
+    resolve: (name: string) => readonly string[] | undefined,
+  ): void {
+    for (const [name, entry] of this.byName) {
+      const next = resolve(name)
+      if (next !== undefined) {
+        entry.injectHosts = next
+      }
+    }
   }
 
   /** Real value for `sentinel`, or undefined if not registered. */
@@ -131,21 +180,10 @@ export class SentinelRegistry {
 
   /** Drop entries whose credential name does not satisfy `keep`. */
   prune(keep: (name: string) => boolean): void {
-    let changed = false
     for (const [name, entry] of this.byName) {
       if (!keep(name)) {
         this.byName.delete(name)
         this.bySentinel.delete(entry.sentinel)
-        changed = true
-      }
-    }
-    if (changed) {
-      this.allSentinelsPrefixed = true
-      for (const s of this.bySentinel.keys()) {
-        if (!s.startsWith(SENTINEL_PREFIX)) {
-          this.allSentinelsPrefixed = false
-          break
-        }
       }
     }
   }
@@ -154,7 +192,6 @@ export class SentinelRegistry {
   clear(): void {
     this.byName.clear()
     this.bySentinel.clear()
-    this.allSentinelsPrefixed = true
   }
 
   /**
@@ -176,35 +213,51 @@ export class SentinelRegistry {
     matches: HostMatcher,
   ): void {
     if (this.bySentinel.size === 0) return
+    // Pre-filter eligible, header-safe entries for destHost once per request
+    // and split prefixed vs unprefixed sentinels so registering a single JWT
+    // sentinel does not disable the SENTINEL_PREFIX fast path for all others.
+    const prefixed: SentinelEntry[] = []
+    const unprefixed: SentinelEntry[] = []
+    for (const e of this.bySentinel.values()) {
+      if (!e.headerSafe) continue
+      if (!e.injectHosts.some(p => matches(destHost, p))) continue
+      if (e.hasPrefix) prefixed.push(e)
+      else unprefixed.push(e)
+    }
+    if (prefixed.length === 0 && unprefixed.length === 0) return
+
     for (const [name, value] of Object.entries(headers)) {
       if (value === undefined) continue
       if (Array.isArray(value)) {
-        for (let i = 0; i < value.length; i++) {
-          value[i] = this.substituteInString(value[i]!, destHost, matches)
-        }
+        // Clone the array rather than mutating in place so callers sharing
+        // req.headers array references (e.g. set-cookie) never observe mutated
+        // real secrets.
+        headers[name] = value.map(v =>
+          this.substituteInString(v, prefixed, unprefixed),
+        )
       } else {
-        headers[name] = this.substituteInString(value, destHost, matches)
+        headers[name] = this.substituteInString(value, prefixed, unprefixed)
       }
     }
   }
 
   private substituteInString(
     s: string,
-    destHost: string,
-    matches: HostMatcher,
+    prefixed: readonly SentinelEntry[],
+    unprefixed: readonly SentinelEntry[],
   ): string {
-    // Fast path: while every sentinel carries the fixed prefix, a header
-    // value that doesn't contain it cannot contain any sentinel. Disabled
-    // once a caller-minted sentinel (arbitrary shape) is registered.
-    if (this.allSentinelsPrefixed && !s.includes(SENTINEL_PREFIX)) return s
     let out = s
-    for (const e of this.bySentinel.values()) {
-      if (!out.includes(e.sentinel)) continue
-      if (!e.injectHosts.some(p => matches(destHost, p))) continue
-      // HTTP headers forbid CR/LF; refuse to inject a value containing them
-      // so a malformed secret cannot throw ERR_INVALID_CHAR or smuggle headers.
-      if (/[\r\n]/.test(e.realValue)) continue
-      out = out.split(e.sentinel).join(e.realValue)
+    if (prefixed.length > 0 && out.includes(SENTINEL_PREFIX)) {
+      for (const e of prefixed) {
+        if (out.includes(e.sentinel)) {
+          out = out.split(e.sentinel).join(e.realValue)
+        }
+      }
+    }
+    for (const e of unprefixed) {
+      if (out.includes(e.sentinel)) {
+        out = out.split(e.sentinel).join(e.realValue)
+      }
     }
     return out
   }

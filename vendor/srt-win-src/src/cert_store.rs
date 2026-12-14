@@ -47,16 +47,17 @@
 
 use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::Security::Cryptography::{
     CRYPT_STRING_ANY, CRYPT_STRING_BASE64HEADER, CertCreateCertificateContext,
     CertFreeCertificateContext, CertSerializeCertificateStoreElement, CryptBinaryToStringA,
     CryptHashCertificate2, CryptStringToBinaryA, X509_ASN_ENCODING,
 };
-use windows::Win32::System::Registry::{HKEY_USERS, REG_BINARY};
+use windows::Win32::System::Registry::{HKEY_USERS, REG_BINARY, RegDeleteTreeW};
 use windows::core::{PCWSTR, PSTR};
 
 use crate::sid;
-use crate::util::{reg_set_value, wstr};
+use crate::util::{pcwstr, reg_set_value, wstr};
 
 const ROOT_CERTS_REL: &str = "Software\\Microsoft\\SystemCertificates\\Root\\Certificates";
 
@@ -93,14 +94,17 @@ impl CertDer {
     pub fn from_pem_or_der(bytes: &[u8]) -> Result<Self> {
         // Short-circuit BEFORE `CryptStringToBinaryA`: arbitrary
         // binary is not a valid `CRYPT_STRING_ANY` input (it expects
-        // text), so recognise DER by its leading tag and feed it to
-        // the canonicalizer directly.
+        // text), so recognise DER by its leading tag and try the
+        // canonicalizer directly. Fall through on `Err` so ASCII text
+        // inputs starting with `'0'` (0x30 — e.g. bare base64 or hex)
+        // still reach `CryptStringToBinaryA`.
         if bytes.first() == Some(&0x30)
             && std::str::from_utf8(bytes)
                 .map(|s| !s.contains("-----BEGIN"))
                 .unwrap_or(true)
+            && let Ok(span) = parse_cert_span(bytes)
         {
-            return Ok(Self(parse_cert_span(bytes)?));
+            return Ok(Self(span));
         }
         let mut len: u32 = 0;
         unsafe { CryptStringToBinaryA(bytes, CRYPT_STRING_ANY, None, &mut len, None, None) }
@@ -233,12 +237,14 @@ impl rusqlite::types::FromSql for CertDer {
 /// Install `der` into the calling user's `CurrentUser\Root` by
 /// writing the serialized cert element to
 /// `HKEY_USERS\<own-SID>\…\Root\Certificates\<thumb>` ∖ `Blob`.
-/// Idempotent (overwrite). Persistent until the calling user's
-/// profile is deleted.
+/// Idempotent (overwrite). If `replace_thumb` is `Some(old)` and
+/// differs from the new thumbprint, deletes the old thumbprint key
+/// after installing the new one so a rotated CA does not stay trusted.
+/// Persistent until the calling user's profile is deleted.
 ///
 /// Returns the cert's SHA-1 thumbprint (uppercase hex —
 /// `Cert:\…\Thumbprint`-compatible).
-pub fn install_root_ca(der: &CertDer) -> Result<String> {
+pub fn install_root_ca(der: &CertDer, replace_thumb: Option<&str>) -> Result<String> {
     // Parse the DER into a transient CERT_CONTEXT (no store
     // association) for `CertSerializeCertificateStoreElement`. The
     // [`CertDer`] invariant guarantees `der.as_bytes()` is already
@@ -278,6 +284,18 @@ pub fn install_root_ca(der: &CertDer) -> Result<String> {
     let sub = format!("{user_sid}\\{ROOT_CERTS_REL}\\{thumb}");
     reg_set_value(HKEY_USERS, &sub, "Blob", REG_BINARY, &blob)
         .with_context(|| format!("write HKU\\{sub}"))?;
+    if let Some(old) = replace_thumb
+        && !old.eq_ignore_ascii_case(&thumb)
+        && !old.is_empty()
+        && old.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let old_sub = format!("{user_sid}\\{ROOT_CERTS_REL}\\{old}");
+        let old_sub_w = wstr(&old_sub);
+        let r = unsafe { RegDeleteTreeW(HKEY_USERS, pcwstr(&old_sub_w)) };
+        if r.is_err() && r != ERROR_FILE_NOT_FOUND {
+            return Err(anyhow!("RegDeleteTreeW(HKU\\{old_sub}): {r:?}"));
+        }
+    }
     Ok(thumb)
 }
 

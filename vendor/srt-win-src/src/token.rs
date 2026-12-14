@@ -59,7 +59,7 @@ const SE_GROUP_INTEGRITY: u32 = 0x0000_0020;
 /// into owned byte buffers (each is a self-relative SID; cast
 /// `.as_ptr()` to `PSID` for Win32 calls). `SE_GROUP_LOGON_ID` is a
 /// 2-bit value (`0xC000_0000`); both bits are required, not `!= 0`.
-fn logon_sids_of(token: HANDLE) -> Result<Vec<Vec<u8>>> {
+fn logon_sids_of(token: HANDLE) -> Result<Vec<Vec<u32>>> {
     let buf = get_token_info(token, TokenGroups)?;
     unsafe {
         let tg = &*(buf.as_ptr() as *const TOKEN_GROUPS);
@@ -69,7 +69,13 @@ fn logon_sids_of(token: HANDLE) -> Result<Vec<Vec<u8>>> {
                 .filter(|g| g.Attributes & (SE_GROUP_LOGON_ID as u32) == SE_GROUP_LOGON_ID as u32)
                 .map(|g| {
                     let len = GetLengthSid(g.Sid) as usize;
-                    std::slice::from_raw_parts(g.Sid.0 as *const u8, len).to_vec()
+                    let mut dst = vec![0u32; len.div_ceil(4)];
+                    std::ptr::copy_nonoverlapping(
+                        g.Sid.0 as *const u8,
+                        dst.as_mut_ptr() as *mut u8,
+                        len,
+                    );
+                    dst
                 })
                 .collect(),
         )
@@ -210,7 +216,7 @@ fn set_default_dacl(tok: HANDLE, base: HANDLE) -> Result<()> {
         total += ACE_FIXED + unsafe { GetLengthSid(*s) } as usize;
     }
     total = (total + 3) & !3;
-    let mut buf = vec![0u8; total];
+    let mut buf = vec![0u32; total / 4];
     let acl = buf.as_mut_ptr() as *mut ACL;
     unsafe {
         InitializeAcl(acl, total as u32, ACL_REVISION).context("InitializeAcl(default DACL)")?;
@@ -233,19 +239,20 @@ fn set_default_dacl(tok: HANDLE, base: HANDLE) -> Result<()> {
     Ok(())
 }
 
-fn get_token_info(tok: HANDLE, cls: TOKEN_INFORMATION_CLASS) -> Result<Vec<u8>> {
+fn get_token_info(tok: HANDLE, cls: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>> {
     unsafe {
         let mut len = 0u32;
         let _ = GetTokenInformation(tok, cls, None, 0, &mut len);
         if len == 0 {
             return Err(anyhow!("GetTokenInformation({cls:?}) sizing returned 0"));
         }
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        let cap = (buf.len() * 8) as u32;
         GetTokenInformation(
             tok,
             cls,
             Some(buf.as_mut_ptr() as *mut c_void),
-            len,
+            cap,
             &mut len,
         )
         .with_context(|| format!("GetTokenInformation({cls:?})"))?;

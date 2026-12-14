@@ -360,6 +360,89 @@ describe('buildMaskedEnvVars', () => {
         'matched no verified JWT with maskable claims (maskClaims: ["sub"])',
       )
     })
+
+    // Partial-failure cases: the extract pattern matches several spans, some
+    // verify as JWTs and some do not. The verified spans get masked; the
+    // unverified ones must NOT slip through silently — they follow the same
+    // onExtractNoMatch policy as a no-match.
+
+    const partialJwtEntry = (onExtractNoMatch?: 'warn' | 'deny' | 'error') =>
+      ({
+        name: 'AUTH',
+        mode: 'mask',
+        extract: 'Bearer\\s+(\\S+)',
+        decode: 'jwt',
+        maskClaims: ['token'],
+        ...(onExtractNoMatch ? { onExtractNoMatch } : {}),
+      }) as const
+
+    const partialJwtEnv = (jwt: string) => ({
+      AUTH: `Bearer ${jwt} Bearer not-a-jwt`,
+    })
+
+    const makeJwt = () => {
+      const header = Buffer.from(JSON.stringify({ alg: 'HS256' })).toString(
+        'base64url',
+      )
+      const payload = Buffer.from(
+        JSON.stringify({ token: 'secret-claim' }),
+      ).toString('base64url')
+      return `${header}.${payload}.sig123`
+    }
+
+    test('partial JWT failure, default "warn": verified spans masked, unverified leak is loud', () => {
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      const reg = new SentinelRegistry()
+      const { setEnvVars, degradeToUnsetNames } = buildMaskedEnvVars(
+        [partialJwtEntry()],
+        ['api.example.com'],
+        reg,
+        partialJwtEnv(makeJwt()),
+      )
+      // The verified span is masked...
+      expect(setEnvVars['AUTH']).toBeDefined()
+      expect(setEnvVars['AUTH']).not.toContain('secret-claim')
+      // ...the span that failed verification passes through (documented
+      // fail-open under "warn") — but the leak is LOUD, not silent.
+      expect(setEnvVars['AUTH']).toContain('not-a-jwt')
+      expect(degradeToUnsetNames).toHaveLength(0)
+      expect(warnSpy).toHaveBeenCalledTimes(1)
+      const msg = warnSpy.mock.calls[0]![0] as string
+      expect(msg).toContain('AUTH')
+      expect(msg).toContain('did not verify as a JWT')
+      expect(msg).toContain('UNMASKED')
+      // The warning names the problem but never leaks the real secret.
+      expect(msg).not.toContain('secret-claim')
+      warnSpy.mockRestore()
+    })
+
+    test('partial JWT failure, "deny": the whole variable is unset (fail-closed)', () => {
+      const warnSpy = spyOn(console, 'warn').mockImplementation(() => {})
+      const reg = new SentinelRegistry()
+      const { setEnvVars, degradeToUnsetNames } = buildMaskedEnvVars(
+        [partialJwtEntry('deny')],
+        ['api.example.com'],
+        reg,
+        partialJwtEnv(makeJwt()),
+      )
+      expect(setEnvVars['AUTH']).toBeUndefined()
+      expect(degradeToUnsetNames).toEqual(['AUTH'])
+      // deny is a configured outcome, not a surprise — no warning.
+      expect(warnSpy).not.toHaveBeenCalled()
+      warnSpy.mockRestore()
+    })
+
+    test('partial JWT failure, "error": throws instead of shipping the value', () => {
+      const reg = new SentinelRegistry()
+      expect(() =>
+        buildMaskedEnvVars(
+          [partialJwtEntry('error')],
+          ['api.example.com'],
+          reg,
+          partialJwtEnv(makeJwt()),
+        ),
+      ).toThrow(/did not verify as a JWT/)
+    })
   })
 })
 

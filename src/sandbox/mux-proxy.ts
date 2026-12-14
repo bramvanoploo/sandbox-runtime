@@ -103,6 +103,7 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
     const upstream = backendSocketPath
       ? connect(backendSocketPath)
       : connect(backendTcpPort!, '127.0.0.1')
+    upstream.setNoDelay(true)
     let connected = false
     upstream.once('connect', () => {
       connected = true
@@ -126,12 +127,19 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
     })
     client.on('error', () => upstream.destroy())
     client.once('close', () => upstream.destroy())
-    upstream.once('close', () => client.destroy())
+    upstream.once('close', () => {
+      // Do not RST the client if we already wrote a 502 error response before
+      // connecting — let client.end() flush cleanly.
+      if (connected || !client.writableEnded) {
+        client.destroy()
+      }
+    })
     client.pipe(upstream)
     upstream.pipe(client)
   }
 
   const server = createServer(client => {
+    client.setNoDelay(true)
     openSockets.add(client)
     client.on('error', err =>
       logForDebugging(`mux: client socket error: ${err.message}`),

@@ -100,6 +100,17 @@ pub fn is_member_of(group_sid: &str, member_sid: &str) -> Result<bool> {
             None,
         )
     };
+    struct NetApiBuf(*mut u8);
+    impl Drop for NetApiBuf {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = NetApiBufferFree(Some(self.0 as *const c_void));
+                }
+            }
+        }
+    }
+    let _buf_guard = NetApiBuf(buf);
     if rc == NERR_GroupNotFound || rc == ERROR_NO_SUCH_ALIAS {
         return Ok(false);
     }
@@ -118,11 +129,6 @@ pub fn is_member_of(group_sid: &str, member_sid: &str) -> Result<bool> {
                 found = true;
                 break;
             }
-        }
-    }
-    if !buf.is_null() {
-        unsafe {
-            let _ = NetApiBufferFree(Some(buf as *const c_void));
         }
     }
     Ok(found)

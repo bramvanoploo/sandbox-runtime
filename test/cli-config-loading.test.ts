@@ -25,16 +25,20 @@ describe('loadConfigWithStatus', () => {
     expect(result.status).toBe('missing')
   })
 
-  it('should report missing for empty file', () => {
+  it('should report invalid for empty file (fail closed)', () => {
     fs.writeFileSync(configPath, '')
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const result = loadConfigWithStatus(configPath)
-    expect(result.status).toBe('missing')
+    expect(result.status).toBe('invalid')
+    consoleSpy.mockRestore()
   })
 
-  it('should report missing for whitespace-only file', () => {
+  it('should report invalid for whitespace-only file (fail closed)', () => {
     fs.writeFileSync(configPath, '   \n\t  ')
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     const result = loadConfigWithStatus(configPath)
-    expect(result.status).toBe('missing')
+    expect(result.status).toBe('invalid')
+    consoleSpy.mockRestore()
   })
 
   it('should report invalid and log error for invalid JSON', () => {

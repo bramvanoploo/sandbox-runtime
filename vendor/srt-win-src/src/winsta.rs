@@ -254,13 +254,14 @@ pub fn grant_sandbox_on_winsta(sb_sid: &str) -> Result<()> {
             if needed == 0 {
                 return Err(anyhow!("GetUserObjectSecurity sizing returned 0"));
             }
-            let mut sd = vec![0u8; needed as usize];
+            let mut sd = vec![0u32; (needed as usize).div_ceil(4)];
+            let cap = (sd.len() * 4) as u32;
             unsafe {
                 GetUserObjectSecurity(
                     h,
                     &si.0,
                     Some(PSECURITY_DESCRIPTOR(sd.as_mut_ptr() as *mut c_void)),
-                    needed,
+                    cap,
                     &mut needed,
                 )
                 .context("GetUserObjectSecurity(DACL)")?;
@@ -294,13 +295,14 @@ pub fn grant_sandbox_on_session_bno(sb_sid: &str) -> Result<()> {
             if needed == 0 {
                 return Err(anyhow!("NtQuerySecurityObject sizing returned 0"));
             }
-            let mut sd = vec![0u8; needed as usize];
+            let mut sd = vec![0u32; (needed as usize).div_ceil(4)];
+            let cap = (sd.len() * 4) as u32;
             unsafe {
                 NtQuerySecurityObject(
                     bno.raw(),
                     si,
                     Some(PSECURITY_DESCRIPTOR(sd.as_mut_ptr() as *mut c_void)),
-                    needed,
+                    cap,
                     &mut needed,
                 )
             }
@@ -383,7 +385,7 @@ fn recompose_dacl(
     what: &str,
     target_sid: &[u8],
     mask: u32,
-    read: impl FnOnce() -> Result<Vec<u8>>,
+    read: impl FnOnce() -> Result<Vec<u32>>,
     write: impl FnOnce(PSECURITY_DESCRIPTOR) -> Result<()>,
 ) -> Result<()> {
     // 1) Read the current SD (self-relative).
@@ -410,9 +412,31 @@ fn recompose_dacl(
 
     // 2) Walk `old`: keep ACEs whose SID isn't `target_sid`
     //    (INHERITED ACEs are kept too). `sd_buf` backs the kept ACE
-    //    pointers until step 4's write.
-    let kept = filter_aces(old, |_, body| !ace_sid_is(body, target_sid))
-        .with_context(|| format!("filter_aces({what})"))?;
+    //    pointers until step 4's write. Short-circuit if `old` already
+    //    carries a single exact `(A;;mask;;;<target_sid>)` ACE so
+    //    concurrent brokers avoid redundant DACL rewrites.
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    let mut target_count = 0usize;
+    let mut target_exact = false;
+    let kept = filter_aces(old, |hdr, body| {
+        if ace_sid_is(body, target_sid) {
+            target_count += 1;
+            if hdr.AceType == ACCESS_ALLOWED_ACE_TYPE
+                && hdr.AceFlags == 0
+                && body.len() >= 8
+                && u32::from_le_bytes([body[4], body[5], body[6], body[7]]) == mask
+            {
+                target_exact = true;
+            }
+            false
+        } else {
+            true
+        }
+    })
+    .with_context(|| format!("filter_aces({what})"))?;
+    if target_count == 1 && target_exact {
+        return Ok(());
+    }
 
     // 3) New ACL = kept ACEs + one ALLOW for `target_sid`. Kept ACEs
     //    first (preserves the original ACE order — DENYs, if any,
@@ -481,21 +505,19 @@ fn object_name(h: HANDLE) -> Result<String> {
     if needed == 0 {
         return Err(anyhow!("GetUserObjectInformationW sizing returned 0"));
     }
-    let mut buf = vec![0u8; needed as usize];
+    let mut wide = vec![0u16; (needed as usize).div_ceil(2)];
+    let mut out_bytes = (wide.len() * 2) as u32;
     unsafe {
         GetUserObjectInformationW(
             h,
             UOI_NAME,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            needed,
-            Some(&mut needed),
+            Some(wide.as_mut_ptr() as *mut c_void),
+            out_bytes,
+            Some(&mut out_bytes),
         )
         .context("GetUserObjectInformationW(UOI_NAME)")?;
     }
-    // SAFETY: `buf` is `needed` bytes, even-length (UTF-16);
-    // reinterpret as u16.
-    let wide =
-        unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u16, (needed as usize) / 2) };
-    let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    let len = ((out_bytes as usize) / 2).min(wide.len());
+    let end = wide[..len].iter().position(|&c| c == 0).unwrap_or(len);
     Ok(String::from_utf16_lossy(&wide[..end]))
 }

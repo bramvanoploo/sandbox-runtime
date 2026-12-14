@@ -19,6 +19,9 @@ import { logForDebugging } from '../utils/debug.js'
 import { getPlatform, getWslVersion } from '../utils/platform.js'
 import * as fs from 'fs'
 import { randomBytes, X509Certificate } from 'node:crypto'
+import { lookup as dnsLookup } from 'node:dns'
+import type { LookupFunction } from 'node:net'
+import { SandboxRuntimeConfigSchema } from './sandbox-config.js'
 import type {
   CredentialsConfig,
   SandboxRuntimeConfig,
@@ -88,6 +91,7 @@ import type { ChildProcess } from 'node:child_process'
 import type { ResolvedParentProxy } from './parent-proxy.js'
 import { EOL } from 'node:os'
 import { dirname } from 'node:path'
+import { whichSync } from '../utils/which.js'
 
 interface HostNetworkManagerContext {
   httpProxyPort: number
@@ -96,8 +100,13 @@ interface HostNetworkManagerContext {
 }
 
 const cleanupHandlers = new Map<() => Promise<void>, () => Promise<void>>()
+let exitListenerRegistered = false
+let sigintListenerRegistered = false
+let sigtermListenerRegistered = false
 
 function cleanupManagers(signal?: NodeJS.Signals): void {
+  if (signal === 'SIGINT') sigintListenerRegistered = false
+  if (signal === 'SIGTERM') sigtermListenerRegistered = false
   const pending = runCleanupHandlers([...cleanupHandlers.keys()])
   if (signal) {
     void Promise.allSettled(pending).then(() => {
@@ -109,6 +118,7 @@ function cleanupManagers(signal?: NodeJS.Signals): void {
 }
 
 function cleanupManagersOnExit(): void {
+  exitListenerRegistered = false
   // Exit handlers cannot await initialization before releasing resources.
   void runCleanupHandlers([...cleanupHandlers.values()])
 }
@@ -127,10 +137,17 @@ function registerCleanup(
   cleanup: () => Promise<void>,
   cleanupOnExit: () => Promise<void>,
 ): void {
-  if (cleanupHandlers.size === 0) {
+  if (!exitListenerRegistered) {
     process.once('exit', cleanupManagersOnExit)
+    exitListenerRegistered = true
+  }
+  if (!sigintListenerRegistered) {
     process.once('SIGINT', cleanupManagers)
+    sigintListenerRegistered = true
+  }
+  if (!sigtermListenerRegistered) {
     process.once('SIGTERM', cleanupManagers)
+    sigtermListenerRegistered = true
   }
   cleanupHandlers.set(cleanup, cleanupOnExit)
 }
@@ -138,9 +155,18 @@ function registerCleanup(
 function unregisterCleanup(cleanup: () => Promise<void>): void {
   cleanupHandlers.delete(cleanup)
   if (cleanupHandlers.size === 0) {
-    process.removeListener('exit', cleanupManagersOnExit)
-    process.removeListener('SIGINT', cleanupManagers)
-    process.removeListener('SIGTERM', cleanupManagers)
+    if (exitListenerRegistered) {
+      process.removeListener('exit', cleanupManagersOnExit)
+      exitListenerRegistered = false
+    }
+    if (sigintListenerRegistered) {
+      process.removeListener('SIGINT', cleanupManagers)
+      sigintListenerRegistered = false
+    }
+    if (sigtermListenerRegistered) {
+      process.removeListener('SIGTERM', cleanupManagers)
+      sigtermListenerRegistered = false
+    }
   }
 }
 
@@ -214,7 +240,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
   let linuxMonitor: LinuxViolationMonitor | undefined
   let parentProxy: ResolvedParentProxy | undefined
   let mitmCA: MitmCA | undefined
-  const macosSessionSuffix = `_${Math.random().toString(36).slice(2, 11)}_SBX`
+  const macosSessionSuffix = `_${randomBytes(6).toString('hex')}_SBX`
   // Per-session proxy auth token. Generated at proxy start, exported only into
   // the sandbox child env, checked on every CONNECT/request — so a host process
   // dialing 127.0.0.1:<proxyPort> can't reach the filter callback.
@@ -260,10 +286,10 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     port: number,
     host: string,
     sandboxAskCallback?: SandboxAskCallback,
-  ): Promise<boolean> {
+  ): Promise<{ allowed: boolean; reason?: 'port' }> {
     if (!config) {
       logForDebugging('No config available, denying network request')
-      return false
+      return { allowed: false }
     }
 
     // Reject hosts containing control characters before pattern matching.
@@ -279,7 +305,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           level: 'error',
         },
       )
-      return false
+      return { allowed: false }
     }
 
     // Canonicalize so string comparisons match what getaddrinfo() will dial.
@@ -287,11 +313,28 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     // or `127.1` slips past a denylist entry for the dotted-decimal form.
     const canonicalHost = canonicalizeHost(host) ?? host
 
+    // Port gate: checked before the domain rules and the ask callback, so
+    // a port rule can only subtract access — it never opens a host the
+    // domain rules would block. `allowedPorts` (when set) is a hard cap
+    // and `deniedPorts` is ignored; an empty allowedPorts blocks all ports
+    // (same convention as an empty allowedDomains). Session-level config
+    // only: per-call customConfig.network does not reach this gate.
+    // `reason: 'port'` lets the HTTP leg's 403 point at the port policy
+    // instead of the domain allowlist.
+    const allowedPorts = config.network.allowedPorts
+    const portDenied = allowedPorts
+      ? !allowedPorts.includes(port)
+      : (config.network.deniedPorts ?? []).includes(port)
+    if (portDenied) {
+      logForDebugging(`Denied by port rule: ${host}:${port}`)
+      return { allowed: false, reason: 'port' }
+    }
+
     // Check denied domains first
     for (const deniedDomain of config.network.deniedDomains) {
       if (matchesDomainPattern(canonicalHost, deniedDomain)) {
         logForDebugging(`Denied by config rule: ${host}:${port}`)
-        return false
+        return { allowed: false }
       }
     }
 
@@ -299,7 +342,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     for (const allowedDomain of config.network.allowedDomains) {
       if (matchesDomainPattern(canonicalHost, allowedDomain)) {
         logForDebugging(`Allowed by config rule: ${host}:${port}`)
-        return true
+        return { allowed: true }
       }
     }
 
@@ -307,7 +350,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     // allowlist deterministic enforcement: never fall through to the callback.
     if (!sandboxAskCallback || config.network.strictAllowlist) {
       logForDebugging(`No matching config rule, denying: ${host}:${port}`)
-      return false
+      return { allowed: false }
     }
 
     logForDebugging(
@@ -318,18 +361,31 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         host: canonicalHost,
         port,
       })
-      if (userAllowed) {
-        logForDebugging(`User allowed: ${host}:${port}`)
-        return true
-      } else {
-        logForDebugging(`User denied: ${host}:${port}`)
-        return false
-      }
+      logForDebugging(
+        userAllowed
+          ? `User allowed: ${host}:${port}`
+          : `User denied: ${host}:${port}`,
+      )
+      return { allowed: userAllowed }
     } catch (error) {
       logForDebugging(`Error in permission callback: ${error}`, {
         level: 'error',
       })
-      return false
+      return { allowed: false }
+    }
+  }
+
+  /**
+   * Which proxy legs are external (not the local mux): the auth token must
+   * not be embedded in env URLs aimed at an external endpoint.
+   */
+  function externalProxyLegs(): {
+    httpProxyExternal: boolean
+    socksProxyExternal: boolean
+  } {
+    return {
+      httpProxyExternal: config?.network?.httpProxyPort !== undefined,
+      socksProxyExternal: config?.network?.socksProxyPort !== undefined,
     }
   }
 
@@ -349,12 +405,75 @@ function createManager(legacySingleton: boolean): ISandboxManager {
    * returned closure does not log header values; the registry holds the only
    * copy of the real value.
    */
+  /**
+   * Custom DNS lookup for direct proxy dials that checks every resolved IP
+   * against `config.network.deniedDomains`, blocking DNS rebinding / SSRF to
+   * denylisted IPs (e.g. 169.254.169.254, 127.0.0.1).
+   */
+  const safeDnsLookup: LookupFunction = (hostname, options, callback) => {
+    const denied = config?.network.deniedDomains
+    if (!denied || denied.length === 0) {
+      dnsLookup(hostname, options, callback as never)
+      return
+    }
+    const isIpDenied = (addr: string): boolean => {
+      const canon = canonicalizeHost(addr) ?? addr
+      return denied.some(p => matchesDomainPattern(canon, p))
+    }
+    dnsLookup(hostname, options, ((
+      err: NodeJS.ErrnoException | null,
+      address: string | Array<{ address: string; family: number }>,
+      family?: number,
+    ) => {
+      if (err) {
+        ;(callback as (e: NodeJS.ErrnoException | null) => void)(err)
+        return
+      }
+      if (Array.isArray(address)) {
+        const filtered = address.filter(entry => !isIpDenied(entry.address))
+        if (filtered.length === 0) {
+          const blocked = Object.assign(
+            new Error(
+              `Resolved IP(s) for ${hostname} blocked by deniedDomains`,
+            ),
+            { code: 'EACCES' },
+          )
+          ;(callback as (e: NodeJS.ErrnoException | null) => void)(blocked)
+          return
+        }
+        ;(
+          callback as (
+            e: null,
+            addrs: Array<{ address: string; family: number }>,
+          ) => void
+        )(null, filtered)
+        return
+      }
+      if (isIpDenied(address)) {
+        const blocked = Object.assign(
+          new Error(
+            `Resolved IP ${address} for ${hostname} blocked by deniedDomains`,
+          ),
+          { code: 'EACCES' },
+        )
+        ;(callback as (e: NodeJS.ErrnoException | null) => void)(blocked)
+        return
+      }
+      ;(callback as (e: null, addr: string, fam: number) => void)(
+        null,
+        address,
+        family ?? 4,
+      )
+    }) as never)
+  }
+
   function buildCredentialInjector(): MutateForwardedHeaders | undefined {
-    if (!config?.credentials) return undefined
+    if (!config?.credentials && sentinelRegistry.size === 0) return undefined
     return (headers, destHost) => {
+      const canonical = canonicalizeHost(destHost) ?? destHost
       sentinelRegistry.substituteInHeaders(
         headers,
-        destHost,
+        canonical,
         matchesDomainPattern,
       )
     }
@@ -442,16 +561,20 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           : undefined,
       getParentProxy: () => parentProxy,
       proxyAuthToken,
+      lookup: safeDnsLookup,
     })
 
     socksProxyServer = createSocksProxyServer({
-      filter: (port: number, host: string) =>
-        filterNetworkRequest(port, host, sandboxAskCallback),
+      // SOCKS denials are protocol-level (reply code), so the reason is
+      // not surfaced per-leg — just the boolean verdict.
+      filter: async (port: number, host: string) =>
+        (await filterNetworkRequest(port, host, sandboxAskCallback)).allowed,
       getParentProxy: () => parentProxy,
       proxyAuthToken: config?.network.allowUnauthenticatedSocksProxy
         ? undefined
         : proxyAuthToken,
       isBlocked: () => Boolean(config?.network.filterRequest),
+      lookup: safeDnsLookup,
     })
 
     muxProxyServer = createMuxProxyServer({
@@ -513,9 +636,15 @@ function createManager(legacySingleton: boolean): ISandboxManager {
 
     initializationPromise = (async () => {
       try {
-        config = runtimeConfig
+        // Validate the entire config at the trust boundary and deep-clone it
+        // (pulling out filterRequest because structuredClone cannot clone
+        // functions) so caller mutations cannot alter live sandbox state.
+        const parsed = SandboxRuntimeConfigSchema.parse(runtimeConfig)
+        const { filterRequest, ...restNetwork } = parsed.network
+        config = structuredClone({ ...parsed, network: restNetwork })
+        config.network.filterRequest = filterRequest
 
-        parentProxy = resolveParentProxy(runtimeConfig.network.parentProxy)
+        parentProxy = resolveParentProxy(config.network.parentProxy)
         if (parentProxy) {
           logForDebugging(
             `Parent proxy configured: http=${redactUrl(parentProxy.httpUrl)} ` +
@@ -523,16 +652,13 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           )
         }
 
-        if (
-          runtimeConfig.network.tlsTerminate &&
-          runtimeConfig.network.mitmProxy
-        ) {
+        if (config.network.tlsTerminate && config.network.mitmProxy) {
           throw new Error(
             'network.tlsTerminate and network.mitmProxy are mutually exclusive',
           )
         }
-        mitmCA = runtimeConfig.network.tlsTerminate
-          ? createMitmCA(runtimeConfig.network.tlsTerminate)
+        mitmCA = config.network.tlsTerminate
+          ? createMitmCA(config.network.tlsTerminate)
           : undefined
 
         const deps = checkDependencies()
@@ -556,10 +682,21 @@ function createManager(legacySingleton: boolean): ISandboxManager {
             {
               allowWritePaths: [
                 ...getDefaultWritePaths(),
-                ...config.filesystem.allowWrite,
+                ...stripLinuxWriteGlobs(config.filesystem.allowWrite),
               ],
-              denyWritePaths: config.filesystem.denyWrite,
+              denyWritePaths: stripLinuxWriteGlobs(config.filesystem.denyWrite),
               ignoreViolations: config.ignoreViolations,
+              getPolicy: () => ({
+                allowWritePaths: [
+                  ...getDefaultWritePaths(),
+                  ...stripLinuxWriteGlobs(config?.filesystem.allowWrite ?? []),
+                ],
+                denyWritePaths: stripLinuxWriteGlobs(
+                  config?.filesystem.denyWrite ?? [],
+                ),
+                ignoreViolations: config?.ignoreViolations,
+                disabled: config?.filesystem.disabled,
+              }),
             },
           )
           await linuxMonitor.ready
@@ -624,6 +761,17 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           }
           const sb = u.sid
           windowsFsSbUserSid = sb
+          const anyApplied =
+            acc.grantRead.length > 0 ||
+            acc.grantWrite.length > 0 ||
+            acc.denyRead.length > 0 ||
+            acc.denyWrite.length > 0
+          // Record the target set BEFORE mutating ACLs so if grantWindowsAcl
+          // succeeds and stampWindowsAcl throws, resetSession() still revokes
+          // the partial ALLOW grants instead of stranding them on disk.
+          if (anyApplied) {
+            windowsFsStampedSet = acc
+          }
           if (acc.grantRead.length > 0 || acc.grantWrite.length > 0) {
             grantWindowsAcl({
               sandboxUserSid: sb,
@@ -640,13 +788,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
               srtWin,
             })
           }
-          const anyApplied =
-            acc.grantRead.length > 0 ||
-            acc.grantWrite.length > 0 ||
-            acc.denyRead.length > 0 ||
-            acc.denyWrite.length > 0
           if (anyApplied) {
-            windowsFsStampedSet = acc
             logForDebugging(
               `[Sandbox Windows] fs applied: ` +
                 `${acc.grantWrite.length} grantWrite, ` +
@@ -664,15 +806,20 @@ function createManager(legacySingleton: boolean): ISandboxManager {
               DEFAULT_WINDOWS_PROXY_PORT_RANGE)
             : undefined
 
-        proxyAuthToken =
-          config.network.httpProxyPort !== undefined
-            ? undefined
-            : randomBytes(16).toString('hex')
-
-        const needLocalProxy =
+        // Any local proxy leg needs a token, even when the other leg is an
+        // external proxy: e.g. external HTTP + local SOCKS still runs a mux
+        // SOCKS server, which must be authenticated (the config's
+        // allowUnauthenticatedSocksProxy opt-in is the only way to leave it
+        // open). The token is only embedded in env URLs for local legs —
+        // generateProxyEnvVars takes httpProxyExternal/socksProxyExternal so
+        // it never reaches an external proxy endpoint.
+        const anyProxyLegLocal =
           config.network.httpProxyPort === undefined ||
           config.network.socksProxyPort === undefined
-        const muxPort = needLocalProxy
+        proxyAuthToken = anyProxyLegLocal
+          ? randomBytes(16).toString('hex')
+          : undefined
+        const muxPort = anyProxyLegLocal
           ? await startMuxProxyServer(sandboxAskCallback, portRange)
           : undefined
         const httpProxyPort = config.network.httpProxyPort ?? muxPort!
@@ -706,14 +853,14 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         initialized = true
         logForDebugging('Network infrastructure initialized')
       } catch (error) {
-        config = undefined
-        initializationPromise = undefined
-        managerContext = undefined
+        // Await full teardown BEFORE clearing initializationPromise so a
+        // concurrent initialize() cannot start and get wiped by stale resetSession().
         await resetSession().catch(e => {
           logForDebugging(`Cleanup failed in initializationPromise ${e}`, {
             level: 'error',
           })
         })
+        initializationPromise = undefined
         throw error
       }
     })()
@@ -862,9 +1009,9 @@ function createManager(legacySingleton: boolean): ISandboxManager {
    */
   function unionDenyReadPaths(
     denyRead: readonly string[],
-    credentialRestrictions: CredentialRestrictionConfig,
+    credentialDenyReadPaths: readonly string[],
   ): string[] {
-    return [...new Set([...denyRead, ...credentialRestrictions.denyReadPaths])]
+    return [...new Set([...denyRead, ...credentialDenyReadPaths])]
   }
 
   function expandLinuxReadPaths(paths: readonly string[]): string[] {
@@ -897,16 +1044,13 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       return { denyOnly: [], allowWithinDeny: [] }
     }
 
-    const rawDenyRead = unionDenyReadPaths(config.filesystem.denyRead, {
-      denyReadPaths: getCredentialDenyReadPaths(
+    const rawDenyRead = unionDenyReadPaths(
+      config.filesystem.denyRead,
+      getCredentialDenyReadPaths(
         config.credentials,
         getPlatform() === 'windows',
       ),
-      unsetEnvVars: [],
-      setEnvVars: {},
-      maskedFileBinds: [],
-      maskedFileStoreDir: undefined,
-    })
+    )
 
     return {
       denyOnly: expandLinuxReadPaths(rawDenyRead),
@@ -1004,9 +1148,13 @@ function createManager(legacySingleton: boolean): ISandboxManager {
   }
 
   function setEq(a: readonly string[], b: readonly string[]): boolean {
-    if (a.length !== b.length) return false
-    const s = new Set(a)
-    return b.every(x => s.has(x))
+    const sa = new Set(a)
+    const sb = new Set(b)
+    if (sa.size !== sb.size) return false
+    for (const x of sb) {
+      if (!sa.has(x)) return false
+    }
+    return true
   }
 
   function sameRawWindowsFsInputs(
@@ -1138,6 +1286,11 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     abortSignal?: AbortSignal,
   ): Promise<string> {
     abortSignal?.throwIfAborted()
+    if (!initialized && !initializationPromise && !customConfig) {
+      throw new Error(
+        'Sandbox network proxy is not initialized. Initialize the sandbox before running commands.',
+      )
+    }
     const platform = getPlatform()
 
     // filesystem.disabled bypasses ALL filesystem rule generation. Both
@@ -1160,10 +1313,16 @@ function createManager(legacySingleton: boolean): ISandboxManager {
 
     // Credential env handling is independent of filesystem policy: unsetEnvVars /
     // setEnvVars must be applied even when fsDisabled (the credential file
-    // deny-reads are dropped, but env scrubbing still happens).
+    // deny-reads are dropped, but env scrubbing still happens). Only use
+    // customConfig.network.allowedDomains for credential injectHosts when
+    // customConfig also overrides credentials, so a per-call network override
+    // cannot mutate injectHosts on existing session sentinels.
     const credentialRestrictions = getCredentialRestrictions(
       customConfig?.credentials ?? config?.credentials,
-      customConfig?.network?.allowedDomains ?? config?.network?.allowedDomains,
+      customConfig?.credentials
+        ? (customConfig.network?.allowedDomains ??
+            config?.network?.allowedDomains)
+        : config?.network?.allowedDomains,
     )
 
     // Get configs - use custom if provided, otherwise fall back to main config
@@ -1192,7 +1351,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
 
       const rawDenyRead = unionDenyReadPaths(
         customConfig?.filesystem?.denyRead ?? config?.filesystem.denyRead ?? [],
-        credentialRestrictions,
+        credentialRestrictions.denyReadPaths,
       )
       const expandedDenyRead = expandLinuxReadPaths(rawDenyRead)
       const expandedAllowRead = expandLinuxReadPaths(
@@ -1223,6 +1382,10 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     const hasNetworkConfig =
       customConfig?.network?.allowedDomains !== undefined ||
       config?.network?.allowedDomains !== undefined
+
+    // Which proxy legs are external (not the local mux): the auth token must
+    // not be embedded in env URLs aimed at an external endpoint.
+    const { httpProxyExternal, socksProxyExternal } = externalProxyLegs()
 
     // Network RESTRICTION is needed whenever network config is specified
     // This includes empty allowedDomains which means "block all network"
@@ -1260,6 +1423,8 @@ function createManager(legacySingleton: boolean): ISandboxManager {
           httpProxyPort: needsNetworkProxy ? getProxyPort() : undefined,
           socksProxyPort: needsNetworkProxy ? getSocksProxyPort() : undefined,
           proxyAuthToken: needsNetworkProxy ? proxyAuthToken : undefined,
+          httpProxyExternal,
+          socksProxyExternal,
           caCertPath: mitmCA?.trustBundlePath,
           readConfig,
           writeConfig,
@@ -1299,6 +1464,8 @@ function createManager(legacySingleton: boolean): ISandboxManager {
             ? managerContext?.socksProxyPort
             : undefined,
           proxyAuthToken: needsNetworkProxy ? proxyAuthToken : undefined,
+          httpProxyExternal,
+          socksProxyExternal,
           caCertPath: mitmCA?.trustBundlePath,
           readConfig,
           writeConfig,
@@ -1369,6 +1536,9 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       const hasNetworkConfig =
         customConfig?.network?.allowedDomains !== undefined ||
         config?.network?.allowedDomains !== undefined
+      // Which proxy legs are external (not the local mux): the auth token
+      // must not be embedded in env URLs aimed at an external endpoint.
+      const { httpProxyExternal, socksProxyExternal } = externalProxyLegs()
       if (hasNetworkConfig) {
         if (!(await waitForNetworkInitialization()) || !managerContext) {
           throw new Error(
@@ -1378,8 +1548,10 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       }
       const credentialRestrictions = getCredentialRestrictions(
         customConfig?.credentials ?? config?.credentials,
-        customConfig?.network?.allowedDomains ??
-          config?.network?.allowedDomains,
+        customConfig?.credentials
+          ? (customConfig.network?.allowedDomains ??
+              config?.network?.allowedDomains)
+          : config?.network?.allowedDomains,
       )
       // Per-exec FILE denies (customConfig only — the session-level
       // config's denies were already stamped at initialize()).
@@ -1444,6 +1616,8 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         httpProxyPort: hasNetworkConfig ? getProxyPort() : undefined,
         socksProxyPort: hasNetworkConfig ? getSocksProxyPort() : undefined,
         proxyAuthToken: hasNetworkConfig ? proxyAuthToken : undefined,
+        httpProxyExternal,
+        socksProxyExternal,
         // mode:'deny' env vars are structurally absent (fresh
         // srt-sandbox profile env). mode:'mask' sentinels are
         // passed via the --env overlay so the sandboxed child sees
@@ -1478,7 +1652,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
       customConfig,
       abortSignal,
     )
-    const shell = binShell ?? '/bin/bash'
+    const shell = binShell ?? whichSync('bash') ?? '/bin/sh'
     return { argv: [shell, '-c', wrapped], env: process.env }
   }
 
@@ -1501,7 +1675,9 @@ function createManager(legacySingleton: boolean): ISandboxManager {
    * including Windows. This is what lets a host enable/deny domains
    * for already-running sandboxed children. `network.parentProxy`
    * changes are live too: the proxies re-read the re-resolved parent
-   * per request through a getter.
+   * per request through a getter. Changing
+   * `network.httpProxyPort`/`socksProxyPort` throws: topology is fixed
+   * at initialize() — call reset() + initialize() to change it.
    *
    * On macOS/Linux, new commands pick up filesystem changes when
    * their seatbelt profile / bwrap argv is generated. Already-running
@@ -1513,6 +1689,22 @@ function createManager(legacySingleton: boolean): ISandboxManager {
    * @param newConfig - The new configuration to use
    */
   function updateConfig(newConfig: SandboxRuntimeConfig): void {
+    if (
+      config &&
+      (newConfig.network.httpProxyPort !== config.network.httpProxyPort ||
+        newConfig.network.socksProxyPort !== config.network.socksProxyPort)
+    ) {
+      // Proxy topology is fixed at initialize(): env URLs and the
+      // external-leg flags come from the initialize-time managerContext,
+      // so a port change here would half-apply — the stale port paired
+      // with a flipped external flag can embed the auth token in a URL
+      // aimed at an external proxy (or 407 every client on the local mux).
+      throw new Error(
+        'updateConfig: network.httpProxyPort/socksProxyPort cannot change ' +
+          'after initialize() — call reset() then initialize() to apply a ' +
+          'new proxy topology.',
+      )
+    }
     if (
       getPlatform() === 'windows' &&
       config &&
@@ -1526,43 +1718,67 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         { level: 'warn' },
       )
     }
-    // Deep clone the config to avoid mutations. structuredClone cannot clone
-    // functions, so pull filterRequest out, clone the rest, and put it back —
-    // a function reference is immutable in the sense that matters here.
-    const { filterRequest, ...rest } = newConfig.network
-    config = structuredClone({ ...newConfig, network: rest })
+    if (mitmCA && newConfig.network.mitmProxy) {
+      throw new Error(
+        'updateConfig: network.mitmProxy cannot be enabled while tlsTerminate is active',
+      )
+    }
+    // Validate the full config at the trust boundary and deep-clone it.
+    // structuredClone cannot clone functions, so pull filterRequest out after
+    // parsing, clone the rest, and put it back.
+    const parsed = SandboxRuntimeConfigSchema.parse(newConfig)
+    const { filterRequest, ...restNetwork } = parsed.network
+    config = structuredClone({ ...parsed, network: restNetwork })
     config.network.filterRequest = filterRequest
-    // Prune removed/downgraded credentials so revoked sentinels cannot
-    // continue substituting on egress after updateConfig().
-    if (!newConfig.credentials) {
+    // Prune removed/downgraded credentials and update injectHosts on surviving
+    // entries so narrowing injectHosts takes effect immediately on live proxies.
+    if (!config.credentials) {
       sentinelRegistry.clear()
     } else {
-      const envNames = new Set(
-        (newConfig.credentials.envVars ?? [])
-          .filter(v => v.mode === 'mask')
-          .map(v => v.name),
-      )
-      const filePaths = new Set(
-        (newConfig.credentials.files ?? [])
-          .filter(f => f.mode === 'mask')
-          .map(f => normalizePathForSandbox(f.path)),
-      )
-      sentinelRegistry.prune(entryName => {
+      const envInjectByName = new Map<string, readonly string[]>()
+      for (const v of config.credentials.envVars ?? []) {
+        if (v.mode === 'mask') {
+          envInjectByName.set(
+            v.name,
+            v.injectHosts ?? config.network.allowedDomains,
+          )
+        }
+      }
+      const fileInjectByPath = new Map<string, readonly string[]>()
+      for (const f of config.credentials.files ?? []) {
+        if (f.mode === 'mask') {
+          fileInjectByPath.set(
+            normalizePathForSandbox(f.path),
+            f.injectHosts ?? config.network.allowedDomains,
+          )
+        }
+      }
+      const stripCaptureSuffix = (s: string): string =>
+        s.replace(/#(?:jwt\d+\.[^#]+|\d+)$/, '')
+      const resolveInjectHosts = (
+        entryName: string,
+      ): readonly string[] | undefined => {
         if (entryName.startsWith('env:')) {
-          const base = entryName.slice(4).split('#')[0]!
-          return envNames.has(base)
+          const rest = entryName.slice(4)
+          const hashIdx = rest.indexOf('#')
+          const base = hashIdx === -1 ? rest : rest.slice(0, hashIdx)
+          return envInjectByName.get(base)
         }
         if (entryName.startsWith('file:')) {
-          const base = entryName.slice(5).split('#')[0]!
-          return filePaths.has(base)
+          const base = stripCaptureSuffix(entryName.slice(5))
+          return fileInjectByPath.get(base)
         }
-        return envNames.has(entryName)
-      })
+        return envInjectByName.get(entryName)
+      }
+      sentinelRegistry.prune(
+        entryName => resolveInjectHosts(entryName) !== undefined,
+      )
+      sentinelRegistry.updateInjectHosts(resolveInjectHosts)
     }
     // Re-resolve parent proxy so hot-reload picks up changes. The proxy
     // servers read `parentProxy` per request through a getter, so the new
     // value applies to running sessions immediately — no re-initialize.
-    parentProxy = resolveParentProxy(newConfig.network.parentProxy)
+    parentProxy = resolveParentProxy(config.network.parentProxy)
     logForDebugging('Sandbox configuration updated')
   }
 
@@ -1769,6 +1985,7 @@ function createManager(legacySingleton: boolean): ISandboxManager {
 
     if (managerContext?.linuxBridge) {
       const {
+        bridgeDir,
         httpSocketPath,
         socksSocketPath,
         httpBridgeProcess,
@@ -1780,25 +1997,36 @@ function createManager(legacySingleton: boolean): ISandboxManager {
         killBridgeProcess(socksBridgeProcess, 'SOCKS'),
       ])
 
-      if (httpSocketPath) {
+      if (bridgeDir) {
         try {
-          fs.rmSync(httpSocketPath, { force: true })
-          logForDebugging('Cleaned up HTTP socket')
+          fs.rmSync(bridgeDir, { recursive: true, force: true })
+          logForDebugging('Cleaned up Linux bridge directory')
         } catch (err) {
-          logForDebugging(`HTTP socket cleanup error: ${err}`, {
+          logForDebugging(`Linux bridge directory cleanup error: ${err}`, {
             level: 'error',
           })
         }
-      }
+      } else {
+        if (httpSocketPath) {
+          try {
+            fs.rmSync(httpSocketPath, { force: true })
+            logForDebugging('Cleaned up HTTP socket')
+          } catch (err) {
+            logForDebugging(`HTTP socket cleanup error: ${err}`, {
+              level: 'error',
+            })
+          }
+        }
 
-      if (socksSocketPath) {
-        try {
-          fs.rmSync(socksSocketPath, { force: true })
-          logForDebugging('Cleaned up SOCKS socket')
-        } catch (err) {
-          logForDebugging(`SOCKS socket cleanup error: ${err}`, {
-            level: 'error',
-          })
+        if (socksSocketPath) {
+          try {
+            fs.rmSync(socksSocketPath, { force: true })
+            logForDebugging('Cleaned up SOCKS socket')
+          } catch (err) {
+            logForDebugging(`SOCKS socket cleanup error: ${err}`, {
+              level: 'error',
+            })
+          }
         }
       }
     }
@@ -1833,6 +2061,8 @@ function createManager(legacySingleton: boolean): ISandboxManager {
     await Promise.all(closePromises)
 
     // Clear references
+    config = undefined
+    sandboxViolationStore.clear()
     muxProxyServer = undefined
     httpProxyServer = undefined
     proxyAuthToken = undefined

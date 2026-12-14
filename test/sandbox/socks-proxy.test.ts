@@ -171,7 +171,7 @@ describe('socks-proxy', () => {
     }
   })
 
-  test('enforces proxyAuthToken (rejects bad password, accepts srt + token)', async () => {
+  test('enforces proxyAuthToken (rejects bad password and wrong username, accepts srt + token)', async () => {
     const echo = createNetServer(s => s.pipe(s))
     await new Promise<void>(r => echo.listen(0, '127.0.0.1', () => r()))
     const echoPort = (echo.address() as AddressInfo).port
@@ -186,6 +186,16 @@ describe('socks-proxy', () => {
         socks5Connect(proxy.port, '127.0.0.1', echoPort, {
           user: 'srt',
           pass: 'wrong-token',
+        }),
+      ).rejects.toThrow(/auth failed/i)
+
+      // Correct password under a different username is still rejected — the
+      // credential shape matches the HTTP proxy's (user "srt" is part of it).
+      // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+      await expect(
+        socks5Connect(proxy.port, '127.0.0.1', echoPort, {
+          user: 'admin',
+          pass: 'secret-token',
         }),
       ).rejects.toThrow(/auth failed/i)
 

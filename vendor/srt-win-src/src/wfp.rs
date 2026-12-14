@@ -53,12 +53,14 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_ACTION_TYPE, FWP_BYTE_ARRAY16, FWP_BYTE_ARRAY16_TYPE,
     FWP_BYTE_BLOB, FWP_CONDITION_VALUE0, FWP_CONDITION_VALUE0_0, FWP_FILTER_ENUM_OVERLAPPING,
     FWP_MATCH_EQUAL, FWP_MATCH_RANGE, FWP_RANGE_TYPE, FWP_RANGE0, FWP_SECURITY_DESCRIPTOR_TYPE,
-    FWP_UINT16, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
-    FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS,
-    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
-    FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SUBLAYER_FLAG_PERSISTENT,
-    FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
+    FWP_UINT8, FWP_UINT16, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_VALUE0,
+    FWP_VALUE0_0, FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_USER_ID,
+    FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS, FWPM_CONDITION_IP_REMOTE_PORT,
+    FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER_ENUM_TEMPLATE0,
+    FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+    FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
     FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
     FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0,
     FwpmTransactionCommit0,
@@ -256,6 +258,21 @@ fn fwp_uint16(v: u16) -> FWP_VALUE0 {
     }
 }
 
+/// IANA IP protocol number for TCP (`IPPROTO_TCP`). Defined locally so we
+/// don't need the `Win32_Networking_WinSock` feature just for a constant.
+const IPPROTO_TCP: u8 = 6;
+
+fn cond_uint8(field_key: GUID, v: u8) -> FWPM_FILTER_CONDITION0 {
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: field_key,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: FWP_CONDITION_VALUE0 {
+            r#type: FWP_UINT8,
+            Anonymous: FWP_CONDITION_VALUE0_0 { uint8: v },
+        },
+    }
+}
+
 fn cond_port_range(field_key: GUID, range: &mut FWP_RANGE0) -> FWPM_FILTER_CONDITION0 {
     FWPM_FILTER_CONDITION0 {
         fieldKey: field_key,
@@ -310,8 +327,10 @@ impl FilterTag {
     }
 }
 
-/// Number of filters in the user-SID-keyed set (2 per layer × v4/v6).
-pub const FILTER_COUNT: usize = 4;
+/// Number of filters in the user-SID-keyed set:
+/// 2 per ALE_AUTH_CONNECT layer (permit-loopback-tcp + block-user) × v4/v6
+/// + 1 per ALE_AUTH_RECV_ACCEPT layer (block-inbound-user) × v4/v6 = 6.
+pub const FILTER_COUNT: usize = 6;
 
 // Filter weights — kept below 2^60 so they stay in WFP's
 // "manual weight" class (top 4 bits are auto-classifier). The
@@ -324,9 +343,17 @@ pub(crate) const W_BLOCK: u64 = 0x0F40_0000_0000_0000;
 
 // ────────────────────── filter enumeration ──────────────────────
 
-const ALE_LAYERS: [(GUID, &str); 2] = [
+const ALE_LAYERS: [(GUID, &str); 4] = [
     (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "ale_auth_connect_v4"),
     (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "ale_auth_connect_v6"),
+    (
+        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
+        "ale_auth_recv_accept_v4",
+    ),
+    (
+        FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        "ale_auth_recv_accept_v6",
+    ),
 ];
 
 /// Walk every filter at the two ALE connect layers under
@@ -584,7 +611,7 @@ pub fn install_filters(
             (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "v4"),
             (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "v6"),
         ] {
-            // PERMIT loopback ∩ port-range (no user condition).
+            // PERMIT TCP loopback ∩ port-range (no user condition).
             let addr_cond = if label == "v4" {
                 cond_v4_subnet(FWPM_CONDITION_IP_REMOTE_ADDRESS, &mut v4_loop)
             } else {
@@ -593,6 +620,7 @@ pub fn install_filters(
             let mut c_lb = [
                 addr_cond,
                 cond_port_range(FWPM_CONDITION_IP_REMOTE_PORT, &mut port_range_slot),
+                cond_uint8(FWPM_CONDITION_IP_PROTOCOL, IPPROTO_TCP),
             ];
             add_filter(
                 engine.h(),
@@ -604,13 +632,34 @@ pub fn install_filters(
                 &mut c_lb,
                 &mut tag_lb,
             )?;
-            // BLOCK sandbox user.
+            // BLOCK outbound sandbox user.
             let mut c_bk = [cond_sd(FWPM_CONDITION_ALE_USER_ID, &mut sd_user_blob)];
             add_filter(
                 engine.h(),
                 sublayer,
                 layer,
                 &format!("srt-win-{label}-block-user"),
+                W_BLOCK,
+                FWP_ACTION_BLOCK,
+                &mut c_bk,
+                &mut tag_bk,
+            )?;
+        }
+        // BLOCK inbound connections / datagrams received by sockets owned
+        // by the sandbox user (prevents sandboxed listeners from accepting
+        // connections from host/LAN). Outbound replies to permitted proxy
+        // flows are already authorized by ALE_AUTH_CONNECT and do not hit
+        // RECV_ACCEPT.
+        for (layer, label) in [
+            (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4, "v4"),
+            (FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6, "v6"),
+        ] {
+            let mut c_bk = [cond_sd(FWPM_CONDITION_ALE_USER_ID, &mut sd_user_blob)];
+            add_filter(
+                engine.h(),
+                sublayer,
+                layer,
+                &format!("srt-win-{label}-block-inbound-user"),
                 W_BLOCK,
                 FWP_ACTION_BLOCK,
                 &mut c_bk,
@@ -678,17 +727,47 @@ pub fn filter_status(sublayer: &GUID) -> Result<WfpStatus> {
         Err(e) => return Err(e),
     };
     let mut filters = 0usize;
-    let mut have_block = false;
+    let mut v4_block = false;
+    let mut v6_block = false;
+    let mut v4_permit = false;
+    let mut v6_permit = false;
+    let mut v4_recv_block = false;
+    let mut v6_recv_block = false;
     let mut port_range: Option<[u16; 2]> = None;
+    let mut port_range_consistent = true;
     let mut user_sid: Option<String> = None;
-    let enum_result = for_each_tagged_filter(&engine, sublayer, |_, _, tag| {
+    let mut user_sid_consistent = true;
+    let enum_result = for_each_tagged_filter(&engine, sublayer, |layer_name, _, tag| {
         filters += 1;
-        if user_sid.is_none() {
-            user_sid.clone_from(&tag.user_sid);
+        match (&user_sid, &tag.user_sid) {
+            (None, Some(s)) => user_sid = Some(s.clone()),
+            (Some(prev), Some(cur)) if prev != cur => user_sid_consistent = false,
+            (_, None) => user_sid_consistent = false,
+            _ => {}
         }
-        match tag.kind.as_str() {
-            "block-user" => have_block = true,
-            "permit-loopback-user" => port_range = tag.port_range,
+        match (layer_name, tag.kind.as_str()) {
+            ("ale_auth_connect_v4", "block-user") => v4_block = true,
+            ("ale_auth_connect_v6", "block-user") => v6_block = true,
+            ("ale_auth_recv_accept_v4", "block-user") => v4_recv_block = true,
+            ("ale_auth_recv_accept_v6", "block-user") => v6_recv_block = true,
+            ("ale_auth_connect_v4", "permit-loopback-user") => {
+                v4_permit = true;
+                match (port_range, tag.port_range) {
+                    (None, Some(r)) => port_range = Some(r),
+                    (Some(prev), Some(cur)) if prev != cur => port_range_consistent = false,
+                    (_, None) => port_range_consistent = false,
+                    _ => {}
+                }
+            }
+            ("ale_auth_connect_v6", "permit-loopback-user") => {
+                v6_permit = true;
+                match (port_range, tag.port_range) {
+                    (None, Some(r)) => port_range = Some(r),
+                    (Some(prev), Some(cur)) if prev != cur => port_range_consistent = false,
+                    (_, None) => port_range_consistent = false,
+                    _ => {}
+                }
+            }
             _ => {}
         }
     });
@@ -698,11 +777,25 @@ pub fn filter_status(sublayer: &GUID) -> Result<WfpStatus> {
         }
         return Err(e);
     }
+    let complete = v4_block
+        && v6_block
+        && v4_permit
+        && v6_permit
+        && v4_recv_block
+        && v6_recv_block
+        && user_sid.is_some()
+        && user_sid_consistent
+        && port_range.is_some()
+        && port_range_consistent;
     Ok(WfpStatus {
-        state: if have_block { "installed" } else { "absent" },
+        state: if complete { "installed" } else { "absent" },
         filters,
-        port_range,
-        user_sid,
+        port_range: if port_range_consistent {
+            port_range
+        } else {
+            None
+        },
+        user_sid: if user_sid_consistent { user_sid } else { None },
         hint: None,
     })
 }

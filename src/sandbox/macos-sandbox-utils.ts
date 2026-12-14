@@ -1,5 +1,6 @@
 import { quote } from '../utils/shell-quote.js'
 import { spawn } from 'child_process'
+import { randomBytes } from 'node:crypto'
 import * as path from 'path'
 import { createInterface } from 'node:readline'
 import { logForDebugging } from '../utils/debug.js'
@@ -27,6 +28,12 @@ export interface MacOSSandboxParams {
   socksProxyPort?: number
   /** Per-session proxy auth token; embedded in proxy env URLs. */
   proxyAuthToken?: string
+  /** httpProxyPort points at an external proxy, not the local mux — the
+   * auth token must not be embedded in HTTP proxy env URLs. */
+  httpProxyExternal?: boolean
+  /** socksProxyPort points at an external proxy, not the local mux — the
+   * auth token must not be embedded in SOCKS proxy env URLs. */
+  socksProxyExternal?: boolean
   /** Path to the TLS-termination CA cert; injected as trust env vars. */
   caCertPath?: string
   allowUnixSockets?: string[]
@@ -67,7 +74,17 @@ export type SandboxViolationCallback = (
   violation: SandboxViolationEvent,
 ) => void
 
-const defaultSessionSuffix = `_${Math.random().toString(36).slice(2, 11)}_SBX`
+const defaultSessionSuffix = `_${randomBytes(6).toString('hex')}_SBX`
+const SESSION_SUFFIX_RE = /^[A-Za-z0-9_-]+$/
+
+function validateSessionSuffix(sessionSuffix: string): string {
+  if (!SESSION_SUFFIX_RE.test(sessionSuffix)) {
+    throw new Error(
+      `Invalid macOS sandbox sessionSuffix: ${JSON.stringify(sessionSuffix)}`,
+    )
+  }
+  return sessionSuffix
+}
 
 /**
  * Generate a unique log tag for sandbox monitoring
@@ -77,8 +94,50 @@ function generateLogTag(
   command: string,
   sessionSuffix = defaultSessionSuffix,
 ): string {
+  const safeSuffix = validateSessionSuffix(sessionSuffix)
   const encodedCommand = encodeSandboxedCommand(command)
-  return `CMD64_${encodedCommand}_END_${sessionSuffix}`
+  return `CMD64_${encodedCommand}_END_${safeSuffix}`
+}
+
+/**
+ * Compile a normalized glob pattern into a Seatbelt subpath-equivalent regex
+ * matching BOTH the matched path itself and any descendant under it
+ * (matching literal `(subpath ...)` semantics so e.g. `/Users/*\/.ssh` also
+ * blocks `/Users/alice/.ssh/id_rsa`).
+ */
+function globToSubpathRegex(normalizedGlob: string): string {
+  const stripped = normalizedGlob.replace(/\/\*\*$/, '')
+  const re = globToRegex(stripped)
+  return re.endsWith('$') ? `${re.slice(0, -1)}(/.*)?$` : re
+}
+
+/**
+ * Return intermediate wildcard directory prefixes strictly between `baseDir`
+ * and the full pattern (e.g. `/tmp/ws/*\/.ssh` -> `['/tmp/ws/*']`) so
+ * move-blocking also prevents renaming a wildcard parent directory to escape
+ * a glob deny rule.
+ */
+function getIntermediateGlobPrefixes(normalizedGlob: string): string[] {
+  const stripped = normalizedGlob.replace(/\/\*\*$/, '')
+  const parts = stripped.split('/').filter(Boolean)
+  const out: string[] = []
+  let acc = ''
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (parts[i] === '**') break
+    acc += '/' + parts[i]!
+    if (containsGlobChars(acc)) {
+      out.push(acc)
+    }
+  }
+  return out
+}
+
+function isAtOrUnder(p: string, prefix: string): boolean {
+  return p === prefix || p.startsWith(prefix === '/' ? '/' : prefix + '/')
+}
+
+function isStrictlyUnder(p: string, prefix: string): boolean {
+  return p !== prefix && p.startsWith(prefix === '/' ? '/' : prefix + '/')
 }
 
 /**
@@ -115,72 +174,73 @@ function getAncestorDirectories(pathStr: string): string[] {
  * @returns Array of sandbox profile rule lines
  */
 function generateMoveBlockingRules(
-  pathPatterns: string[],
+  normalizedPaths: string[],
   logTag: string,
 ): string[] {
   const rules: string[] = []
   const ops = ['file-write-unlink', 'file-write-create'] as const
+  const seenLiterals = new Set<string>()
+  const seenSubpaths = new Set<string>()
+  const seenRegexes = new Set<string>()
 
-  for (const pathPattern of pathPatterns) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
+  const pushRegex = (regexPattern: string) => {
+    if (seenRegexes.has(regexPattern)) return
+    seenRegexes.add(regexPattern)
+    for (const op of ops) {
+      rules.push(
+        `(deny ${op}`,
+        `  (regex ${escapePath(regexPattern)})`,
+        `  (with message "${logTag}"))`,
+      )
+    }
+  }
+  const pushLiteral = (literalPath: string) => {
+    if (seenLiterals.has(literalPath)) return
+    seenLiterals.add(literalPath)
+    for (const op of ops) {
+      rules.push(
+        `(deny ${op}`,
+        `  (literal ${escapePath(literalPath)})`,
+        `  (with message "${logTag}"))`,
+      )
+    }
+  }
+  const pushSubpath = (subpath: string) => {
+    if (seenSubpaths.has(subpath)) return
+    seenSubpaths.add(subpath)
+    for (const op of ops) {
+      rules.push(
+        `(deny ${op}`,
+        `  (subpath ${escapePath(subpath)})`,
+        `  (with message "${logTag}"))`,
+      )
+    }
+  }
 
+  for (const normalizedPath of normalizedPaths) {
     if (containsGlobChars(normalizedPath)) {
-      // Use regex matching for glob patterns
-      const regexPattern = globToRegex(normalizedPath)
+      // Block moving/renaming files/dirs matching this pattern AND descendants
+      pushRegex(globToSubpathRegex(normalizedPath))
 
-      // Block moving/renaming files matching this pattern
-      for (const op of ops) {
-        rules.push(
-          `(deny ${op}`,
-          `  (regex ${escapePath(regexPattern)})`,
-          `  (with message "${logTag}"))`,
-        )
+      // Block moving/renaming intermediate wildcard parent directories so an
+      // attacker cannot rename `/ws/app` to `/ws/nested/app` to escape a depth
+      // match like `/ws/*/.ssh`.
+      for (const prefix of getIntermediateGlobPrefixes(normalizedPath)) {
+        pushRegex(globToRegex(prefix))
       }
 
-      // For glob patterns, extract the static prefix and block ancestor moves
+      // Extract the static prefix and block ancestor moves (deduped)
       const baseDir = globBaseDir(normalizedPath, false)
       if (baseDir) {
-        // Block moves of the base directory itself
-        for (const op of ops) {
-          rules.push(
-            `(deny ${op}`,
-            `  (literal ${escapePath(baseDir)})`,
-            `  (with message "${logTag}"))`,
-          )
-        }
-
-        // Block moves of ancestor directories
+        pushLiteral(baseDir)
         for (const ancestorDir of getAncestorDirectories(baseDir)) {
-          for (const op of ops) {
-            rules.push(
-              `(deny ${op}`,
-              `  (literal ${escapePath(ancestorDir)})`,
-              `  (with message "${logTag}"))`,
-            )
-          }
+          pushLiteral(ancestorDir)
         }
       }
     } else {
-      // Use subpath matching for literal paths
-
-      // Block moving/renaming the denied path itself
-      for (const op of ops) {
-        rules.push(
-          `(deny ${op}`,
-          `  (subpath ${escapePath(normalizedPath)})`,
-          `  (with message "${logTag}"))`,
-        )
-      }
-
-      // Block moves of ancestor directories
+      pushSubpath(normalizedPath)
       for (const ancestorDir of getAncestorDirectories(normalizedPath)) {
-        for (const op of ops) {
-          rules.push(
-            `(deny ${op}`,
-            `  (literal ${escapePath(ancestorDir)})`,
-            `  (with message "${logTag}"))`,
-          )
-        }
+        pushLiteral(ancestorDir)
       }
     }
   }
@@ -205,6 +265,7 @@ function generateReadRules(
   config: FsReadRestrictionConfig | undefined,
   logTag: string,
   writeAllowPaths?: string[],
+  maskedFilePaths?: string[],
 ): string[] {
   if (!config) {
     return [`(allow file-read*)`]
@@ -213,25 +274,32 @@ function generateReadRules(
   const rules: string[] = []
   let deniesRoot = false
 
+  // Pre-normalize once to avoid 3-5x redundant realpathSync calls per path.
+  const normalizedDenies = (config.denyOnly || []).map(p =>
+    normalizePathForSandbox(p),
+  )
+  const normalizedAllows = (config.allowWithinDeny || []).map(p =>
+    normalizePathForSandbox(p),
+  )
+  const normalizedMasked = (maskedFilePaths ?? []).map(p =>
+    normalizePathForSandbox(p),
+  )
+
   // Start by allowing everything
   rules.push(`(allow file-read*)`)
 
   // Then deny specific paths
-  for (const pathPattern of config.denyOnly || []) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
-
+  for (const normalizedPath of normalizedDenies) {
     if (normalizedPath === '/') deniesRoot = true
 
     if (containsGlobChars(normalizedPath)) {
-      // Use regex matching for glob patterns
-      const regexPattern = globToRegex(normalizedPath)
+      const regexPattern = globToSubpathRegex(normalizedPath)
       rules.push(
         `(deny file-read*`,
         `  (regex ${escapePath(regexPattern)})`,
         `  (with message "${logTag}"))`,
       )
     } else {
-      // Use subpath matching for literal paths
       rules.push(
         `(deny file-read*`,
         `  (subpath ${escapePath(normalizedPath)})`,
@@ -250,9 +318,7 @@ function generateReadRules(
   // Re-allow specific paths within denied regions (allowWithinDeny takes precedence)
   const allowedSubpaths: string[] = []
   const allowedGlobRegexes: RegExp[] = []
-  for (const pathPattern of config.allowWithinDeny || []) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
-
+  for (const normalizedPath of normalizedAllows) {
     if (containsGlobChars(normalizedPath)) {
       const regexPattern = globToRegex(normalizedPath)
       allowedGlobRegexes.push(new RegExp(regexPattern))
@@ -272,29 +338,35 @@ function generateReadRules(
   }
   // A denyOnly path nested inside an allowWithinDeny path would
   // otherwise be re-allowed (last-match-wins). Re-emit it so the
-  // more-specific deny lands last. A literal deny is more specific when it
-  // lies strictly under an allowed subpath or matches an allowed glob.
-  for (const denyPath of config.denyOnly || []) {
-    const normalized = normalizePathForSandbox(denyPath)
+  // more-specific deny lands last. For glob denies whose baseDir is an
+  // ancestor of an allowed subpath (or undefined, e.g. `/**/.env`), also
+  // re-emit unless the glob itself is a catch-all matching the allowed dir
+  // directly (e.g. `/work/**` over `/work/public`).
+  for (const normalized of normalizedDenies) {
     if (containsGlobChars(normalized)) {
       const baseDir = globBaseDir(normalized, false)
-      if (
-        baseDir &&
-        (allowedSubpaths.some(
-          a => baseDir === a || baseDir.startsWith(a + '/'),
-        ) ||
-          allowedGlobRegexes.some(re => re.test(baseDir)))
-      ) {
+      const subpathReStr = globToSubpathRegex(normalized)
+      const exactRe = new RegExp(globToRegex(normalized))
+      const shouldReemit =
+        (baseDir !== undefined &&
+          (allowedSubpaths.some(a => isAtOrUnder(baseDir, a)) ||
+            allowedGlobRegexes.some(re => re.test(baseDir)))) ||
+        allowedSubpaths.some(
+          a =>
+            (baseDir === undefined || isStrictlyUnder(a, baseDir)) &&
+            !exactRe.test(a),
+        )
+      if (shouldReemit) {
         rules.push(
           `(deny file-read*`,
-          `  (regex ${escapePath(globToRegex(normalized))})`,
+          `  (regex ${escapePath(subpathReStr)})`,
           `  (with message "${logTag}"))`,
         )
       }
       continue
     }
     if (
-      allowedSubpaths.some(a => normalized.startsWith(a + '/')) ||
+      allowedSubpaths.some(a => isStrictlyUnder(normalized, a)) ||
       allowedGlobRegexes.some(re => re.test(normalized))
     ) {
       rules.push(
@@ -305,39 +377,35 @@ function generateReadRules(
     }
   }
 
+  // Masked credential files degraded to deny on macOS must ALWAYS win over
+  // allowWithinDeny (even exact-match allowRead on the same path).
+  for (const maskedPath of normalizedMasked) {
+    rules.push(
+      `(deny file-read*`,
+      `  (subpath ${escapePath(maskedPath)})`,
+      `  (with message "${logTag}"))`,
+    )
+  }
+
   // Allow stat/lstat on all directories so that realpath() can traverse
-  // path components within denied regions. Without this, C realpath() fails
-  // when resolving symlinks because it needs to lstat every intermediate
-  // directory (e.g. /Users, /Users/chris) even if only a subdirectory like
-  // ~/.local is in allowWithinDeny. This only allows metadata reads on
-  // directories — not listing contents (readdir) or reading files.
-  if (config.denyOnly.length > 0) {
+  // path components within denied regions.
+  if (normalizedDenies.length > 0 || normalizedMasked.length > 0) {
     rules.push(`(allow file-read-metadata`, `  (vnode-type DIRECTORY))`)
   }
 
   // Block file movement to prevent bypass via mv/rename
-  rules.push(...generateMoveBlockingRules(config.denyOnly || [], logTag))
+  rules.push(
+    ...generateMoveBlockingRules(
+      [...normalizedDenies, ...normalizedMasked],
+      logTag,
+    ),
+  )
 
-  // Re-allow file-write-unlink / file-write-create for paths that are explicitly
-  // write-allowed. The move-blocking rules above emit broad
-  // (deny file-write-unlink (subpath "/Users")) to prevent bypassing read
-  // restrictions by moving files out of denied regions.
-  // However, in macOS Seatbelt, a specific (deny file-write-unlink) is not overridden
-  // by a later (allow file-write*) wildcard — the specific operation deny wins.
-  // This means file deletions are blocked even in write-allowed directories like
-  // the project directory. We fix this by explicitly re-allowing file-write-unlink
-  // and file-write-create for write-allowed paths after the move-blocking deny rules.
-  //
-  // Note: denyWithinAllow paths are not excluded here because the write section's
-  // generateMoveBlockingRules() runs later in the profile and re-denies
-  // file-write-unlink for those paths (Seatbelt uses last-match-wins). This
-  // depends on read rules being emitted before write rules in generateSandboxProfile().
   if (writeAllowPaths && writeAllowPaths.length > 0) {
-    const normalizedWriteAllows: string[] = []
-    for (const pathPattern of writeAllowPaths) {
-      const normalizedPath = normalizePathForSandbox(pathPattern)
-      normalizedWriteAllows.push(normalizedPath)
-
+    const normalizedWriteAllows = writeAllowPaths.map(p =>
+      normalizePathForSandbox(p),
+    )
+    for (const normalizedPath of normalizedWriteAllows) {
       for (const op of ['file-write-unlink', 'file-write-create'] as const) {
         if (containsGlobChars(normalizedPath)) {
           const regexPattern = globToRegex(normalizedPath)
@@ -356,21 +424,30 @@ function generateReadRules(
       }
     }
 
-    // Re-emit move-blocking rules for any denyOnly path nested under an
-    // allowWrite path so mv/rename inside a writable workspace cannot move
-    // a read-denied or masked file out of its denied path.
-    const denyUnderWrite = (config.denyOnly || []).filter(d => {
-      const nd = normalizePathForSandbox(d)
-      const checkPath = containsGlobChars(nd)
-        ? (globBaseDir(nd, false) ?? nd)
-        : nd
+    // Re-emit move-blocking rules for any denyOnly / masked path overlapping
+    // an allowWrite path (including ancestor-baseDir selective globs like
+    // `/Users/alice/**/.env` when `/Users/alice/project` is writable).
+    const denyUnderWrite = normalizedDenies.filter(nd => {
+      if (containsGlobChars(nd)) {
+        const baseDir = globBaseDir(nd, false)
+        const exactRe = new RegExp(globToRegex(nd))
+        return normalizedWriteAllows.some(w => {
+          if (containsGlobChars(w)) return true
+          if (baseDir && isAtOrUnder(baseDir, w)) return true
+          return (
+            (baseDir === undefined || isStrictlyUnder(w, baseDir)) &&
+            !exactRe.test(w)
+          )
+        })
+      }
       return normalizedWriteAllows.some(w => {
         if (containsGlobChars(w)) return true
-        return checkPath === w || checkPath.startsWith(w + '/')
+        return isAtOrUnder(nd, w)
       })
     })
-    if (denyUnderWrite.length > 0) {
-      rules.push(...generateMoveBlockingRules(denyUnderWrite, logTag))
+    const toReblock = [...denyUnderWrite, ...normalizedMasked]
+    if (toReblock.length > 0) {
+      rules.push(...generateMoveBlockingRules(toReblock, logTag))
     }
   }
 
@@ -383,19 +460,24 @@ function generateReadRules(
 function generateWriteRules(
   config: FsWriteRestrictionConfig | undefined,
   logTag: string,
+  maskedFilePaths?: string[],
 ): string[] {
   if (!config) {
     return [`(allow file-write*)`]
   }
 
   const rules: string[] = []
+  const normalizedAllows = (config.allowOnly || []).map(p =>
+    normalizePathForSandbox(p),
+  )
+  const normalizedDenies = [
+    ...(config.denyWithinAllow || []),
+    ...(maskedFilePaths ?? []),
+  ].map(p => normalizePathForSandbox(p))
 
   // Generate allow rules
-  for (const pathPattern of config.allowOnly || []) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
-
+  for (const normalizedPath of normalizedAllows) {
     if (containsGlobChars(normalizedPath)) {
-      // Use regex matching for glob patterns
       const regexPattern = globToRegex(normalizedPath)
       rules.push(
         `(allow file-write*`,
@@ -403,7 +485,6 @@ function generateWriteRules(
         `  (with message "${logTag}"))`,
       )
     } else {
-      // Use subpath matching for literal paths
       rules.push(
         `(allow file-write*`,
         `  (subpath ${escapePath(normalizedPath)})`,
@@ -412,21 +493,15 @@ function generateWriteRules(
     }
   }
 
-  const denyPaths = config.denyWithinAllow || []
-
-  for (const pathPattern of denyPaths) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
-
+  for (const normalizedPath of normalizedDenies) {
     if (containsGlobChars(normalizedPath)) {
-      // Use regex matching for glob patterns
-      const regexPattern = globToRegex(normalizedPath)
+      const regexPattern = globToSubpathRegex(normalizedPath)
       rules.push(
         `(deny file-write*`,
         `  (regex ${escapePath(regexPattern)})`,
         `  (with message "${logTag}"))`,
       )
     } else {
-      // Use subpath matching for literal paths
       rules.push(
         `(deny file-write*`,
         `  (subpath ${escapePath(normalizedPath)})`,
@@ -436,7 +511,7 @@ function generateWriteRules(
   }
 
   // Block file movement to prevent bypass via mv/rename
-  rules.push(...generateMoveBlockingRules(denyPaths, logTag))
+  rules.push(...generateMoveBlockingRules(normalizedDenies, logTag))
 
   return rules
 }
@@ -447,6 +522,7 @@ function generateWriteRules(
 function generateSandboxProfile({
   readConfig,
   writeConfig,
+  maskedFilePaths,
   httpProxyPort,
   socksProxyPort,
   needsNetworkRestriction,
@@ -463,6 +539,7 @@ function generateSandboxProfile({
 }: {
   readConfig: FsReadRestrictionConfig | undefined
   writeConfig: FsWriteRestrictionConfig | undefined
+  maskedFilePaths?: string[]
   httpProxyPort?: number
   socksProxyPort?: number
   needsNetworkRestriction: boolean
@@ -611,13 +688,11 @@ function generateSandboxProfile({
     '  (sysctl-name "kern.usrstack64")',
     '  (sysctl-name "kern.version")',
     '  (sysctl-name "kern.willshutdown")',
-    '  (sysctl-name "machdep.cpu.brand_string")',
     '  (sysctl-name "machdep.ptrauth_enabled")',
     '  (sysctl-name "security.mac.lockdown_mode_state")',
     '  (sysctl-name "sysctl.proc_cputype")',
     '  (sysctl-name "vm.loadavg")',
     '  (sysctl-name-prefix "hw.optional.arm")',
-    '  (sysctl-name-prefix "hw.optional.arm.")',
     '  (sysctl-name-prefix "hw.optional.armv8_")',
     '  (sysctl-name-prefix "hw.perflevel")',
     '  (sysctl-name-prefix "kern.proc.all")',
@@ -717,29 +792,18 @@ function generateSandboxProfile({
     }
     // If both allowAllUnixSockets and allowUnixSockets are false/undefined/empty, Unix sockets are blocked by default
 
-    // Allow localhost TCP operations for the HTTP proxy
+    // Allow outbound localhost TCP to the HTTP proxy only — never grant
+    // network-bind / network-inbound on the proxy port (the child is a client;
+    // allowing bind would let it squat [::1]:<port> and intercept traffic).
     if (httpProxyPort !== undefined) {
-      profile.push(
-        `(allow network-bind (local ip "localhost:${httpProxyPort}"))`,
-      )
-      profile.push(
-        `(allow network-inbound (local ip "localhost:${httpProxyPort}"))`,
-      )
       profile.push(
         `(allow network-outbound (remote ip "localhost:${httpProxyPort}"))`,
       )
     }
 
-    // Allow localhost TCP operations for the SOCKS proxy. Skip when it's
-    // the same port as the HTTP proxy (the mux serves both on one port);
-    // SBPL accepts duplicate allow clauses but there's no need to emit them.
+    // Allow outbound localhost TCP to the SOCKS proxy. Skip when it's the
+    // same port as the HTTP proxy (the mux serves both on one port).
     if (socksProxyPort !== undefined && socksProxyPort !== httpProxyPort) {
-      profile.push(
-        `(allow network-bind (local ip "localhost:${socksProxyPort}"))`,
-      )
-      profile.push(
-        `(allow network-inbound (local ip "localhost:${socksProxyPort}"))`,
-      )
       profile.push(
         `(allow network-outbound (remote ip "localhost:${socksProxyPort}"))`,
       )
@@ -752,12 +816,14 @@ function generateSandboxProfile({
   // can be overridden for paths where file deletion should be permitted.
   const writeAllowPaths = writeConfig?.allowOnly
   profile.push('; File read')
-  profile.push(...generateReadRules(readConfig, logTag, writeAllowPaths))
+  profile.push(
+    ...generateReadRules(readConfig, logTag, writeAllowPaths, maskedFilePaths),
+  )
   profile.push('')
 
   // Write rules
   profile.push('; File write')
-  profile.push(...generateWriteRules(writeConfig, logTag))
+  profile.push(...generateWriteRules(writeConfig, logTag, maskedFilePaths))
 
   // Pseudo-terminal (pty) support
   if (allowPty) {
@@ -766,11 +832,11 @@ function generateSandboxProfile({
     profile.push('(allow pseudo-tty)')
     profile.push('(allow file-ioctl')
     profile.push('  (literal "/dev/ptmx")')
-    profile.push('  (regex #"^/dev/ttys")')
+    profile.push('  (regex #"^/dev/ttys[0-9]+$")')
     profile.push(')')
     profile.push('(allow file-read* file-write*')
     profile.push('  (literal "/dev/ptmx")')
-    profile.push('  (regex #"^/dev/ttys")')
+    profile.push('  (regex #"^/dev/ttys[0-9]+$")')
     profile.push(')')
   }
 
@@ -833,9 +899,16 @@ function generateSandboxProfile({
 }
 
 /**
- * Escape path for sandbox profile using JSON.stringify for proper escaping
+ * Escape path for sandbox profile using JSON.stringify, rejecting control
+ * bytes that TinyScheme SBPL does not understand (`\uXXXX` / `\b` / `\f`).
  */
 function escapePath(pathStr: string): string {
+  // eslint-disable-next-line no-control-regex
+  if (/[\x00-\x1f\x7f]/.test(pathStr)) {
+    throw new Error(
+      `Invalid control character in macOS sandbox path: ${JSON.stringify(pathStr)}`,
+    )
+  }
   return JSON.stringify(pathStr)
 }
 
@@ -851,6 +924,8 @@ export function wrapCommandWithSandboxMacOS(
     httpProxyPort,
     socksProxyPort,
     proxyAuthToken,
+    httpProxyExternal,
+    socksProxyExternal,
     caCertPath,
     allowUnixSockets,
     allowAllUnixSockets,
@@ -871,29 +946,26 @@ export function wrapCommandWithSandboxMacOS(
   } = params
 
   // SBPL cannot redirect a read to different bytes, so whole-file masking
-  // degrades to read-deny on macOS: the sandboxed process gets EPERM
-  // instead of the sentinel. The DYLD interposer (a later step) lifts
-  // this. Folding the masked paths into denyOnly here means the existing
-  // generateReadRules() emits the (deny file-read* …) rule unchanged.
+  // degrades to read+write deny on macOS. Keep maskedFilePaths separate so
+  // generateReadRules emits their deny AFTER allowWithinDeny (winning even on
+  // exact-match allowRead) and generateWriteRules also blocks overwrites.
+  const maskedFilePaths = (maskedFileBinds ?? []).map(b => b.realPath)
   let readConfig = readConfigIn
-  if (maskedFileBinds && maskedFileBinds.length > 0) {
+  if (maskedFilePaths.length > 0) {
     logForDebugging(
       '[Sandbox macOS] file mask degrades to deny on macOS until the ' +
         'interposer lands',
     )
     readConfig = {
-      denyOnly: [
-        ...(readConfigIn?.denyOnly ?? []),
-        ...maskedFileBinds.map(b => b.realPath),
-      ],
+      denyOnly: readConfigIn?.denyOnly ?? [],
       allowWithinDeny: readConfigIn?.allowWithinDeny,
     }
   }
 
   // Determine if we have restrictions to apply
-  // Read: denyOnly pattern - empty array means no restrictions
-  // Write: allowOnly pattern - undefined means no restrictions, any config means restrictions
-  const hasReadRestrictions = readConfig && readConfig.denyOnly.length > 0
+  const hasReadRestrictions =
+    (readConfig !== undefined && readConfig.denyOnly.length > 0) ||
+    maskedFilePaths.length > 0
   const hasWriteRestrictions = writeConfig !== undefined
   const hasEnvRestrictions =
     (unsetEnvVars !== undefined && unsetEnvVars.length > 0) ||
@@ -914,6 +986,7 @@ export function wrapCommandWithSandboxMacOS(
   const profile = generateSandboxProfile({
     readConfig,
     writeConfig,
+    maskedFilePaths,
     httpProxyPort,
     socksProxyPort,
     needsNetworkRestriction,
@@ -936,6 +1009,7 @@ export function wrapCommandWithSandboxMacOS(
     caCertPath,
     proxyAuthToken,
     writeConfig === undefined,
+    { httpProxyExternal, socksProxyExternal },
   )
 
   // Seatbelt's (remote ip "localhost:*") filter — used for the
@@ -950,7 +1024,16 @@ export function wrapCommandWithSandboxMacOS(
   if (allowLocalBinding && needsNetworkRestriction) {
     const flag = '-Djava.net.preferIPv4Stack=true'
     const denied = (unsetEnvVars ?? []).includes('JAVA_TOOL_OPTIONS')
-    const inherited = denied ? '' : (process.env.JAVA_TOOL_OPTIONS ?? '')
+    const hasMasked =
+      setEnvVars !== undefined &&
+      Object.prototype.hasOwnProperty.call(setEnvVars, 'JAVA_TOOL_OPTIONS')
+    // Never overwrite a masked JAVA_TOOL_OPTIONS sentinel with the real
+    // process.env value: merge onto the masked sentinel instead.
+    const inherited = denied
+      ? ''
+      : hasMasked
+        ? (setEnvVars.JAVA_TOOL_OPTIONS ?? '')
+        : (process.env.JAVA_TOOL_OPTIONS ?? '')
     const value = inherited.includes(flag)
       ? inherited
       : [inherited, flag].filter(Boolean).join(' ')
@@ -976,10 +1059,10 @@ export function wrapCommandWithSandboxMacOS(
     ([name, value]) => `${name}=${value}`,
   )
 
-  // Use `env` command to set environment variables - each VAR=value is a separate
-  // argument that quote() escapes properly, avoiding shell quoting issues
+  // Use SIP-protected `/usr/bin/env` rather than bare `env` so a writable
+  // PATH entry cannot hijack execution outside Seatbelt.
   const wrappedCommand = quote([
-    'env',
+    '/usr/bin/env',
     ...unsetEnvArgs,
     ...setEnvArgs,
     ...proxyEnvArgs,
@@ -1009,6 +1092,7 @@ export function startMacOSSandboxLogMonitor(
   ignoreViolations?: IgnoreViolationsConfig,
   sessionSuffix = defaultSessionSuffix,
 ): () => void {
+  const safeSuffix = validateSessionSuffix(sessionSuffix)
   // Pre-compile regex patterns for better performance
   const cmdExtractRegex = /CMD64_(.+?)_END/
   const sandboxExtractRegex = /Sandbox:\s+(.+)$/
@@ -1020,14 +1104,18 @@ export function startMacOSSandboxLogMonitor(
     : []
 
   // Stream and filter kernel logs for all sandbox violations
-  // We can't filter by specific logTag since it's dynamic per command
-  const logProcess = spawn('log', [
-    'stream',
-    '--predicate',
-    `(eventMessage ENDSWITH "${sessionSuffix}")`,
-    '--style',
-    'compact',
-  ])
+  // Use SIP-protected /usr/bin/log and ignore unused stdin.
+  const logProcess = spawn(
+    '/usr/bin/log',
+    [
+      'stream',
+      '--predicate',
+      `(eventMessage ENDSWITH "${safeSuffix}")`,
+      '--style',
+      'compact',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  )
 
   const emitViolation = (violationLine: string, commandLine?: string): void => {
     const sandboxMatch = violationLine.match(sandboxExtractRegex)

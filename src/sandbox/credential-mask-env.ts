@@ -48,13 +48,19 @@ export interface MaskedEnvBuildResult {
  * Applies the entry's `onExtractNoMatch` policy when a mask entry's
  * credential could not be extracted or verified: `extract` matched
  * nothing, or a `decode: "jwt"` value did not verify as a JWT. `cause`
- * names the failure for the warning/error text.
+ * names the failure for the warning/error text; `effect` describes what
+ * happens to the protected content in the warning text (default: the
+ * whole variable is unprotected). Returns the resolved policy (default
+ * "warn") so callers branch on the outcome instead of re-reading the
+ * config — "error" throws, "deny" pushed the name into
+ * `degradeToUnsetNames`.
  */
 function handleExtractionFailure(
   v: CredentialEnvVarConfig,
   cause: string,
   degradeToUnsetNames: string[],
-): void {
+  effect = 'The variable is left UNPROTECTED (visible as-is inside the sandbox).',
+): 'warn' | 'deny' | 'error' {
   const onNoMatch = v.onExtractNoMatch ?? 'warn'
   if (onNoMatch === 'error') {
     throw new Error(
@@ -69,15 +75,15 @@ function handleExtractionFailure(
       { level: 'warn' },
     )
     degradeToUnsetNames.push(v.name)
-    return
+    return onNoMatch
   }
   const msg =
     `[sandbox-runtime] WARNING: credentials.envVars entry ` +
-    `"${v.name}" has ${cause}. The variable is left ` +
-    `UNPROTECTED (visible as-is inside the sandbox). Fix the config, ` +
+    `"${v.name}" has ${cause}. ${effect} Fix the config, ` +
     `set onExtractNoMatch to "deny" or "error", or remove the entry.`
   console.warn(msg)
   logForDebugging(msg, { level: 'warn' })
+  return onNoMatch
 }
 
 function maskJwtValue(
@@ -135,6 +141,13 @@ function maskJwtValue(
  * - `"deny"`: push the name to `degradeToUnsetNames` — fail-closed, the
  *   variable is unset inside the sandbox;
  * - `"error"`: throw, so nothing runs until the regex is fixed.
+ *
+ * With `decode: "jwt"` + `extract`, each captured span is verified
+ * individually. Spans that do not verify follow the same policy as a
+ * no-match: `"error"` throws, `"deny"` unsets the whole variable, and
+ * `"warn"` (default) keeps the masking of the verified spans but emits a
+ * loud stderr warning naming the unverified ones (they pass through with
+ * their real values).
  *
  * Decoded mode (`decode: "jwt"`): the whole value is verified as a JWT
  * and replaced by a JWT-shaped fake registered as a caller-minted
@@ -195,11 +208,19 @@ export function buildMaskedEnvVars(
 
     const pattern = v.extract!
     let maskedCount = 0
+    let unverifiedCount = 0
     const extracted = extractAndSubstitute(real, pattern, (cap, i) => {
       const key = `${ENV_EXTRACT_KEY_PREFIX}${v.name}#${i}`
       if (v.decode === 'jwt') {
         const fake = maskJwtValue(key, cap, v.maskClaims, injectHosts, registry)
-        if (fake === null) return cap
+        if (fake === null) {
+          // This capture did not verify as a JWT, so it passes through with
+          // its real value. Count it so we can fail closed or warn loudly —
+          // silently shipping an unmasked real credential inside a value we
+          // report as "masked" is exactly the failure mode to avoid.
+          unverifiedCount++
+          return cap
+        }
         maskedCount++
         return fake
       }
@@ -215,6 +236,29 @@ export function buildMaskedEnvVars(
           : `extract pattern "${pattern}" that matched nothing in the variable's value`
       handleExtractionFailure(v, cause, degradeToUnsetNames)
       continue
+    }
+    if (unverifiedCount > 0) {
+      // Some captures did not verify as a JWT. "error"/"deny" fail the whole
+      // entry closed (withholding the value); the default "warn" keeps the
+      // partial masking but makes the unmasked spans loud instead of silent.
+      const cause =
+        `extract "${pattern}" matched ${unverifiedCount} span(s) that ` +
+        `did not verify as a JWT`
+      const policy = v.onExtractNoMatch ?? 'warn'
+      if (policy !== 'warn') {
+        // Prune any sentinels registered for earlier verified spans of this
+        // failing entry before denying or throwing.
+        const prefix = `${ENV_EXTRACT_KEY_PREFIX}${v.name}#`
+        registry.prune(k => !k.startsWith(prefix))
+      }
+      handleExtractionFailure(
+        v,
+        cause,
+        degradeToUnsetNames,
+        'Those spans are passed through UNMASKED (real values visible inside the sandbox).',
+      )
+      if (policy !== 'warn') continue
+      // "warn": verified spans stay masked; unverified spans pass through.
     }
     setEnvVars[v.name] = extracted.fakeContent
   }

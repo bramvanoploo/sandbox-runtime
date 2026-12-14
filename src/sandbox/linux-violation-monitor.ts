@@ -16,6 +16,14 @@ import {
   removeTrailingGlobSuffix,
 } from './sandbox-utils.js'
 
+export interface LinuxViolationMonitorPolicy {
+  allowWritePaths: string[]
+  denyWritePaths: string[]
+  ignoreViolations?: IgnoreViolationsConfig
+  /** When true, filesystem isolation is disabled so writes are not violations. */
+  disabled?: boolean
+}
+
 export interface LinuxViolationMonitorOptions {
   /**
    * Paths bwrap mounts read-write. apply-seccomp's USER_NOTIF observer
@@ -28,6 +36,12 @@ export interface LinuxViolationMonitorOptions {
   /** Paths bwrap re-mounts read-only inside an allowWrite region. */
   denyWritePaths: string[]
   ignoreViolations?: IgnoreViolationsConfig
+  /**
+   * Optional dynamic policy getter (e.g. from SandboxManager so live
+   * `updateConfig()` changes take effect immediately). Falls back to the
+   * static fields above when omitted.
+   */
+  getPolicy?: () => LinuxViolationMonitorPolicy
 }
 
 export interface LinuxViolationMonitor {
@@ -71,6 +85,18 @@ interface ObserveEvent {
  * inherited fds. Filesystem sockets survive across net + user + mount
  * namespaces as long as the path is bind-mounted into the sandbox.
  */
+const MAX_OBSERVE_CONNECTIONS = 64
+const OBSERVE_SOCKET_IDLE_MS = 30_000
+const MAX_EVENTS_PER_SEC = 5000
+const MAX_VIOLATION_LINE_LEN = 1024
+
+/** Strip control chars and angle brackets so attacker-controlled syscall/path
+ *  strings cannot break out of `<sandbox_violations>` tags or inject newlines. */
+function sanitizeObserveField(s: string): string {
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/[\x00-\x1f\x7f<>]/g, '?')
+}
+
 export function startLinuxSandboxViolationMonitor(
   callback: SandboxViolationCallback,
   opts: LinuxViolationMonitorOptions,
@@ -82,38 +108,59 @@ export function startLinuxSandboxViolationMonitor(
     )
     return norm || '/'
   }
-  const allowWritePaths = opts.allowWritePaths.map(normalizePrefix)
-  const denyWritePaths = opts.denyWritePaths.map(normalizePrefix)
-  const { ignoreViolations } = opts
+  const staticAllow = opts.allowWritePaths.map(normalizePrefix)
+  const staticDeny = opts.denyWritePaths.map(normalizePrefix)
 
   // sun_path is 108 bytes; mkdtemp under tmpdir() keeps us well under.
   const sockDir = mkdtempSync(join(tmpdir(), 'srt-obs-'))
   const sockPath = join(sockDir, `s${randomBytes(4).toString('hex')}.sock`)
 
-  const wildcardPaths = ignoreViolations?.['*'] ?? []
-  const commandPatterns = ignoreViolations
-    ? Object.entries(ignoreViolations).filter(([k]) => k !== '*')
-    : []
-
   const underPrefix = (p: string, prefix: string): boolean =>
     p === prefix || p.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')
 
-  /** A write attempt is a violation iff bwrap would refuse it: outside every
-   *  allowWrite prefix, or back inside a denyWrite carve-out. apply-seccomp
-   *  resolves relative paths against the tracee's cwd/dirfd before emitting,
-   *  so events arrive absolute; the joined form may still contain ./ and
-   *  ../ segments, which must be collapsed before prefix comparison. */
-  const isDenied = (p: string): boolean => {
-    const norm = posix.normalize(p)
-    if (denyWritePaths.some(d => underPrefix(norm, d))) return true
-    return !allowWritePaths.some(a => underPrefix(norm, a))
+  const currentPolicy = () => {
+    if (!opts.getPolicy) {
+      return {
+        allowWritePaths: staticAllow,
+        denyWritePaths: staticDeny,
+        ignoreViolations: opts.ignoreViolations,
+        disabled: false,
+      }
+    }
+    const p = opts.getPolicy()
+    return {
+      allowWritePaths: p.allowWritePaths.map(normalizePrefix),
+      denyWritePaths: p.denyWritePaths.map(normalizePrefix),
+      ignoreViolations: p.ignoreViolations,
+      disabled: Boolean(p.disabled),
+    }
   }
 
-  const shouldIgnore = (path: string, command: string | undefined): boolean => {
-    if (wildcardPaths.some(w => path.includes(w))) return true
-    if (command) {
-      for (const [pattern, paths] of commandPatterns) {
-        if (command.includes(pattern) && paths.some(w => path.includes(w))) {
+  /** A write attempt is a violation iff bwrap would refuse it: outside every
+   *  allowWrite prefix, or back inside a denyWrite carve-out. */
+  const isDenied = (
+    normPath: string,
+    allowWritePaths: string[],
+    denyWritePaths: string[],
+  ): boolean => {
+    if (denyWritePaths.some(d => underPrefix(normPath, d))) return true
+    return !allowWritePaths.some(a => underPrefix(normPath, a))
+  }
+
+  const shouldIgnore = (
+    normPath: string,
+    command: string | undefined,
+    ignoreViolations: IgnoreViolationsConfig | undefined,
+  ): boolean => {
+    const wildcardPaths = ignoreViolations?.['*'] ?? []
+    if (wildcardPaths.some(w => normPath.includes(w))) return true
+    if (command && ignoreViolations) {
+      for (const [pattern, paths] of Object.entries(ignoreViolations)) {
+        if (pattern === '*') continue
+        if (
+          command.includes(pattern) &&
+          paths.some(w => normPath.includes(w))
+        ) {
           return true
         }
       }
@@ -125,9 +172,9 @@ export function startLinuxSandboxViolationMonitor(
     ev: ObserveEvent,
     encodedCommand: string | undefined,
   ): void => {
-    if (ev.observe_init_error) {
+    if (typeof ev.observe_init_error === 'string' && ev.observe_init_error) {
       logForDebugging(
-        `[Sandbox Linux Monitor] observe filter not installed: ${ev.observe_init_error}`,
+        `[Sandbox Linux Monitor] observe filter not installed: ${sanitizeObserveField(ev.observe_init_error)}`,
       )
       return
     }
@@ -136,7 +183,13 @@ export function startLinuxSandboxViolationMonitor(
     // resolution failed upstream (or an old producer): this channel is
     // best-effort telemetry, so drop rather than guess.
     if (!ev.path.startsWith('/')) return
-    if (!isDenied(ev.path)) return
+    const policy = currentPolicy()
+    if (policy.disabled) return
+
+    const normPath = posix.normalize(ev.path)
+    if (!isDenied(normPath, policy.allowWritePaths, policy.denyWritePaths)) {
+      return
+    }
 
     let command: string | undefined
     if (encodedCommand) {
@@ -146,10 +199,21 @@ export function startLinuxSandboxViolationMonitor(
         /* ignore */
       }
     }
-    if (shouldIgnore(ev.path, command)) return
+    if (shouldIgnore(normPath, command, policy.ignoreViolations)) return
 
+    const safeSyscall =
+      typeof ev.syscall === 'string' && ev.syscall
+        ? sanitizeObserveField(ev.syscall).slice(0, 64)
+        : 'syscall'
+    // Report the path as spelled (after sanitizing control chars/tags) while
+    // evaluating policy and ignore rules against posix.normalize(ev.path).
+    const safePath = sanitizeObserveField(ev.path)
+    const line = `deny ${safeSyscall} ${safePath}`.slice(
+      0,
+      MAX_VIOLATION_LINE_LEN,
+    )
     const violation: SandboxViolationEvent = {
-      line: `deny ${ev.syscall ?? 'syscall'} ${ev.path}`,
+      line,
       command,
       encodedCommand,
       timestamp: new Date(),
@@ -163,8 +227,11 @@ export function startLinuxSandboxViolationMonitor(
   })
 
   let observeSocketPath: string | undefined = sockPath
+  let eventWindowStart = Date.now()
+  let eventsInWindow = 0
 
   const server: Server = createServer(conn => {
+    conn.setTimeout(OBSERVE_SOCKET_IDLE_MS, () => conn.destroy())
     let encodedCommand: string | undefined
     // The observe socket is bind-mounted into the sandbox, so the peer is
     // attacker-controlled: bound our own buffering. A newline-free stream
@@ -193,19 +260,37 @@ export function startLinuxSandboxViolationMonitor(
         const raw = pending.subarray(start, nl).toString('utf8')
         start = nl + 1
         if (!raw) continue
+
+        // Global event rate cap so a noisy/hostile sandbox cannot spin the
+        // host event loop with JSON parsing.
+        const now = Date.now()
+        if (now - eventWindowStart >= 1000) {
+          eventWindowStart = now
+          eventsInWindow = 0
+        }
+        if (++eventsInWindow > MAX_EVENTS_PER_SEC) {
+          continue
+        }
+
         let ev: ObserveEvent
         try {
-          ev = JSON.parse(raw) as ObserveEvent
+          const parsed: unknown = JSON.parse(raw)
+          if (typeof parsed !== 'object' || parsed === null) continue
+          ev = parsed as ObserveEvent
         } catch {
           continue
         }
         // First line from each apply-seccomp instance is the encodedCommand
         // header; subsequent lines may also carry it but the header is
         // authoritative for this connection.
-        if (ev.encodedCommand && encodedCommand === undefined) {
-          encodedCommand = ev.encodedCommand
+        const evCmd =
+          typeof ev.encodedCommand === 'string' && ev.encodedCommand
+            ? ev.encodedCommand
+            : undefined
+        if (evCmd && encodedCommand === undefined) {
+          encodedCommand = evCmd
         }
-        handleEvent(ev, encodedCommand ?? ev.encodedCommand)
+        handleEvent(ev, encodedCommand ?? evCmd)
       }
       if (pending.length - start > MAX_LINE_BYTES) {
         logForDebugging(
@@ -217,12 +302,16 @@ export function startLinuxSandboxViolationMonitor(
         return
       }
       if (start > 0) {
+        // Copy remaining tail so the old multi-KB slab can be GC'd.
         pending =
-          start === pending.length ? Buffer.alloc(0) : pending.subarray(start)
+          start === pending.length
+            ? Buffer.alloc(0)
+            : Buffer.from(pending.subarray(start))
       }
     })
     conn.on('error', () => {})
   })
+  server.maxConnections = MAX_OBSERVE_CONNECTIONS
 
   server.on('error', err => {
     logForDebugging(
@@ -238,6 +327,7 @@ export function startLinuxSandboxViolationMonitor(
     resolveReady()
   })
   server.listen(sockPath, () => resolveReady())
+  server.unref()
 
   const sockets = new Set<Socket>()
   server.on('connection', s => {

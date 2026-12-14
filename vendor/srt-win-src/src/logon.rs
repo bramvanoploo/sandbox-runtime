@@ -52,7 +52,7 @@ struct PipePair {
     runner: OwnedHandle,
 }
 
-fn make_pipe(runner_writes: bool) -> Result<PipePair> {
+fn make_pipe(runner_writes: bool, buf_size: u32) -> Result<PipePair> {
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         bInheritHandle: true.into(),
@@ -61,7 +61,7 @@ fn make_pipe(runner_writes: bool) -> Result<PipePair> {
     let mut read = HANDLE::default();
     let mut write = HANDLE::default();
     unsafe {
-        CreatePipe(&mut read, &mut write, Some(&sa), 0).context("CreatePipe")?;
+        CreatePipe(&mut read, &mut write, Some(&sa), buf_size).context("CreatePipe")?;
     }
     // Wrap immediately so the `?` below can't leak either end.
     let (broker, runner) = if runner_writes {
@@ -117,9 +117,10 @@ pub fn spawn_runner(
     quiet: bool,
 ) -> Result<u32> {
     let cmd_bytes = crate::runner::encode_cmd(cmd)?;
-    let stdin = make_pipe(false)?;
-    let stdout = make_pipe(true)?;
-    let stderr = make_pipe(true)?;
+    let stdin_buf = cmd_bytes.len().clamp(4096, u32::MAX as usize) as u32;
+    let stdin = make_pipe(false, stdin_buf)?;
+    let stdout = make_pipe(true, 0)?;
+    let stderr = make_pipe(true, 0)?;
 
     // Broker-side per-exec desktop on `WinSta0` with an explicit
     // `[broker, srt-sandbox, SY]:GA` DACL. The broker (interactive
@@ -206,9 +207,7 @@ pub fn spawn_runner(
     // (The UTF-8 source is zeroed by `SandboxCred::Drop`; this is a
     // separate heap allocation.) Before any `?` so the scrub runs
     // regardless of `r`.
-    for c in pw_w.iter_mut() {
-        *c = 0;
-    }
+    crate::util::zeroize_slice(&mut pw_w);
     if let Err(e) = r {
         if e.code() == ERROR_LOGON_FAILURE.to_hresult() {
             return Err(anyhow!(
@@ -279,7 +278,6 @@ pub fn spawn_runner(
     if dbg {
         eprintln!("srt-win: spawn_runner: runner resumed; writing spec");
     }
-    child.defuse();
 
     // Close the runner-side pipe ends in the broker so the pumps
     // see EOF when the runner exits.
@@ -287,30 +285,14 @@ pub fn spawn_runner(
     drop(stdout.runner);
     drop(stderr.runner);
 
-    // Write the spec, then close stdin so the runner's
-    // `read_exact` doesn't block waiting for more.
-    {
-        let mut wrote = 0u32;
-        unsafe {
-            WriteFile(stdin.broker.raw(), Some(&cmd_bytes), Some(&mut wrote), None)
-                .context("write RunnerCmd to runner stdin")?;
-        }
-        if wrote as usize != cmd_bytes.len() {
-            return Err(anyhow!(
-                "short write of RunnerCmd ({}/{} bytes)",
-                wrote,
-                cmd_bytes.len()
-            ));
-        }
-    }
-    drop(stdin.broker);
-
-    // Pump stdout/stderr on dedicated threads. `HANDLE` wraps a
-    // `*mut c_void` which is `!Send`; the value is just an opaque
-    // index into the process's handle table, so cast to `isize` for
-    // the move and reconstruct inside the thread. Broker stdio
-    // handles are not OwnedHandle — they're owned by the process,
-    // not us.
+    // Spawn stdout/stderr pumps BEFORE writing `cmd_bytes` so any
+    // early output from the runner (e.g. diagnostics or crash stderr)
+    // can never deadlock the pipe while we are writing stdin.
+    // `HANDLE` wraps a `*mut c_void` which is `!Send`; the value is
+    // just an opaque index into the process's handle table, so cast
+    // to `isize` for the move and reconstruct inside the thread.
+    // Broker stdio handles are not OwnedHandle — they're owned by the
+    // process, not us.
     let bout = std::io::stdout().as_raw().0 as isize;
     let berr = std::io::stderr().as_raw().0 as isize;
     let so = stdout.broker.into_raw().0 as isize;
@@ -328,6 +310,42 @@ pub fn spawn_runner(
             let _ = CloseHandle(h(se));
         }
     });
+
+    // Write the entire spec in a write-all loop, then close stdin so
+    // the runner's `read_exact` doesn't block waiting for more. Keep
+    // `child` armed until the write succeeds so an early write error
+    // terminates the runner instead of orphaning it.
+    let write_res: Result<()> = (|| {
+        let mut off = 0usize;
+        while off < cmd_bytes.len() {
+            let mut wrote = 0u32;
+            unsafe {
+                WriteFile(
+                    stdin.broker.raw(),
+                    Some(&cmd_bytes[off..]),
+                    Some(&mut wrote),
+                    None,
+                )
+                .context("write RunnerCmd to runner stdin")?;
+            }
+            if wrote == 0 {
+                return Err(anyhow!(
+                    "short write of RunnerCmd ({off}/{} bytes)",
+                    cmd_bytes.len()
+                ));
+            }
+            off += wrote as usize;
+        }
+        Ok(())
+    })();
+    drop(stdin.broker);
+    if let Err(e) = write_res {
+        drop(child);
+        let _ = t_out.join();
+        let _ = t_err.join();
+        return Err(e);
+    }
+    child.defuse();
 
     let rc = unsafe { WaitForSingleObject(child.process(), INFINITE) };
     if rc != WAIT_OBJECT_0 {

@@ -13,7 +13,15 @@ srt --debug curl https://example.com
 
 # Use a custom settings file
 srt --settings /path/to/srt-settings.json npm install
+
+# Run a shell command string directly
+srt -c "echo hello && pwd"
+
+# Stream live JSON config updates over a control file descriptor
+srt --control-fd 3 3<updates.jsonl my-agent
 ```
+
+Flags appearing after the command name (e.g. `srt node -v`) are passed through to the child command rather than parsed by `srt`. On Windows, `srt windows-install` and `srt windows-uninstall` manage the machine-wide setup.
 
 ### Example: Sandboxing Local MCP Servers
 
@@ -85,6 +93,8 @@ await sandbox.reset()
 ```
 
 Each instance owns its proxy ports, credentials, permissions, and violation store, so updating or resetting one instance does not affect another. Do not share an instance across independent sessions. On Windows, `createSandboxManager()` rejects initialization because filesystem ACL ownership is process-wide — use `SandboxManager` instead.
+
+**Dynamic updates:** `updateConfig(newConfig)` hot-swaps `network.allowedDomains`/`deniedDomains`, port rules, `network.parentProxy`, and `credentials` `injectHosts` for already-running sandboxed children — the proxies read config per request, so no rebind is needed. Proxy topology (`network.httpProxyPort`/`socksProxyPort`) and `mitmProxy` (while `tlsTerminate` CA is active) are fixed at `initialize()`: changing them throws — call `reset()` + `initialize()` to apply a new topology.
 
 ### Key Exports
 
