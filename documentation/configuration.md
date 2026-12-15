@@ -6,7 +6,7 @@ By default, `srt` loads configuration from `~/.srt-settings.json`. You can pass 
 srt --settings /path/to/srt-settings.json <command>
 ```
 
-Unknown keys in any configuration block are rejected (`.strict()` validation) so typos in security rules fail loudly instead of being silently ignored.
+Unknown keys in any configuration block are rejected (`.strict()` validation) so typos in security rules fail loudly instead of being silently ignored. The one exception: a legacy top-level `windows` block (Windows support was removed) is dropped with a warning rather than rejected, so old config files keep loading.
 
 ## Complete Example
 

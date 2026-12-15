@@ -8,7 +8,7 @@ import {
   type ISandboxManager,
 } from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
-import { isLinux, isMacOS, isWindows } from '../helpers/platform.js'
+import { isLinux, isMacOS } from '../helpers/platform.js'
 import { spawnAsync } from '../helpers/spawn.js'
 
 const config: SandboxRuntimeConfig = {
@@ -150,15 +150,5 @@ describe('independent sandbox managers', () => {
       }
     },
     15_000,
-  )
-
-  it.if(isWindows)(
-    'fails closed until Windows ACL ownership can support independent managers',
-    async () => {
-      await rejects(
-        createSandboxManager().initialize(config),
-        /Use SandboxManager on Windows/,
-      )
-    },
   )
 })

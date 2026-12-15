@@ -446,15 +446,6 @@ describe('network.filterRequest', () => {
         expect(socksConnectReply[1]).not.toBe(0x00)
         expect(httpUpConnectHit).toBe(false)
         blockedFlag = false
-
-        // 4) Proxied GET http://external.example/srt.crl is NOT hijacked by CRL_PATH
-        const crlProxyRes = await curl(
-          port,
-          `http://127.0.0.1:${httpPort}/srt.crl`,
-        )
-        expect(crlProxyRes.headers['content-type']).not.toBe(
-          'application/pkix-crl',
-        )
       } finally {
         await socks.close()
         await new Promise<void>(r => socksTcp.close(() => r()))

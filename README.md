@@ -4,7 +4,6 @@ Lightweight OS-level sandboxing for enforcing filesystem and network restriction
 
 - **macOS:** `sandbox-exec` with dynamically generated Seatbelt profiles
 - **Linux:** `bubblewrap` (`bwrap`) with network namespace isolation and `seccomp` BPF Unix socket filtering
-- **Windows (alpha):** dedicated `srt-sandbox` account with Windows Filtering Platform (WFP) egress/ingress fencing and NTFS ACLs
 
 ## Key Capabilities
 
@@ -19,7 +18,6 @@ Lightweight OS-level sandboxing for enforcing filesystem and network restriction
 - **macOS:** No additional dependencies.
 - **Linux:** `bubblewrap` and `socat` on your `PATH` (e.g. `apt-get install bubblewrap socat`, `dnf install bubblewrap socat`, or `pacman -S bubblewrap socat`).
   - *Ubuntu 24.04+:* if unprivileged user namespaces are restricted by AppArmor, run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` or add an AppArmor profile granting `userns`.
-- **Windows (alpha):** No external dependencies, but requires a one-time elevated `windows-install` step (see [Windows Support](./documentation/windows.md)).
 
 ## Installation
 
@@ -82,7 +80,6 @@ For multi-session processes on macOS/Linux, use `createSandboxManager()` to isol
 - [Configuration](./documentation/configuration.md) — `~/.srt-settings.json`, network/filesystem rules, TLS termination, platform options, and recipes
 - [Usage & API](./documentation/usage.md) — CLI flags, library API, independent sessions, MCP server sandboxing, and troubleshooting tips
 - [Architecture & Security](./documentation/architecture-and-security.md) — OS isolation model, Linux seccomp filtering, violation monitoring, and security limitations
-- [Windows Support (Alpha)](./documentation/windows.md) — setup, WFP/NTFS security model, TLS termination, configuration, limitations, and uninstall
 - [Development](./documentation/development.md) — local build, tests, linting, seccomp binaries, and source layout
 
 ## Credits & Acknowledgements

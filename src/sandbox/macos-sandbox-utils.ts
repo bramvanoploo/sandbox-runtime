@@ -230,7 +230,7 @@ function generateMoveBlockingRules(
       }
 
       // Extract the static prefix and block ancestor moves (deduped)
-      const baseDir = globBaseDir(normalizedPath, false)
+      const baseDir = globBaseDir(normalizedPath)
       if (baseDir) {
         pushLiteral(baseDir)
         for (const ancestorDir of getAncestorDirectories(baseDir)) {
@@ -344,7 +344,7 @@ function generateReadRules(
   // directly (e.g. `/work/**` over `/work/public`).
   for (const normalized of normalizedDenies) {
     if (containsGlobChars(normalized)) {
-      const baseDir = globBaseDir(normalized, false)
+      const baseDir = globBaseDir(normalized)
       const subpathReStr = globToSubpathRegex(normalized)
       const exactRe = new RegExp(globToRegex(normalized))
       const shouldReemit =
@@ -429,7 +429,7 @@ function generateReadRules(
     // `/Users/alice/**/.env` when `/Users/alice/project` is writable).
     const denyUnderWrite = normalizedDenies.filter(nd => {
       if (containsGlobChars(nd)) {
-        const baseDir = globBaseDir(nd, false)
+        const baseDir = globBaseDir(nd)
         const exactRe = new RegExp(globToRegex(nd))
         return normalizedWriteAllows.some(w => {
           if (containsGlobChars(w)) return true

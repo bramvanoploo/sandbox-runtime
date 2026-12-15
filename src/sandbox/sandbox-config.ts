@@ -5,7 +5,7 @@
 
 import type { FilterRequestCallback } from './request-filter.js'
 
-import { isAbsolute, win32 } from 'node:path'
+import { isAbsolute } from 'node:path'
 import { z } from 'zod/v3'
 import { isInjectHostCoveredByAllowedDomains } from './domain-pattern.js'
 
@@ -777,84 +777,6 @@ export const IgnoreViolationsConfigSchema = z
   )
 
 /**
- * Configuration for locating/invoking the `srt-win` helper (Windows
- * only). An embedder that links `srt-win`'s CLI into its own
- * multicall binary points `path` at that binary; spawns then pass
- * `--srt-win` as `argv[1]` (see `SRT_WIN_DISPATCH_ARG1` in
- * `windows-sandbox-utils.ts` / `srt_win::SRT_WIN_DISPATCH_ARG1`) so
- * the embedder's dispatcher can route to `srt_win::run_from_args`.
- * Windows cannot reliably preserve a spoofed `argv[0]` across
- * `CreateProcessWithLogonW` / `ShellExecuteExW(runas)`, so dispatch
- * keys on `argv[1]`, not on `argv[0]` like
- * {@link SeccompConfigSchema} does on Linux.
- */
-const srtWinPathSchema = z
-  .string()
-  .min(1, 'Path cannot be empty')
-  .refine(val => isAbsolute(val) || win32.isAbsolute(val), {
-    message: 'Binary path must be absolute',
-  })
-
-export const SrtWinConfigSchema = z
-  .object({
-    path: srtWinPathSchema
-      .optional()
-      .describe(
-        'Path to the srt-win binary. When unset, getSrtWinPath() resolves ' +
-          'the packaged vendor/srt-win/<arch>/srt-win.exe. When set, the ' +
-          'binary is spawned with the `--srt-win` argv[1] sentinel so a ' +
-          "multicall dispatcher can route to srt-win's CLI.",
-      ),
-  })
-  .strict()
-
-/**
- * Windows-specific configuration schema. See
- * `windows-sandbox-utils.ts` for the install flow these settings
- * must agree with.
- *
- * Canonical: `sublayerGuid`; the `wfpSublayerGuid` alias is resolved
- * at read sites (`sublayerGuid ?? wfpSublayerGuid`) rather than via
- * `.transform()` so this stays a plain `ZodObject` for consumers that
- * `.extend()`/`.shape` it.
- */
-export const WindowsConfigSchema = z
-  .object({
-    sublayerGuid: z
-      .string()
-      .uuid()
-      .optional()
-      .describe(
-        'WFP sublayer GUID under which the filters were installed. Omit to ' +
-          'use the srt-win compile-time default. Set this when filters were ' +
-          'installed by enterprise tooling under a custom sublayer.',
-      ),
-    wfpSublayerGuid: z
-      .string()
-      .uuid()
-      .optional()
-      .describe('Deprecated alias for sublayerGuid.'),
-    proxyPortRange: z
-      .tuple([z.number().int().min(1), z.number().int().max(65535)])
-      .refine(([lo, hi]) => lo <= hi && hi - lo <= 64, {
-        message: 'low must be ≤ high and range width ≤ 64',
-      })
-      .optional()
-      .describe(
-        'Inclusive [low, high] port range the JS mux proxy listeners bind ' +
-          'inside. MUST match the range passed to `srt-win install ' +
-          '--proxy-port-range` (default 60080–60089) — the WFP loopback ' +
-          'permit only covers ports in that range.',
-      ),
-    srtWin: SrtWinConfigSchema.optional().describe(
-      'How to locate/invoke the srt-win helper binary. Omit to resolve the ' +
-        'packaged vendor binary; set when embedding srt-win into a multicall ' +
-        'binary.',
-    ),
-  })
-  .strict()
-
-/**
  * Seccomp configuration schema (Linux only)
  */
 const SeccompConfigSchema = z
@@ -955,9 +877,11 @@ export const SandboxRuntimeConfigSchema = z
         'Linux only: absolute path to the socat binary. ' +
           'When set, this path is used directly instead of resolving "socat" via PATH.',
       ),
-    windows: WindowsConfigSchema.optional().describe(
-      'Windows-specific settings (WFP sublayer, proxy port range).',
-    ),
+    // Windows support was removed. A legacy top-level `windows` block from an
+    // older config is dropped with a warning instead of failing strict
+    // validation — it never carried restrictions, so stripping it cannot
+    // weaken a policy. Every other unknown key still fails loudly.
+    windows: z.unknown().optional(),
   })
   // Fail loudly on unknown keys at every level (same policy as
   // CredentialsConfigSchema): a typo in a security rule — "denyread", a
@@ -1137,6 +1061,14 @@ export const SandboxRuntimeConfigSchema = z
       })
     }
   })
+  .transform(({ windows, ...rest }) => {
+    if (windows !== undefined) {
+      console.warn(
+        'Ignoring legacy "windows" configuration block: Windows support was removed.',
+      )
+    }
+    return rest
+  })
 
 // Export inferred types
 export type ParentProxyConfig = z.infer<typeof ParentProxyConfigSchema>
@@ -1152,6 +1084,4 @@ export type IgnoreViolationsConfig = z.infer<
   typeof IgnoreViolationsConfigSchema
 >
 export type SeccompConfig = z.infer<typeof SeccompConfigSchema>
-export type SrtWinConfig = z.infer<typeof SrtWinConfigSchema>
-export type WindowsConfig = z.infer<typeof WindowsConfigSchema>
 export type SandboxRuntimeConfig = z.infer<typeof SandboxRuntimeConfigSchema>

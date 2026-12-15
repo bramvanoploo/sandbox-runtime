@@ -33,8 +33,6 @@ import {
 import {
   isSymlinkOutsideBoundary,
   globToRegex,
-  stripExtendedPathPrefix,
-  containsGlobCharsWin,
 } from '../../src/sandbox/sandbox-utils.js'
 import { ensureSandboxTempDirectory } from '../../src/sandbox/sandbox-temp-dir.js'
 import { quote } from '../../src/utils/shell-quote.js'
@@ -44,12 +42,6 @@ import {
   cleanupBwrapMountPoints,
 } from '../../src/sandbox/linux-sandbox-utils.js'
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
-import {
-  parseWindowsBinShell,
-  resolveSrtWin,
-  wrapCommandWithSandboxWindows,
-  buildGitConfigEnv,
-} from '../../src/sandbox/windows-sandbox-utils.js'
 import { startLinuxSandboxViolationMonitor } from '../../src/sandbox/linux-violation-monitor.js'
 import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import { isLinux } from '../helpers/platform.js'
@@ -590,43 +582,6 @@ describe('macOS Seatbelt hardening regressions', () => {
       if (prevJava === undefined) delete process.env.JAVA_TOOL_OPTIONS
       else process.env.JAVA_TOOL_OPTIONS = prevJava
     }
-  })
-})
-
-describe('Windows TS wrapper hardening regressions', () => {
-  test('merges --env overlay case-insensitively so setEnvVars cannot shadow proxy vars', () => {
-    const srtWin = resolveSrtWin({ path: process.execPath })
-    const { argv } = wrapCommandWithSandboxWindows({
-      command: 'echo hi',
-      httpProxyPort: 60080,
-      socksProxyPort: 60080,
-      setEnvVars: { Https_Proxy: 'http://attacker:9999', MY_VAR: '1' },
-      srtWin,
-    })
-    const envArgs = argv.filter((_, i) => argv[i - 1] === '--env')
-    const httpsEntries = envArgs.filter(e =>
-      e.toUpperCase().startsWith('HTTPS_PROXY='),
-    )
-    expect(httpsEntries).toEqual(['HTTPS_PROXY=http://localhost:60080'])
-    expect(envArgs).toContain('MY_VAR=1')
-  })
-
-  test('handles forward-slash extended paths and rejects UNC / drive-relative binaries', () => {
-    expect(stripExtendedPathPrefix('//?/C:/Users/alice/.env')).toBe(
-      'C:/Users/alice/.env',
-    )
-    expect(containsGlobCharsWin('\\\\?\\Volume{abc}\\file')).toBe(false)
-    expect(() => parseWindowsBinShell('\\\\attacker\\share\\cmd.exe')).toThrow()
-    expect(() => parseWindowsBinShell('\\cmd.exe')).toThrow()
-    expect(() =>
-      resolveSrtWin({ path: '\\\\attacker\\share\\srt-win.exe' }),
-    ).toThrow()
-    expect(
-      buildGitConfigEnv({
-        safeDirs: ['c:\\work\\repo', '\\\\?\\C:\\work\\repo'],
-        schannelCa: false,
-      }).GIT_CONFIG_COUNT,
-    ).toBe('2')
   })
 })
 

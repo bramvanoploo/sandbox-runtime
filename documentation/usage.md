@@ -21,7 +21,7 @@ srt -c "echo hello && pwd"
 srt --control-fd 3 3<updates.jsonl my-agent
 ```
 
-Flags appearing after the command name (e.g. `srt node -v`) are passed through to the child command rather than parsed by `srt`. On Windows, `srt windows-install` and `srt windows-uninstall` manage the machine-wide setup.
+Flags appearing after the command name (e.g. `srt node -v`) are passed through to the child command rather than parsed by `srt`.
 
 ### Example: Sandboxing Local MCP Servers
 
@@ -92,16 +92,15 @@ const command = await sandbox.wrapWithSandbox('curl https://example.com')
 await sandbox.reset()
 ```
 
-Each instance owns its proxy ports, credentials, permissions, and violation store, so updating or resetting one instance does not affect another. Do not share an instance across independent sessions. On Windows, `createSandboxManager()` rejects initialization because filesystem ACL ownership is process-wide — use `SandboxManager` instead.
+Each instance owns its proxy ports, credentials, permissions, and violation store, so updating or resetting one instance does not affect another. Do not share an instance across independent sessions.
 
 **Dynamic updates:** `updateConfig(newConfig)` hot-swaps `network.allowedDomains`/`deniedDomains`, port rules, `network.parentProxy`, and `credentials` `injectHosts` for already-running sandboxed children — the proxies read config per request, so no rebind is needed. Proxy topology (`network.httpProxyPort`/`socksProxyPort`) and `mitmProxy` (while `tlsTerminate` CA is active) are fixed at `initialize()`: changing them throws — call `reset()` + `initialize()` to apply a new topology.
 
 ### Key Exports
 
 - **Managers & tracking:** `SandboxManager`, `createSandboxManager`, `SandboxViolationStore`
-- **Config types & schemas:** `SandboxRuntimeConfig`, `NetworkConfig`, `FilesystemConfig`, `CredentialsConfig`, `IgnoreViolationsConfig`, `WindowsConfig` (and corresponding `*Schema` Zod validators)
+- **Config types & schemas:** `SandboxRuntimeConfig`, `NetworkConfig`, `FilesystemConfig`, `CredentialsConfig`, `IgnoreViolationsConfig` (and corresponding `*Schema` Zod validators)
 - **Restriction & filter types:** `SandboxAskCallback`, `FsReadRestrictionConfig`, `FsWriteRestrictionConfig`, `NetworkRestrictionConfig`, `FilterRequestCallback`, `RequestDecision`
-- **Windows helpers:** `installWindowsSandbox`, `uninstallWindowsSandbox`, `windowsTrustCa` (see [Windows Support](./windows.md))
 
 See [`src/index.ts`](../src/index.ts) for the full export list.
 

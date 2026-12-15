@@ -70,37 +70,15 @@ export type MitmCA = {
   /** Per-hostname cache of TLS SecureContexts wrapping the leaf certs. */
   secureContexts: Map<string, SecureContext>
   /**
-   * DER-encoded empty CRL signed by this CA. Schannel (Windows System32
-   * curl, git's default backend, cargo) checks revocation on every leaf and
-   * hard-fails when a CRL Distribution Point can't be reached — see
-   * `crlUrl`. Serving this at that URL turns "revocation unknown" into
-   * "checked; not revoked" without a per-tool `--ssl-no-revoke` /
-   * `schannelCheckRevoke=false` / `CARGO_HTTP_CHECK_REVOKE=false`.
-   */
-  crlDer: Buffer
-  /**
-   * URL every minted leaf's `cRLDistributionPoints` extension points at
-   * (`http://127.0.0.1:<proxyPort>/srt.crl`). Set by sandbox-manager on
-   * Windows once the local mux port is bound; the proxy answers a plain
-   * GET on that path with `crlDer`. Left unset on Linux/macOS (child sees
-   * the proxy at a different port under bwrap --unshare-net, so a
-   * host-namespace URL would be unreachable) and when the HTTP proxy is
-   * external — in both cases leaves carry no CDP, i.e. pre-CRL behaviour.
-   */
-  crlUrl?: string
-  /**
    * True when SRT generated this CA into a temp directory. disposeMitmCASync()
    * removes that directory; user-supplied CAs are left alone.
    */
   ephemeral: boolean
 }
 
-/** Origin-form path the HTTP proxy answers with `crlDer`. */
-export const CRL_PATH = '/srt.crl'
-
 /**
  * Return the CA's Subject Key Identifier as raw bytes for use as an
- * authorityKeyIdentifier.keyIdentifier (leaf certs and the CRL both need it).
+ * authorityKeyIdentifier.keyIdentifier on leaf certs.
  *
  * node-forge stores a cert's subjectKeyIdentifier extension value as a *hex
  * string* (both for in-memory certs and certs parsed from PEM), but expects
@@ -142,22 +120,15 @@ export function signCertificateNative(
   cert.signatureOid = oid
   cert.tbsCertificate = getTBSCertificate(cert)
   const tbsDer = asn1.toDer(cert.tbsCertificate).getBytes()
-  cert.signature = rsaSha256SignNative(tbsDer, keyPem)
+  cert.signature = cryptoSign(
+    'sha256',
+    Buffer.from(tbsDer, 'binary'),
+    keyPem,
+  ).toString('binary')
   // Match cert.sign()'s side effect so callers that read cert.md see the same
   // populated digest a forge-signed cert would carry.
   cert.md = md.sha256.create()
   cert.md.update(tbsDer)
-}
-
-/**
- * RSASSA-PKCS1-v1_5 / SHA-256 sign of a forge binary-string `der` with the
- * PEM-encoded RSA private key `keyPem`, returning the signature as a forge
- * binary string. Native equivalent of `forgeKey.sign(sha256Digest)`.
- */
-function rsaSha256SignNative(der: string, keyPem: string): string {
-  return cryptoSign('sha256', Buffer.from(der, 'binary'), keyPem).toString(
-    'binary',
-  )
 }
 
 /**
@@ -279,108 +250,6 @@ function writeTrustBundle(
   return path
 }
 
-/**
- * Build a DER-encoded X.509 v2 CRL, signed by `key`, listing zero revoked
- * certificates. `nextUpdate` is the CA's `notAfter` (or now+1d if the CA is
- * already expired) so a single per-session CRL stays fresh for the CA's
- * lifetime.
- *
- * node-forge has no CRL builder, so this hand-assembles the RFC 5280 §5.1
- * `CertificateList` from asn1 primitives — the same approach the library
- * uses internally for certificates. Carries the two extensions RFC 5280
- * §5.2 says conforming issuers MUST include: `authorityKeyIdentifier`
- * (matching the CA's SKI) and `cRLNumber`.
- */
-function generateEmptyCrl(cert: forge.pki.Certificate, keyPem: string): Buffer {
-  const SHA256_RSA = pki.oids.sha256WithRSAEncryption
-  const sigAlg = () =>
-    seq([
-      asn1.create(
-        C.UNIVERSAL,
-        T.OID,
-        false,
-        asn1.oidToDer(SHA256_RSA).getBytes(),
-      ),
-      asn1.create(C.UNIVERSAL, T.NULL, false, ''),
-    ])
-
-  // extnValue is the DER of the extension's own ASN.1, wrapped in an
-  // OCTET STRING at the Extension level.
-  const ext = (oid: string, value: forge.asn1.Asn1) =>
-    seq([
-      asn1.create(C.UNIVERSAL, T.OID, false, asn1.oidToDer(oid).getBytes()),
-      asn1.create(
-        C.UNIVERSAL,
-        T.OCTETSTRING,
-        false,
-        asn1.toDer(value).getBytes(),
-      ),
-    ])
-  const crlExtensions = asn1.create(C.CONTEXT_SPECIFIC, 0, true, [
-    seq([
-      // authorityKeyIdentifier ::= SEQUENCE { [0] KeyIdentifier }
-      ext(
-        pki.oids.authorityKeyIdentifier,
-        seq([asn1.create(C.CONTEXT_SPECIFIC, 0, false, caSubjectKeyId(cert))]),
-      ),
-      // cRLNumber ::= INTEGER — one CRL per CA per session, so a fixed 1.
-      ext('2.5.29.20', asn1.create(C.UNIVERSAL, T.INTEGER, false, '\x01')),
-    ]),
-  ])
-
-  const now = new Date()
-  const caEnd = cert.validity.notAfter
-  const nextUpdate = caEnd > now ? caEnd : daysFromNow(1)
-
-  const tbsCertList = seq([
-    // version v2 == INTEGER 1 (required when crlExtensions is present)
-    asn1.create(C.UNIVERSAL, T.INTEGER, false, '\x01'),
-    sigAlg(),
-    // Issuer Name: RFC 5280 §5.1.2.3 requires this match the CA subject
-    // byte-for-byte. node-forge normalises DN attributes on parse (its
-    // certificateFromPem re-encodes via distinguishedNameToAsn1 too, so the
-    // "original" DER isn't recoverable via the library), which means a
-    // user-supplied CA whose subject uses e.g. multi-valued RDNs or a
-    // non-canonical string type could produce a differently-encoded issuer
-    // here. Schannel matches on AKI keyid (present above) not issuer DN, and
-    // the ephemeral CA is generated by the same encoder, so this holds in
-    // practice; noted for completeness.
-    pki.distinguishedNameToAsn1(cert.subject),
-    asn1Time(now),
-    asn1Time(nextUpdate),
-    // revokedCertificates: OMITTED. RFC 5280: "When there are no revoked
-    // certificates, the revoked certificates list MUST be absent."
-    crlExtensions,
-  ])
-
-  const sig = rsaSha256SignNative(asn1.toDer(tbsCertList).getBytes(), keyPem)
-
-  const crl = seq([
-    tbsCertList,
-    sigAlg(),
-    // BIT STRING: leading 0x00 = zero unused bits.
-    asn1.create(C.UNIVERSAL, T.BITSTRING, false, '\x00' + sig),
-  ])
-  return Buffer.from(asn1.toDer(crl).getBytes(), 'binary')
-}
-
-const C = asn1.Class
-const T = asn1.Type
-function seq(v: forge.asn1.Asn1[]): forge.asn1.Asn1 {
-  return asn1.create(C.UNIVERSAL, T.SEQUENCE, true, v)
-}
-/** UTCTime for years <2050, GeneralizedTime otherwise (RFC 5280 §4.1.2.5). */
-function asn1Time(d: Date): forge.asn1.Asn1 {
-  return d.getUTCFullYear() < 2050
-    ? asn1.create(C.UNIVERSAL, T.UTCTIME, false, asn1.dateToUtcTime(d))
-    : asn1.create(
-        C.UNIVERSAL,
-        T.GENERALIZEDTIME,
-        false,
-        asn1.dateToGeneralizedTime(d),
-      )
-}
-
 function loadCA(
   certPath: string,
   keyPath: string,
@@ -423,9 +292,7 @@ function loadCA(
     )
   }
 
-  // Generate CRL before creating temp dirs so signing failures leak nothing.
   const subjectKeyId = caSubjectKeyId(cert)
-  const crlDer = generateEmptyCrl(cert, keyPem)
 
   // The CA files are the user's; the trust bundle still needs an SRT-owned
   // directory of its own.
@@ -444,7 +311,6 @@ function loadCA(
     subjectKeyId,
     leafCerts: new Map(),
     secureContexts: new Map(),
-    crlDer,
     ephemeral: false,
   }
 }
@@ -468,7 +334,6 @@ function generateEphemeralCA(extraCaCertPaths?: string[]): MitmCA {
       name: 'keyUsage',
       critical: true,
       keyCertSign: true,
-      cRLSign: true,
       digitalSignature: true,
     },
     { name: 'subjectKeyIdentifier' },
@@ -478,7 +343,6 @@ function generateEphemeralCA(extraCaCertPaths?: string[]): MitmCA {
 
   const certPem = pki.certificateToPem(cert)
   const subjectKeyId = caSubjectKeyId(cert)
-  const crlDer = generateEmptyCrl(cert, keyPem)
 
   // Write cert + trust bundle to a readable dir, and isolate the ephemeral
   // CA private key in its own 0o700 dir so dirname(SSL_CERT_FILE) never
@@ -503,7 +367,6 @@ function generateEphemeralCA(extraCaCertPaths?: string[]): MitmCA {
     subjectKeyId,
     leafCerts: new Map(),
     secureContexts: new Map(),
-    crlDer,
     ephemeral: true,
   }
 }

@@ -6,10 +6,8 @@ import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
 /**
  * End-to-end: SandboxManager.initialize() starts the mux, then we drive
  * both protocols against the SAME port and check the real HTTP/SOCKS
- * backends respond. Runs on all platforms; on Windows the HTTP backend
- * uses a localhost TCP port inside the WFP range, elsewhere a unix
- * socket. Uses a denied host so no real egress happens — the test only
- * needs to see the protocol-correct refusal.
+ * backends respond. Uses a denied host so no real egress happens — the
+ * test only needs to see the protocol-correct refusal.
  */
 describe('mux-proxy end-to-end via SandboxManager', () => {
   let port: number

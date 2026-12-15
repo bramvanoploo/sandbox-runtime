@@ -21,91 +21,33 @@ export function containsGlobChars(pathPattern: string): boolean {
 }
 
 /**
- * Windows-specific glob-char check. `[` and `]` are NOT
- * metachars here — they are legal in Win32 filenames, so a
- * literal `C:\app\[prod].env` must route to the literal-path
- * branch, not glob expansion (where it would match nothing and
- * be silently dropped). Only `*` and `?` trigger expansion.
- */
-export function containsGlobCharsWin(p: string): boolean {
-  // Ignore a leading Win32 extended-length prefix (`\\?\` or `//?/`) whose
-  // `?` is a literal namespace sigil rather than a glob wildcard.
-  const body = p.replace(/^[/\\]{2}\?[/\\]/, '')
-  return body.includes('*') || body.includes('?')
-}
-
-/** Platform-appropriate glob-char check. */
-function containsGlobCharsForPlatform(p: string): boolean {
-  return getPlatform() === 'windows'
-    ? containsGlobCharsWin(p)
-    : containsGlobChars(p)
-}
-
-/**
- * Strip the Win32 `\\?\` extended-path prefix so the residue is
- * a conventional absolute path (drive-letter or UNC) with no `?`
- * for the glob-char check to misclassify. `\\?\UNC\srv\share\f`
- * → `\\srv\share\f`; `\\?\C:\f` → `C:\f`; anything else → input.
- * The UNC marker is matched case-insensitively (Windows accepts
- * `\\?\unc\…` in any casing; a case-sensitive check would fall
- * through to the 4-char strip and yield a cwd-relative residue).
- */
-export function stripExtendedPathPrefix(p: string): string {
-  if (/^[/\\]{2}\?[/\\]unc[/\\]/i.test(p)) {
-    return '\\\\' + p.slice(8)
-  }
-  if (/^[/\\]{2}\?[/\\](?=[A-Za-z]:)/.test(p)) {
-    return p.slice(4)
-  }
-  return p
-}
-
-/**
- * Remove trailing /** (or \** on Windows) glob suffix from a path pattern
+ * Remove trailing /** glob suffix from a path pattern
  * when no earlier glob metacharacters remain, since dir/** just means
  * "directory and everything under it". If earlier glob characters are present
  * (e.g. /Users/*\/.ssh/**), keep the suffix so regex/expansion still matches
  * descendants.
  */
 export function removeTrailingGlobSuffix(pathPattern: string): string {
-  const stripped =
-    getPlatform() === 'windows'
-      ? pathPattern.replace(/[/\\]\*\*$/, '')
-      : pathPattern.replace(/\/\*\*$/, '')
+  const stripped = pathPattern.replace(/\/\*\*$/, '')
   if (stripped === pathPattern) return pathPattern || '/'
-  if (containsGlobCharsForPlatform(stripped)) return pathPattern
+  if (containsGlobChars(stripped)) return pathPattern
   return stripped || '/'
 }
 
 /**
  * Extract the static base directory before any glob characters, or undefined
- * if the glob starts at the filesystem root (or Windows drive root).
+ * if the glob starts at the filesystem root.
  */
-export function globBaseDir(
-  normalizedPattern: string,
-  isWindows = getPlatform() === 'windows',
-): string | undefined {
-  const splitRe = isWindows ? /[*?]/ : /[*?[\]]/
-  const staticPrefix = normalizedPattern.split(splitRe)[0]
+export function globBaseDir(normalizedPattern: string): string | undefined {
+  const staticPrefix = normalizedPattern.split(/[*?[\]]/)[0]
   if (!staticPrefix || staticPrefix === '/') return undefined
   let baseDir: string
-  if (
-    staticPrefix.endsWith('/') ||
-    (isWindows && staticPrefix.endsWith('\\'))
-  ) {
-    baseDir = /^[A-Za-z]:[/\\]$/.test(staticPrefix)
-      ? staticPrefix
-      : staticPrefix.slice(0, -1)
+  if (staticPrefix.endsWith('/')) {
+    baseDir = staticPrefix.slice(0, -1)
   } else {
-    baseDir = isWindows
-      ? path.win32.dirname(staticPrefix)
-      : path.dirname(staticPrefix)
+    baseDir = path.dirname(staticPrefix)
   }
-  if (
-    !baseDir ||
-    baseDir === '/' ||
-    (isWindows && /^[A-Za-z]:[/\\]?$/.test(baseDir))
-  ) {
+  if (!baseDir || baseDir === '/') {
     return undefined
   }
   return baseDir
@@ -128,11 +70,7 @@ export function isSymlinkOutsideBoundary(
   originalPath: string,
   resolvedPath: string,
 ): boolean {
-  const isWin = getPlatform() === 'windows'
-  const norm = (p: string) => {
-    const s = isWin ? p.replace(/\\/g, '/').toLowerCase() : p
-    return s.length > 1 ? s.replace(/\/+$/, '') : s
-  }
+  const norm = (p: string) => (p.length > 1 ? p.replace(/\/+$/, '') : p)
   const normalizedOriginal = norm(path.normalize(originalPath))
   const normalizedResolved = norm(path.normalize(resolvedPath))
 
@@ -158,16 +96,15 @@ export function isSymlinkOutsideBoundary(
     return false
   }
 
-  // If resolved path is root ("/" or "C:/") it's outside expected boundaries
-  if (normalizedResolved === '/' || /^[a-z]:\/?$/i.test(normalizedResolved)) {
+  // If resolved path is root ("/") it's outside expected boundaries
+  if (normalizedResolved === '/') {
     return true
   }
 
-  // If resolved path is very short (single component like /tmp, /usr, /var, or C:/Windows),
+  // If resolved path is very short (single component like /tmp, /usr, /var),
   // it's likely outside expected boundaries
   const resolvedParts = normalizedResolved.split('/').filter(Boolean)
-  const minDepth = /^[a-z]:/i.test(normalizedResolved) ? 2 : 1
-  if (resolvedParts.length <= minDepth) {
+  if (resolvedParts.length <= 1) {
     return true
   }
 
@@ -216,43 +153,14 @@ export function isSymlinkOutsideBoundary(
 }
 
 /**
- * Expand a leading `~` to the home directory. Handles bare `~`,
- * `~/…`, and (on Windows only) the `~\…` form so callers don't each
- * open-code the variants. `~\` is gated to Windows because `\` is a
- * valid POSIX filename byte — `~\foo` is a legal relative filename
- * on Linux/macOS and must NOT tilde-expand there.
+ * Expand a leading `~` to the home directory. Handles bare `~` and `~/…`.
  */
 export function expandTilde(p: string): string {
   if (p === '~') return homedir()
-  if (
-    p.startsWith('~/') ||
-    (getPlatform() === 'windows' && p.startsWith('~\\'))
-  ) {
+  if (p.startsWith('~/')) {
     return homedir() + p.slice(1)
   }
   return p
-}
-
-/**
- * Expand Windows-style `%USERPROFILE%` / `%HOMEDRIVE%` / `%HOMEPATH%`
- * references to the real user's home directory. Case-insensitive;
- * idempotent. Applied by {@link normalizePathForSandbox}'s Windows
- * pre-processing so every filesystem-config path field
- * (`allowRead`/`allowWrite`/`denyRead`/`denyWrite`) accepts these
- * forms uniformly.
- *
- * `%HOMEPATH%` is drive-RELATIVE (`\Users\name`) and `%HOMEDRIVE%` is
- * the drive-only (`C:`) — the split matches how cmd.exe defines them,
- * so `%HOMEDRIVE%%HOMEPATH%` composes to the full home path.
- */
-function expandWindowsEnvRefs(p: string): string {
-  const home = homedir()
-  const drive = /^[A-Za-z]:/.test(home) ? home.slice(0, 2) : ''
-  const homePath = drive ? home.slice(2) : home
-  return p
-    .replace(/%USERPROFILE%/gi, home)
-    .replace(/%HOMEDRIVE%/gi, drive)
-    .replace(/%HOMEPATH%/gi, homePath)
 }
 
 /**
@@ -268,16 +176,6 @@ function expandWindowsEnvRefs(p: string): string {
  */
 export function normalizePathForSandbox(pathPattern: string): string {
   const cwd = process.cwd()
-  // Windows pre-processing: expand `%USERPROFILE%` / `%HOMEDRIVE%` /
-  // `%HOMEPATH%`, strip the `\\?\` / `\\?\UNC\` extended prefix (its
-  // `?` is a literal, not a glob char), and uppercase the drive
-  // letter so `c:\…` and `C:\…` normalize identically.
-  if (getPlatform() === 'windows') {
-    pathPattern = stripExtendedPathPrefix(expandWindowsEnvRefs(pathPattern))
-    if (/^[a-z]:/.test(pathPattern)) {
-      pathPattern = pathPattern[0].toUpperCase() + pathPattern.slice(1)
-    }
-  }
   let normalizedPath = expandTilde(pathPattern)
 
   if (normalizedPath !== pathPattern) {
@@ -287,14 +185,14 @@ export function normalizePathForSandbox(pathPattern: string): string {
     normalizedPath = path.resolve(cwd, pathPattern)
   }
   normalizedPath = path.normalize(normalizedPath)
-  // Strip trailing slashes (except root "/" or drive root "C:\") so Seatbelt
-  // (subpath ...) and prefix checks never see "/foo/".
-  if (normalizedPath.length > 1 && !/^[A-Za-z]:[/\\]$/.test(normalizedPath)) {
-    normalizedPath = normalizedPath.replace(/[/\\]+$/, '')
+  // Strip trailing slashes (except root "/") so Seatbelt (subpath ...) and
+  // prefix checks never see "/foo/".
+  if (normalizedPath.length > 1) {
+    normalizedPath = normalizedPath.replace(/\/+$/, '')
   }
 
   // For glob patterns, resolve symlinks for the directory portion only
-  if (containsGlobCharsForPlatform(normalizedPath)) {
+  if (containsGlobChars(normalizedPath)) {
     const baseDir = globBaseDir(normalizedPath)
     if (baseDir) {
       // Try to resolve symlinks for the base directory
@@ -483,8 +381,7 @@ export function generateProxyEnvVars(
     envVars.push(`https_proxy=http://${httpAuth}localhost:${httpProxyPort}`)
     if (httpLocalAuth) {
       // Pre-send Basic so git never gets a 407 and never invokes a
-      // credential helper for the proxy URL (Windows GCM intercepts the
-      // challenge and the URL-embedded password doesn't survive it).
+      // credential helper for the proxy URL.
       envVars.push(`GIT_CONFIG_PARAMETERS='http.proxyAuthMethod=basic'`)
     }
   }
@@ -649,10 +546,7 @@ function isValidCharClassBody(body: string): boolean {
   return true
 }
 
-export function globToRegex(
-  globPattern: string,
-  opts: { literalBrackets?: boolean } = {},
-): string {
+export function globToRegex(globPattern: string): string {
   let out = '^'
   for (let i = 0; i < globPattern.length; i++) {
     const ch = globPattern[i]!
@@ -688,10 +582,6 @@ export function globToRegex(
       continue
     }
     if (ch === '[') {
-      if (opts.literalBrackets) {
-        out += '\\['
-        continue
-      }
       const slashIdx = globPattern.indexOf('/', i + 1)
       const closeIdx = globPattern.indexOf(']', i + 1)
       if (
@@ -713,10 +603,6 @@ export function globToRegex(
       }
       continue
     }
-    if (ch === ']' && opts.literalBrackets) {
-      out += '\\]'
-      continue
-    }
     if ('.^$+{}()|\\'.includes(ch)) {
       out += '\\' + ch
     } else {
@@ -726,41 +612,20 @@ export function globToRegex(
   return out + '$'
 }
 
-interface ExpandGlobOptions {
-  /**
-   * Match case-insensitively. Set this on Windows where the
-   * pattern's static prefix may differ in case from what
-   * `readdirSync` returns. Default: false (Linux/macOS callers
-   * don't need it).
-   */
-  caseInsensitive?: boolean
-}
-
 /**
  * Expand a glob pattern into concrete file paths.
  *
  * Used on Linux (where bubblewrap doesn't support glob patterns
- * natively) and Windows (point-in-time expansion before `srt-win
- * acl stamp`). Resolves the static directory prefix, lists matching
+ * natively). Resolves the static directory prefix, lists matching
  * directories, and filters using {@link globToRegex}.
  *
  * @param globPath - A path pattern containing glob characters (e.g., ~/test/*.env)
  * @returns Array of absolute paths matching the glob pattern
  */
-export function expandGlobPattern(
-  globPath: string,
-  opts: ExpandGlobOptions = {},
-): string[] {
-  const isWin = getPlatform() === 'windows'
-  // Normalize to `/` separators throughout so {@link globToRegex}
-  // (which treats `/` as the segment boundary) and the static-prefix
-  // split work on Windows paths. Gated to win32: `\` is a valid
-  // filename byte on POSIX, so rewriting it there would change the
-  // path (e.g. a Linux directory literally named `app\creds`).
-  const toFwd = (s: string) => (isWin ? s.replace(/\\/g, '/') : s)
-  const normalizedPattern = toFwd(normalizePathForSandbox(globPath))
+export function expandGlobPattern(globPath: string): string[] {
+  const normalizedPattern = normalizePathForSandbox(globPath)
 
-  const baseDir = globBaseDir(normalizedPattern, isWin)
+  const baseDir = globBaseDir(normalizedPattern)
   if (!baseDir) {
     logForDebugging(`[Sandbox] Glob pattern too broad, skipping: ${globPath}`)
     return []
@@ -775,19 +640,12 @@ export function expandGlobPattern(
 
   const results: string[] = []
   try {
-    const flags = opts.caseInsensitive ? 'i' : ''
-    const regex = new RegExp(
-      globToRegex(normalizedPattern, { literalBrackets: isWin }),
-      flags,
-    )
+    const regex = new RegExp(globToRegex(normalizedPattern))
     const suffix = normalizedPattern.slice(baseDir.length).replace(/^\/+/, '')
     const hasGlobstar = suffix.includes('**')
     const segments = hasGlobstar ? null : suffix.split('/').filter(Boolean)
     const segmentRegexes = segments
-      ? segments.map(
-          seg =>
-            new RegExp(globToRegex(seg, { literalBrackets: isWin }), flags),
-        )
+      ? segments.map(seg => new RegExp(globToRegex(seg)))
       : null
 
     // Walk iteratively with per-directory try/catch so a single unreadable
@@ -817,7 +675,7 @@ export function expandGlobPattern(
           continue
         }
         const fullPath = path.join(dir, entry.name)
-        if (regex.test(toFwd(fullPath))) {
+        if (regex.test(fullPath)) {
           results.push(fullPath)
         }
         if (canDescend && entry.isDirectory()) {

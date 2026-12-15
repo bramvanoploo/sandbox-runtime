@@ -10,7 +10,6 @@ Host-side HTTP and SOCKS5 proxies enforce `allowedDomains` and `deniedDomains` (
 
 - **macOS:** Seatbelt profiles allow outbound localhost communication only to the proxy ports and block all other network access.
 - **Linux:** The bubblewrap container has its network and IPC namespaces removed (`--unshare-net`, `--unshare-ipc`). Traffic is bridged via `socat` over bind-mounted Unix domain sockets (in a `0700` bridge directory) to the host proxies.
-- **Windows (alpha):** Windows Filtering Platform (WFP) filters block all outbound connections (`ALE_AUTH_CONNECT_V4/V6`) and inbound accepts (`ALE_AUTH_RECV_ACCEPT_V4/V6`) from the `srt-sandbox` account except TCP loopback to the proxy port range.
 
 HTTP denials carry an `X-Proxy-Error` header — `blocked-by-allowlist` for domain rules, `blocked-by-port` for the port gate — so tools and operators can tell which rule rejected a connection.
 
@@ -18,7 +17,6 @@ HTTP denials carry an `X-Proxy-Error` header — `blocked-by-allowlist` for doma
 
 - **macOS:** `sandbox-exec` with dynamically generated Seatbelt profiles.
 - **Linux:** `bubblewrap` bind mounts marking paths read-only or read-write.
-- **Windows (alpha):** Additive inheriting NTFS ACEs for the `srt-sandbox` SID, removed on `reset()`. See [Windows Support](./windows.md).
 
 ## Unix Socket Restrictions (Linux)
 

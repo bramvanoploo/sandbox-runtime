@@ -5,9 +5,7 @@ function isExecutableFile(candidate: string): boolean {
   try {
     const stat = fs.statSync(candidate)
     if (!stat.isFile()) return false
-    if (process.platform !== 'win32') {
-      fs.accessSync(candidate, fs.constants.X_OK)
-    }
+    fs.accessSync(candidate, fs.constants.X_OK)
     return true
   } catch {
     return false
@@ -32,33 +30,22 @@ export function whichSync(bin: string): string | null {
     return globalThis.Bun.which(bin)
   }
 
-  const isWin = process.platform === 'win32'
   // Explicit path containing a separator — check directly without PATH lookup.
-  if (bin.includes('/') || (isWin && bin.includes('\\'))) {
+  if (bin.includes('/')) {
     const resolved = path.resolve(bin)
     return isExecutableFile(resolved) ? resolved : null
   }
 
-  const pathEnv = process.env.PATH || process.env.Path || ''
+  const pathEnv = process.env.PATH || ''
   if (!pathEnv) {
     return null
   }
 
-  const exts = isWin
-    ? (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean)
-    : ['']
-  const hasKnownExt =
-    isWin && exts.some(ext => bin.toLowerCase().endsWith(ext.toLowerCase()))
-  const suffixes = isWin && hasKnownExt ? ['', ...exts] : exts
-
   for (const rawDir of pathEnv.split(path.delimiter)) {
-    const dir = rawDir.replace(/^"(.*)"$/, '$1')
-    if (!dir) continue
-    for (const ext of suffixes) {
-      const candidate = path.join(dir, bin + ext)
-      if (isExecutableFile(candidate)) {
-        return candidate
-      }
+    if (!rawDir) continue
+    const candidate = path.join(rawDir, bin)
+    if (isExecutableFile(candidate)) {
+      return candidate
     }
   }
 

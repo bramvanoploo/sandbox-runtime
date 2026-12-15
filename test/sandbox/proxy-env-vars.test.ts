@@ -31,10 +31,6 @@ describe('proxy lifecycle', () => {
           SandboxManager.wrapWithSandbox('true'),
           /Sandbox network proxy is not initialized/,
         )
-        await rejects(
-          SandboxManager.wrapWithSandboxArgv('true'),
-          /Sandbox network proxy is not initialized/,
-        )
       } finally {
         await SandboxManager.reset()
       }

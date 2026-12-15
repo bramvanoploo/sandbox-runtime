@@ -11,7 +11,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -sha256 \
   -keyout ca.key -out ca.crt -days 36500 \
   -subj '/CN=srt-test-ca DO NOT TRUST/O=sandbox-runtime test fixture' \
   -addext 'basicConstraints=critical,CA:TRUE' \
-  -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+  -addext 'keyUsage=critical,keyCertSign' \
   -addext 'subjectKeyIdentifier=hash'
 ```
 

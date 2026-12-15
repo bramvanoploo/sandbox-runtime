@@ -29,12 +29,6 @@ describe('platform utilities', () => {
       }
     })
 
-    test('returns windows on win32', () => {
-      if (process.platform === 'win32') {
-        expect(getPlatform()).toBe('windows')
-      }
-    })
-
     test('returns linux on linux', () => {
       if (process.platform === 'linux') {
         expect(getPlatform()).toBe('linux')
@@ -55,11 +49,6 @@ describe('platform utilities', () => {
     test('maps android to linux (Termux uses the Linux backend)', () => {
       stubPlatform('android')
       expect(getPlatform()).toBe('linux')
-    })
-
-    test('maps win32 to windows', () => {
-      stubPlatform('win32')
-      expect(getPlatform()).toBe('windows')
     })
 
     test('maps unknown platforms to unknown', () => {

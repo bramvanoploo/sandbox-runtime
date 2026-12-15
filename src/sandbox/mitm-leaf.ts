@@ -87,23 +87,6 @@ export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
     // a leaf without AKI under 3.13. See caSubjectKeyId() in mitm-ca.ts for
     // why we can't just pass the CA's stored SKI value through.
     { name: 'authorityKeyIdentifier', keyIdentifier: ca.subjectKeyId },
-    // Schannel (Windows System32 curl, git's default backend, cargo) checks
-    // revocation on the LEAF and hard-fails CRYPT_E_NO_REVOCATION_CHECK when
-    // there's no CDP to consult. Point it at the empty CRL the proxy serves
-    // on 127.0.0.1 (see MitmCA.crlDer / http-proxy.ts) so the check resolves
-    // to "not revoked" instead of "unknown". node-forge encodes CDP with the
-    // same {altNames} shape as SAN; type 6 = uniformResourceIdentifier.
-    // OpenSSL-backed clients don't check CRLs by default, so a leaf minted
-    // before the port is bound (crlUrl unset) works everywhere except
-    // Schannel-with-revocation.
-    ...(ca.crlUrl
-      ? [
-          {
-            name: 'cRLDistributionPoints',
-            altNames: [{ type: 6, value: ca.crlUrl }],
-          },
-        ]
-      : []),
   ])
   signCertificateNative(cert, ca.keyPem)
 

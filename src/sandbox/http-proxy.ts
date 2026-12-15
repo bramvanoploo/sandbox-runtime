@@ -1,4 +1,4 @@
-import type { AddressInfo, LookupFunction, Socket } from 'node:net'
+import type { LookupFunction, Socket } from 'node:net'
 import type { Duplex, Readable } from 'node:stream'
 import type { IncomingMessage, Server } from 'node:http'
 import { Agent, createServer } from 'node:http'
@@ -8,7 +8,7 @@ import { connect, isIP } from 'node:net'
 import { URL } from 'node:url'
 import { logForDebugging } from '../utils/debug.js'
 import { verifyProxyToken } from './proxy-auth.js'
-import { CRL_PATH, type MitmCA } from './mitm-ca.js'
+import type { MitmCA } from './mitm-ca.js'
 import {
   decideAndRespond,
   type FilterRequestCallback,
@@ -365,23 +365,6 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
   // Handle regular HTTP requests
   server.on('request', async (req, res) => {
     try {
-      // Serve the empty CRL for Schannel's revocation check on MITM-minted
-      // leaves (see MitmCA.crlDer). CryptoAPI fetches the leaf's
-      // cRLDistributionPoints URL over plain HTTP with no
-      // Proxy-Authorization, so this must precede both the auth check and
-      // the `new URL(req.url)` parse below (which requires absolute-form).
-      // Match on pathname so both origin-form (`GET /srt.crl`, what
-      // CryptoAPI sends) and absolute-form (`GET http://…/srt.crl`, what a
-      // proxy-aware fetcher would send) resolve; the base is ignored for
-      // the absolute case.
-      if (options.mitmCA && req.method === 'GET' && isCrlRequest(req.url)) {
-        res.writeHead(200, {
-          'Content-Type': 'application/pkix-crl',
-          'Content-Length': options.mitmCA.crlDer.length,
-        })
-        res.end(options.mitmCA.crlDer)
-        return
-      }
       if (!checkAuth(req.headers['proxy-authorization'])) {
         res.writeHead(407, { 'Proxy-Authenticate': 'Basic realm="srt"' })
         res.end()
@@ -586,31 +569,6 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       }
     }
   })
-
-  function isCrlRequest(rawUrl: string | undefined): boolean {
-    if (!rawUrl) return false
-    if (rawUrl === CRL_PATH) return true
-    try {
-      const parsed = new URL(rawUrl)
-      if (parsed.pathname !== CRL_PATH) return false
-      const parsedPort =
-        parsed.port || (parsed.protocol === 'https:' ? '443' : '80')
-      if (options.mitmCA?.crlUrl) {
-        const crlParsed = new URL(options.mitmCA.crlUrl)
-        const expectedPort =
-          crlParsed.port || (crlParsed.protocol === 'https:' ? '443' : '80')
-        if (parsedPort !== expectedPort) return false
-      } else {
-        const addr = server.address()
-        if (!addr || typeof addr !== 'object') return false
-        if (parsedPort !== String((addr as AddressInfo).port)) return false
-      }
-      const host = stripBrackets(parsed.hostname.toLowerCase())
-      return host === '127.0.0.1' || host === 'localhost' || host === '::1'
-    } catch {
-      return false
-    }
-  }
 
   return server
 }

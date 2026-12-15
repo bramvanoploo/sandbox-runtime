@@ -4,7 +4,7 @@
 
 import * as fs from 'fs'
 
-export type Platform = 'macos' | 'linux' | 'windows' | 'unknown'
+export type Platform = 'macos' | 'linux' | 'unknown'
 
 /**
  * Get the WSL version (1 or 2+) if running in WSL.
@@ -51,8 +51,6 @@ export function getPlatform(): Platform {
     case 'android':
       // Android/Termux uses the Linux sandbox backend when bubblewrap is available.
       return 'linux'
-    case 'win32':
-      return 'windows'
     default:
       return 'unknown'
   }

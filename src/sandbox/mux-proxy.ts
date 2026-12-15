@@ -2,8 +2,6 @@ import { createServer, connect, type Server, type Socket } from 'node:net'
 import type { Server as HttpServer } from 'node:http'
 import { unlink } from 'node:fs/promises'
 import { logForDebugging } from '../utils/debug.js'
-import { getPlatform } from '../utils/platform.js'
-import { listenInRange } from './listen-in-range.js'
 import { createPrivateUnixSocketPath } from './sandbox-temp-dir.js'
 
 /**
@@ -20,8 +18,7 @@ const SOCKS_FIRST_BYTES = new Set([0x04, 0x05])
 export interface MuxProxyOptions {
   /**
    * The HTTP CONNECT/absolute-URI proxy. Must NOT already be listening;
-   * the mux owns its listen lifecycle (on a private unix socket on
-   * macOS/Linux, or a localhost TCP port on Windows).
+   * the mux owns its listen lifecycle on a private unix socket.
    */
   httpServer: HttpServer
   /**
@@ -35,28 +32,14 @@ export interface MuxProxyOptions {
    * connection. Guards against connect-then-stall clients holding a slot.
    */
   firstByteTimeoutMs?: number
-  /**
-   * Windows only: range the HTTP backend's TCP port must fall inside, so
-   * the WFP loopback permit covers the mux→backend hop. Ignored on other
-   * platforms (unix socket needs no port).
-   */
-  httpBackendPortRange?: readonly [number, number]
 }
 
 export interface MuxProxyServer {
-  /** The front-end TCP listener. Call `.listen()` on this. */
-  server: Server
-  /** Bound front-end port, once listening. */
-  getPort(): number | undefined
   /**
-   * Start the HTTP backend listener (unix socket on macOS/Linux, localhost
-   * TCP on Windows). Must be awaited before the front-end `.listen()`s so
-   * an early HTTP connection never dispatches to an unbound backend.
-   * Returns the backend's TCP port on Windows (so the caller can exclude
-   * it when binding the front-end in the same range), or undefined on
-   * unix-socket platforms.
+   * Start the HTTP backend unix socket listener and then bind the front-end
+   * TCP listener on `127.0.0.1:0`, returning the bound front-end port.
    */
-  listenHttpBackend(): Promise<number | undefined>
+  listen(): Promise<number>
   /** Tear down front-end, backend, and all open client sockets. */
   close(): Promise<void>
   /** unref() both listeners so they don't keep the event loop alive. */
@@ -65,44 +48,51 @@ export interface MuxProxyServer {
 
 const DEFAULT_FIRST_BYTE_TIMEOUT_MS = 10_000
 
+function listenServer(
+  s: Server | HttpServer,
+  start: (onListening: () => void) => void,
+): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    s.once('error', reject)
+    start(() => {
+      s.removeListener('error', reject)
+      resolve()
+    })
+  })
+}
+
 /**
  * Single-port proxy front-end that dispatches each connection to either the
  * SOCKS handler or the HTTP proxy based on the first byte the client sends.
  *
  * The HTTP leg cannot use `httpServer.emit('connection', socket)` because
  * Bun's `http.Server` does not implement that injection path (Node does).
- * Instead the HTTP backend listens on a private endpoint — a unix socket on
- * macOS/Linux, a localhost TCP port on Windows — and the mux pipes the
- * client socket to it. SOCKS connections are handed directly to the
+ * Instead the HTTP backend listens on a private unix socket — and the mux
+ * pipes the client socket to it. SOCKS connections are handed directly to the
  * library's per-connection entry, no extra hop.
  */
 export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
   const firstByteTimeoutMs =
     opts.firstByteTimeoutMs ?? DEFAULT_FIRST_BYTE_TIMEOUT_MS
-  const isWindows = getPlatform() === 'windows'
 
-  // Where the HTTP backend listens. Exactly one of these is set after
-  // listenHttpBackend() resolves.
+  // Where the HTTP backend listens. Set during listen().
   let backendSocketPath: string | undefined
-  let backendTcpPort: number | undefined
 
   // Track every accepted client socket so close() can tear them down
   // immediately rather than waiting for in-flight tunnels to drain.
   const openSockets = new Set<Socket>()
 
   function dispatchHttp(client: Socket): void {
-    if (backendSocketPath === undefined && backendTcpPort === undefined) {
-      // listenHttpBackend() must resolve before the front-end listens; this
-      // guard is defense-in-depth in case a future caller reorders them.
+    if (backendSocketPath === undefined) {
+      // Backend listens before the front-end binds; this guard is
+      // defense-in-depth in case a future change reorders them.
       logForDebugging('mux: HTTP dispatch before backend bound; dropping', {
         level: 'error',
       })
       client.destroy()
       return
     }
-    const upstream = backendSocketPath
-      ? connect(backendSocketPath)
-      : connect(backendTcpPort!, '127.0.0.1')
+    const upstream = connect(backendSocketPath)
     upstream.setNoDelay(true)
     let connected = false
     upstream.once('connect', () => {
@@ -175,45 +165,23 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
   })
 
   return {
-    server,
-    getPort(): number | undefined {
+    async listen(): Promise<number> {
+      const path = createPrivateUnixSocketPath('mux')
+      // A prior process with the same PID may have crashed without
+      // unlinking; clear any stale file so listen() doesn't EADDRINUSE.
+      await unlink(path).catch(() => {})
+      await listenServer(opts.httpServer, cb =>
+        opts.httpServer.listen(path, cb),
+      )
+      backendSocketPath = path
+      logForDebugging(`mux: HTTP backend listening on ${path}`)
+
+      await listenServer(server, cb => server.listen(0, '127.0.0.1', cb))
       const addr = server.address()
-      return addr && typeof addr === 'object' ? addr.port : undefined
-    },
-    async listenHttpBackend(): Promise<number | undefined> {
-      if (!isWindows) {
-        const path = createPrivateUnixSocketPath('mux')
-        // A prior process with the same PID may have crashed without
-        // unlinking; clear any stale file so listen() doesn't EADDRINUSE.
-        await unlink(path).catch(() => {})
-        await new Promise<void>((resolve, reject) => {
-          opts.httpServer.once('error', reject)
-          opts.httpServer.listen(path, () => {
-            opts.httpServer.removeListener('error', reject)
-            resolve()
-          })
-        })
-        backendSocketPath = path
-        logForDebugging(`mux: HTTP backend listening on ${path}`)
-        return undefined
+      if (!addr || typeof addr !== 'object') {
+        throw new Error('Failed to get mux proxy server port')
       }
-      // Windows: AF_UNIX support under Bun is unverified, so the backend
-      // listens on a localhost TCP port inside the WFP-permitted range.
-      // The mux→backend hop originates from the parent process (not the
-      // sandboxed child), so WFP doesn't strictly require it; staying in
-      // range just keeps the port surface predictable.
-      await listenInRange(
-        opts.httpServer,
-        p => opts.httpServer.listen(p, '127.0.0.1'),
-        opts.httpBackendPortRange,
-        new Set(),
-      )
-      const addr = opts.httpServer.address()
-      backendTcpPort = addr && typeof addr === 'object' ? addr.port : undefined
-      logForDebugging(
-        `mux: HTTP backend listening on 127.0.0.1:${backendTcpPort}`,
-      )
-      return backendTcpPort
+      return addr.port
     },
     async close(): Promise<void> {
       for (const s of openSockets) s.destroy()
@@ -227,7 +195,6 @@ export function createMuxProxyServer(opts: MuxProxyOptions): MuxProxyServer {
         await unlink(backendSocketPath).catch(() => {})
         backendSocketPath = undefined
       }
-      backendTcpPort = undefined
     },
     unref(): void {
       server.unref()

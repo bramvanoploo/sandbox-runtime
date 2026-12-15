@@ -22,9 +22,7 @@ export default [
           allowDefaultProject: [
             'eslint.config.js',
             'test/utils/which-node-test.mjs',
-            'vendor/build-common.ts',
             'vendor/seccomp/build.ts',
-            'vendor/srt-win/build.ts',
           ],
         },
         tsconfigRootDir: import.meta.dirname,

@@ -1,13 +1,45 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { run, setup } from '../build-common.js'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const { SRC, OUT } = setup({
-  importMetaUrl: import.meta.url,
-  requirePlatform: 'linux',
-  srcDirName: 'seccomp-src',
-})
+if (process.platform !== 'linux') {
+  console.error(
+    `seccomp-src build: linux only (running on ${process.platform})`,
+  )
+  process.exit(1)
+}
+const nodeArchToDir: Record<string, string> = { x64: 'x64', arm64: 'arm64' }
+const arch = nodeArchToDir[process.arch]
+if (!arch) {
+  console.error(`seccomp-src build: unsupported arch ${process.arch}`)
+  process.exit(1)
+}
+
+const here = dirname(fileURLToPath(import.meta.url))
+const SRC = join(here, '..', 'seccomp-src')
+const OUT = join(here, arch)
+mkdirSync(OUT, { recursive: true })
+
+function run(argv: string[]): void {
+  const [cmd, ...args] = argv
+  const r = spawnSync(cmd, args, { stdio: 'inherit' })
+  if (r.error) {
+    console.error(`${argv.join(' ')} failed to spawn: ${r.error.message}`)
+    process.exit(1)
+  }
+  if (r.status !== 0) {
+    console.error(`${argv.join(' ')} exited ${r.status ?? r.signal}`)
+    process.exit(1)
+  }
+}
 
 function toCArray(bytes: Buffer): string {
   const hex = Array.from(bytes, b => '0x' + b.toString(16).padStart(2, '0'))

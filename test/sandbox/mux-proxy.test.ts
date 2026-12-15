@@ -9,9 +9,7 @@ import {
 /**
  * Exercises the first-byte sniffer in isolation: a stub http.Server
  * stands in for the real HTTP proxy and a recording callback stands in
- * for the SOCKS handler. Runs on all platforms — on Windows the HTTP
- * backend listens on an ephemeral TCP port (range [0,0]); elsewhere it
- * listens on a unix socket.
+ * for the SOCKS handler. The HTTP backend listens on a unix socket.
  */
 describe('mux-proxy first-byte dispatch', () => {
   let mux: MuxProxyServer
@@ -39,12 +37,7 @@ describe('mux-proxy first-byte dispatch', () => {
       },
       firstByteTimeoutMs: 500,
     })
-    await mux.listenHttpBackend()
-    await new Promise<void>((resolve, reject) => {
-      mux.server.once('error', reject)
-      mux.server.listen(0, '127.0.0.1', () => resolve())
-    })
-    port = mux.getPort()!
+    port = await mux.listen()
   })
 
   afterEach(async () => {

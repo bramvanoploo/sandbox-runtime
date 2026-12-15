@@ -1,6 +1,6 @@
 {
   "name": "@bramvanoploo/sandbox-runtime",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "A general-purpose tool for wrapping security boundaries around arbitrary processes",
   "type": "module",
   "main": "./dist/index.js",
@@ -14,7 +14,6 @@
   "scripts": {
     "build": "tsc",
     "build:seccomp": "bun vendor/seccomp/build.ts",
-    "build:srt-win": "bun vendor/srt-win/build.ts",
     "clean": "rm -rf dist",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
@@ -52,7 +51,6 @@
   "files": [
     "dist",
     "vendor/seccomp",
-    "vendor/srt-win",
     "!vendor/**/build.ts",
     "README.md",
     "LICENSE"

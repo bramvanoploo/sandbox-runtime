@@ -19,6 +19,61 @@ describe('Config Validation', () => {
     expect(result.success).toBe(true)
   })
 
+  test('drops a legacy top-level windows block with a warning', () => {
+    const captureWarn = (fn: () => void): string[] => {
+      const warnings: string[] = []
+      const originalWarn = console.warn
+      console.warn = (message?: unknown) => {
+        warnings.push(String(message))
+      }
+      try {
+        fn()
+      } finally {
+        console.warn = originalWarn
+      }
+      return warnings
+    }
+
+    const base = {
+      network: { allowedDomains: [], deniedDomains: [] },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    }
+
+    const definedWarnings = captureWarn(() => {
+      const result = SandboxRuntimeConfigSchema.safeParse({
+        ...base,
+        windows: { someRemovedKey: true },
+      })
+      expect(result.success).toBe(true)
+      if (result.success) {
+        expect((result.data as Record<string, unknown>).windows).toBeUndefined()
+      }
+    })
+    expect(definedWarnings.join('\n')).toContain('windows')
+
+    const undefinedWarnings = captureWarn(() => {
+      const result = SandboxRuntimeConfigSchema.safeParse({
+        ...base,
+        windows: undefined,
+      })
+      expect(result.success).toBe(true)
+      if (result.success) {
+        expect((result.data as Record<string, unknown>).windows).toBeUndefined()
+      }
+    })
+    expect(undefinedWarnings).toEqual([])
+
+    const invalidWarnings = captureWarn(() => {
+      const result = SandboxRuntimeConfigSchema.safeParse({
+        network: 'invalid',
+        filesystem: base.filesystem,
+        windows: { someRemovedKey: true },
+      })
+      expect(result.success).toBe(false)
+    })
+    expect(invalidWarnings).toEqual([])
+  })
+
   test('should validate a config with valid domains', () => {
     const config = {
       network: {
@@ -1874,7 +1929,7 @@ describe('Config Validation', () => {
       expect(result.success).toBe(false)
     })
 
-    test('rejects wildcard *.* domain pattern, non-http(s) parentProxy, and relative srtWin.path', () => {
+    test('rejects wildcard *.* domain pattern and non-http(s) parentProxy', () => {
       expect(
         SandboxRuntimeConfigSchema.safeParse({
           ...base,
@@ -1889,13 +1944,6 @@ describe('Config Validation', () => {
             ...base.network,
             parentProxy: { http: 'socks5://127.0.0.1:1080' },
           },
-        }).success,
-      ).toBe(false)
-
-      expect(
-        SandboxRuntimeConfigSchema.safeParse({
-          ...base,
-          windows: { srtWin: { path: 'relative/srt-win.exe' } },
         }).success,
       ).toBe(false)
     })

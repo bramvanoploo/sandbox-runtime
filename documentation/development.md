@@ -37,7 +37,6 @@ src/
     ├── sandbox-utils.ts              # Shared sandbox helpers & env sanitization
     ├── sandbox-temp-dir.ts           # Private temp dir & unix socket paths
     ├── domain-pattern.ts             # Domain allowlist/denylist matching
-    ├── listen-in-range.ts            # Port-range listener helper
     ├── http-proxy.ts                 # HTTP/HTTPS filtering proxy
     ├── socks-proxy.ts                # SOCKS5 filtering proxy
     ├── mux-proxy.ts                  # Port-multiplexed HTTP/SOCKS5 front-end
@@ -50,6 +49,5 @@ src/
     ├── generate-seccomp-filter.ts    # Linux seccomp BPF filter loader
     ├── linux-sandbox-utils.ts        # Linux bubblewrap + seccomp
     ├── linux-violation-monitor.ts    # Linux seccomp observe-socket monitor
-    ├── macos-sandbox-utils.ts        # macOS sandbox-exec
-    └── windows-sandbox-utils.ts      # Windows srt-win integration
+    └── macos-sandbox-utils.ts        # macOS sandbox-exec
 ```
