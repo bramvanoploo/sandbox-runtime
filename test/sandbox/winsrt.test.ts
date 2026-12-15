@@ -331,7 +331,11 @@ describe('wrapCommandWithSandboxWindows (pure, all platforms)', () => {
   })
 
   it('resolveSrtWin: missing explicit path is named (no fallback)', () => {
-    expect(() => resolveSrtWin({ path: '/nonexistent/srt-win.exe' })).toThrow(
+    const missing =
+      process.platform === 'win32'
+        ? 'C:\\nonexistent\\srt-win.exe'
+        : '/nonexistent/srt-win.exe'
+    expect(() => resolveSrtWin({ path: missing })).toThrow(
       /windows\.srtWin\.path is set to '.+' but the file does not exist/,
     )
   })

@@ -530,7 +530,7 @@ describe.if(isMacOS)('macOS glob denyRead under allowRead', () => {
   it('does not re-emit a broader glob deny over a narrower allow', () => {
     const profile = profileFor(['/work/**'], ['/work/public'])
     const allowAt = profile.indexOf('(allow file-read*\n  (subpath')
-    expect(denyRegexCount(profile, '/work/')).toBe(1)
+    expect(denyRegexCount(profile, '^/work')).toBe(1)
     expect(profile.indexOf('(deny file-read*')).toBeLessThan(allowAt)
   })
 
