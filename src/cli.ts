@@ -2,7 +2,11 @@
 import { createRequire } from 'node:module'
 import { quote } from './utils/shell-quote.js'
 import { Command } from 'commander'
-import { SandboxManager } from './index.js'
+import {
+  SandboxManager,
+  detectHostEnvironment,
+  resolveCapabilities,
+} from './index.js'
 import type { SandboxRuntimeConfig } from './sandbox/sandbox-config.js'
 import { spawn } from 'child_process'
 import { logForDebugging, redactSecrets } from './utils/debug.js'
@@ -11,7 +15,6 @@ import {
   loadConfigWithStatus,
 } from './utils/config-loader.js'
 import { redactUrl } from './sandbox/parent-proxy.js'
-import * as readline from 'readline'
 import * as fs from 'fs'
 import * as path from 'path'
 import * as os from 'os'
@@ -41,14 +44,51 @@ function getDefaultConfig(): SandboxRuntimeConfig {
   }
 }
 
-function parseControlFd(val: string): number {
-  if (!/^\d+$/.test(val)) {
-    throw new Error(
-      `Invalid --control-fd value: ${val} (expected a non-negative integer)`,
-    )
+/**
+ * Load config from `settingsPath` (or `~/.srt-settings.json`), failing closed
+ * on invalid files or missing explicit `--settings` paths. Returns
+ * `undefined` only when the default config file does not exist.
+ */
+function loadCliConfig(
+  settingsPath?: string,
+): SandboxRuntimeConfig | undefined {
+  const configPath = settingsPath || getDefaultConfigPath()
+  const loaded = loadConfigWithStatus(configPath)
+  if (loaded.status === 'ok') {
+    return loaded.config
   }
-  return Number.parseInt(val, 10)
+  if (loaded.status === 'invalid' || settingsPath) {
+    console.error(
+      `Error: Could not load settings from ${configPath} (missing, unreadable, or invalid). ` +
+        'Refusing to run with the default config.',
+    )
+    process.exit(1)
+  }
+  return undefined
 }
+
+function parseFd(flagName: string): (val: string) => number {
+  return (val: string) => {
+    if (!/^\d+$/.test(val)) {
+      throw new Error(
+        `Invalid ${flagName} value: ${val} (expected a non-negative integer)`,
+      )
+    }
+    const fd = Number.parseInt(val, 10)
+    if (fd < 3) {
+      // Descriptors 0-2 belong to the parent's stdio; using them corrupts
+      // output or reads the wrong end of the channel.
+      throw new Error(
+        `Invalid ${flagName} value: ${val} (reserved descriptors 0-2)`,
+      )
+    }
+    return fd
+  }
+}
+
+// A control-fd config update is a small JSON document; cap the pending
+// buffer so a flooding writer cannot exhaust sidecar memory.
+const MAX_CONTROL_LINE_LENGTH = 1_048_576
 
 function redactConfigForDebug(cfg: SandboxRuntimeConfig): string {
   const clone = redactSecrets(cfg) as SandboxRuntimeConfig
@@ -113,7 +153,16 @@ async function main(): Promise<void> {
     .option(
       '--control-fd <fd>',
       'read config updates from file descriptor (JSON lines protocol)',
-      parseControlFd,
+      parseFd('--control-fd'),
+    )
+    .option(
+      '--events-fd <fd>',
+      'write structured sandbox events as JSON lines to file descriptor',
+      parseFd('--events-fd'),
+    )
+    .option(
+      '--check-env',
+      'print JSON environment and dependency diagnostics and exit',
     )
     .allowUnknownOption()
     .action(
@@ -124,15 +173,88 @@ async function main(): Promise<void> {
           settings?: string
           c?: string
           controlFd?: number
+          eventsFd?: number
+          checkEnv?: boolean
         },
       ) => {
         let sandboxInitialized = false
+        let eventsStream: fs.WriteStream | null = null
+        let unsubscribeViolations: (() => void) | null = null
+
+        const writeEvent = (event: Record<string, unknown>) => {
+          if (
+            !eventsStream ||
+            eventsStream.destroyed ||
+            !eventsStream.writable
+          ) {
+            return
+          }
+          try {
+            eventsStream.write(`${JSON.stringify(event)}\n`)
+          } catch {
+            // Ignore broken pipe / closed reader
+          }
+        }
+
+        const closeEventsStream = async () => {
+          unsubscribeViolations?.()
+          unsubscribeViolations = null
+          const stream = eventsStream
+          eventsStream = null
+          if (!stream || stream.destroyed) return
+          await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, 200)
+            stream.once('finish', () => {
+              clearTimeout(timer)
+              resolve()
+            })
+            stream.once('error', () => {
+              clearTimeout(timer)
+              resolve()
+            })
+            stream.end()
+          })
+        }
+
         try {
           // Enable debug logging if requested. logForDebugging() reads
           // SRT_DEBUG (not DEBUG, to avoid clashing with the npm `debug`
           // package and other tools) — keep this in sync with utils/debug.ts.
           if (options.debug) {
             process.env.SRT_DEBUG = 'true'
+          }
+
+          if (options.checkEnv) {
+            const checkConfig = loadCliConfig(options.settings)
+
+            const dependencies = SandboxManager.checkDependencies(checkConfig)
+            const hostEnvironment = detectHostEnvironment()
+            const hasActiveCaps =
+              checkConfig?.capabilities &&
+              Object.values(checkConfig.capabilities).some(Boolean)
+            const resolvedCapabilities =
+              checkConfig && hasActiveCaps
+                ? (() => {
+                    const resolved = resolveCapabilities(
+                      checkConfig,
+                      hostEnvironment,
+                    )
+                    return {
+                      warnings: resolved.warnings,
+                      envPassthrough: resolved.envPassthrough,
+                    }
+                  })()
+                : undefined
+
+            console.log(
+              JSON.stringify({
+                version: getCliVersion(),
+                dependencies,
+                hostEnvironment,
+                ...(resolvedCapabilities ? { resolvedCapabilities } : {}),
+              }),
+            )
+            process.exit(0)
           }
 
           // Validate command presence BEFORE initializing proxies/bridges so
@@ -155,67 +277,134 @@ async function main(): Promise<void> {
 
           // Load config from file. Always fail closed when an existing file
           // is malformed or fails validation, even at the default path.
-          const configPath = options.settings || getDefaultConfigPath()
-          const loaded = loadConfigWithStatus(configPath)
-          let runtimeConfig: SandboxRuntimeConfig
-          if (loaded.status === 'ok') {
-            runtimeConfig = loaded.config
-          } else if (loaded.status === 'invalid' || options.settings) {
-            console.error(
-              `Error: Could not load settings from ${configPath} (missing, unreadable, or invalid). ` +
-                'Refusing to run with the default config.',
-            )
-            process.exit(1)
-          } else {
+          let runtimeConfig = loadCliConfig(options.settings)
+          if (!runtimeConfig) {
             logForDebugging(
-              `No config found at ${configPath}, using default config`,
+              `No config found at ${getDefaultConfigPath()}, using default config`,
             )
             runtimeConfig = getDefaultConfig()
           }
 
+          // Open events fd stream if requested
+          if (options.eventsFd !== undefined) {
+            try {
+              // `fd` wins over `path`; the empty string is a required placeholder.
+              eventsStream = fs.createWriteStream('', { fd: options.eventsFd })
+              eventsStream.on('error', err => {
+                logForDebugging(`Events fd error: ${err.message}`)
+              })
+            } catch (err) {
+              logForDebugging(
+                `Failed to open events fd ${options.eventsFd}: ${err instanceof Error ? err.message : String(err)}`,
+              )
+            }
+          }
+
           // Initialize sandbox with config
           logForDebugging('Initializing sandbox...')
-          await SandboxManager.initialize(runtimeConfig)
+          await SandboxManager.initialize(
+            runtimeConfig,
+            undefined,
+            options.eventsFd !== undefined,
+          )
           sandboxInitialized = true
 
+          if (eventsStream) {
+            unsubscribeViolations =
+              SandboxManager.getSandboxViolationStore().onViolation(v => {
+                writeEvent({
+                  type: 'violation',
+                  ...(v.kind ? { kind: v.kind } : {}),
+                  line: v.line,
+                  ...(v.path ? { path: v.path } : {}),
+                  ...(v.host !== undefined ? { host: v.host } : {}),
+                  ...(v.port !== undefined ? { port: v.port } : {}),
+                  ...(v.reason ? { reason: v.reason } : {}),
+                  ...(v.command ? { command: v.command } : {}),
+                  timestamp: v.timestamp.toISOString(),
+                })
+              })
+          }
+
           // Set up control fd for dynamic config updates if specified
-          let controlReader: readline.Interface | null = null
           if (options.controlFd !== undefined) {
             try {
+              // `fd` wins over `path`; the empty string is a required placeholder.
               const controlStream = fs.createReadStream('', {
                 fd: options.controlFd,
               })
-              controlReader = readline.createInterface({
-                input: controlStream,
-                crlfDelay: Infinity,
-              })
+              controlStream.setEncoding('utf8')
 
-              controlReader.on('line', line => {
+              const applyControlLine = (line: string) => {
                 const newConfig = loadConfigFromString(line)
                 if (newConfig) {
                   try {
                     SandboxManager.updateConfig(newConfig)
+                    writeEvent({ type: 'config_updated' })
                     logForDebugging(
                       `Config updated from control fd: ${redactConfigForDebug(newConfig)}`,
                     )
                   } catch (err) {
+                    const message =
+                      err instanceof Error ? err.message : String(err)
+                    writeEvent({ type: 'config_error', message })
                     logForDebugging(
-                      `Failed to apply config from control fd (ignored): ${err instanceof Error ? err.message : String(err)}`,
+                      `Failed to apply config from control fd (ignored): ${message}`,
                       { level: 'warn' },
                     )
                   }
                 } else if (line.trim()) {
+                  writeEvent({
+                    type: 'config_error',
+                    message: 'Invalid config JSON',
+                  })
                   // Only log non-empty lines that failed to parse; omit raw
                   // line contents so credentials in malformed JSON aren't logged.
                   logForDebugging(
                     `Invalid config on control fd (ignored, ${line.length} bytes)`,
                   )
                 }
-              })
+              }
 
-              controlReader.on('error', err => {
+              // Manual line buffering instead of readline: readline buffers an
+              // unbounded line in memory, so a flooding writer can exhaust the
+              // sidecar. Cap the pending buffer, report the overflow once, and
+              // resync at the next newline so later updates still apply.
+              let buffer = ''
+              let discarding = false
+              controlStream.on('data', (chunk: string) => {
+                buffer += chunk
+                let nl = buffer.indexOf('\n')
+                while (nl !== -1) {
+                  const line = buffer.slice(0, nl).replace(/\r$/, '')
+                  buffer = buffer.slice(nl + 1)
+                  if (!discarding) applyControlLine(line)
+                  discarding = false
+                  nl = buffer.indexOf('\n')
+                }
+                if (buffer.length > MAX_CONTROL_LINE_LENGTH) {
+                  if (!discarding) {
+                    writeEvent({
+                      type: 'config_error',
+                      message: `control-fd line exceeds ${MAX_CONTROL_LINE_LENGTH} bytes`,
+                    })
+                    logForDebugging(
+                      `Oversized config line on control fd (ignored, ${buffer.length}+ bytes)`,
+                      { level: 'warn' },
+                    )
+                  }
+                  discarding = true
+                  buffer = ''
+                }
+              })
+              controlStream.on('end', () => {
+                const line = buffer.replace(/\r$/, '')
+                if (!discarding && line.trim()) applyControlLine(line)
+              })
+              controlStream.on('error', err => {
                 logForDebugging(`Control fd error: ${err.message}`)
               })
+              process.on('exit', () => controlStream.destroy())
 
               logForDebugging(
                 `Listening for config updates on fd ${options.controlFd}`,
@@ -226,11 +415,6 @@ async function main(): Promise<void> {
               )
             }
           }
-
-          // Cleanup control reader on exit
-          process.on('exit', () => {
-            controlReader?.close()
-          })
 
           logForDebugging(
             JSON.stringify(
@@ -246,12 +430,29 @@ async function main(): Promise<void> {
             stdio: 'inherit',
           })
 
+          if (eventsStream) {
+            const warnings =
+              runtimeConfig.capabilities &&
+              Object.values(runtimeConfig.capabilities).some(Boolean)
+                ? resolveCapabilities(runtimeConfig).warnings
+                : []
+            writeEvent({
+              type: 'ready',
+              pid: child.pid ?? null,
+              warnings,
+            })
+          }
+
           // Handle process exit
           child.on('exit', async (code, signal) => {
+            writeEvent({ type: 'exit', code, signal })
             // Clean up bwrap mount point artifacts and await async session
             // teardown (unix sockets, CA temp dirs, masked file store).
             SandboxManager.cleanupAfterCommand()
             await SandboxManager.reset()
+            // Close the events stream last so violations raised during
+            // teardown still reach the reader before EOF.
+            await closeEventsStream()
 
             if (signal) {
               if (signal === 'SIGINT' || signal === 'SIGTERM') {
@@ -265,6 +466,7 @@ async function main(): Promise<void> {
           })
 
           child.on('error', async error => {
+            await closeEventsStream()
             console.error(`Failed to execute command: ${error.message}`)
             if (sandboxInitialized) {
               SandboxManager.cleanupAfterCommand()
@@ -282,6 +484,7 @@ async function main(): Promise<void> {
             child.kill('SIGTERM')
           })
         } catch (error) {
+          await closeEventsStream()
           console.error(
             `Error: ${error instanceof Error ? error.message : String(error)}`,
           )

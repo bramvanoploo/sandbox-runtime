@@ -19,7 +19,21 @@ srt -c "echo hello && pwd"
 
 # Stream live JSON config updates over a control file descriptor
 srt --control-fd 3 3<updates.jsonl my-agent
+
+# Stream structured NDJSON lifecycle & violation events over an events fd
+srt --events-fd 4 4>events.jsonl my-agent
+
+# Check CLI version (from package.json)
+srt --version
+
+# Print host environment & dependency diagnostics as JSON and exit
+srt --check-env --settings /path/to/srt-settings.json
 ```
+
+- **Settings loading:** Explicit `--settings <path>` or an invalid `~/.srt-settings.json` fails closed with exit code `1`. If default `~/.srt-settings.json` does not exist, `srt` uses a default deny-all network and read-all/write-none filesystem config.
+- **`--check-env`:** Emits `{ version, dependencies, hostEnvironment, resolvedCapabilities? }` (`resolvedCapabilities` is included when any capability is enabled and carries `warnings` and `envPassthrough`).
+- **`--events-fd <fd>`:** Enables OS violation monitoring and streams newline-delimited JSON events (`ready`, `violation`, `config_updated`, `config_error`, and `exit`), flushing cleanly on exit while forwarding `SIGINT`/`SIGTERM` to the child process.
+- **`--control-fd <fd>` / `--events-fd <fd>`:** descriptors must be `>= 3` (reserved stdio `0-2` are rejected at startup); control updates are capped at 1 MiB per line — an oversized line emits `config_error` and the reader resyncs at the next newline.
 
 Flags appearing after the command name (e.g. `srt node -v`) are passed through to the child command rather than parsed by `srt`.
 
@@ -98,9 +112,11 @@ Each instance owns its proxy ports, credentials, permissions, and violation stor
 
 ### Key Exports
 
-- **Managers & tracking:** `SandboxManager`, `createSandboxManager`, `SandboxViolationStore`
-- **Config types & schemas:** `SandboxRuntimeConfig`, `NetworkConfig`, `FilesystemConfig`, `CredentialsConfig`, `IgnoreViolationsConfig` (and corresponding `*Schema` Zod validators)
-- **Restriction & filter types:** `SandboxAskCallback`, `FsReadRestrictionConfig`, `FsWriteRestrictionConfig`, `NetworkRestrictionConfig`, `FilterRequestCallback`, `RequestDecision`
+- **Managers & tracking:** `SandboxManager`, `createSandboxManager`, `ISandboxManager`, `SandboxViolationStore` (including `.onViolation()` for live event streaming), `SandboxViolationEvent`, `SandboxViolationKind`, `NetworkDenialReason`
+- **Config types & schemas:** `SandboxRuntimeConfig`, `NetworkConfig`, `FilesystemConfig`, `CapabilitiesConfig`, `CredentialsConfig`, `CredentialFileConfig`, `CredentialEnvVarConfig`, `CredentialMode`, `IgnoreViolationsConfig` (and corresponding `*Schema` Zod validators)
+- **Capabilities & host detection:** `detectHostEnvironment`, `resolveCapabilities`, `HostEnvironmentInfo`, `LinuxHostEnvironment`, `ResolvedCapabilities`, `CapabilityResolutionWarning`, `CapabilityWarningCode`, `MacOSDeviceFlags`
+- **Network rule parsing:** `parseNetworkPattern`, `matchesNetworkRule`, `ParsedNetworkPattern`
+- **Restriction, dependency & platform types/helpers:** `SandboxAskCallback`, `FsReadRestrictionConfig`, `FsWriteRestrictionConfig`, `CredentialRestrictionConfig`, `NetworkRestrictionConfig`, `NetworkHostPattern`, `FilterRequestCallback`, `RequestDecision`, `MutateForwardedHeaders`, `SandboxDependencyCheck`, `getDefaultWritePaths`, `getWslVersion`, `Platform`
 
 See [`src/index.ts`](../src/index.ts) for the full export list.
 
@@ -108,4 +124,5 @@ See [`src/index.ts`](../src/index.ts) for the full export list.
 
 - **Jest:** Run `srt "jest --no-watchman"` — Watchman accesses files outside sandbox boundaries and triggers permission errors.
 - **zsh exit status (Linux):** Since the release after `v0.0.77`, network-restricted wraps preserve the wrapped command's exit status when `binShell` is `zsh` (earlier versions could report `0` on failure). `bash` and `dash` were unaffected.
+- **Linux `USER_NOTIF` & `allowAllUnixSockets`:** Because Linux filesystem violation monitoring runs inside `apply-seccomp`, `kind: 'filesystem'` violations are not emitted when `network.allowAllUnixSockets: true` (including when elevated by Linux `display`, PipeWire/PulseAudio, or `desktopPortals` capabilities); network proxy violations remain active.
 - **`zod` v4 in the same dependency tree:** The package depends on `zod` `^3.25.0` and imports `zod/v3`, keeping v3 compatibility when a host project resolves `zod` v4.

@@ -124,6 +124,12 @@ export interface HttpProxyServerOptions {
    * validate resolved IPs against deniedDomains and prevent DNS rebinding).
    */
   lookup?: LookupFunction
+
+  /**
+   * Port-aware variant of `lookup`, allowing port-scoped `deniedDomains`
+   * rules (e.g. `127.0.0.1:8080`) to be enforced on resolved IPs.
+   */
+  lookupForPort?: (port: number) => LookupFunction
 }
 
 /**
@@ -226,6 +232,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
 
       const activeFilterRequest = options.getFilterRequest?.()
       const activeMutateHeaders = options.getMutateHeaders?.()
+      const dialLookup = options.lookupForPort?.(port) ?? options.lookup
 
       // Decide upstream route:
       //   in-process TLS termination
@@ -256,7 +263,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
               port,
               upstreamCA: options.tlsTerminateUpstreamCA,
               parentProxy: options.getParentProxy?.(),
-              lookup: options.lookup,
+              lookup: dialLookup,
             },
           )
           return
@@ -315,7 +322,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             port,
             undefined,
             dialAc.signal,
-            options.lookup,
+            dialLookup,
           )
         }
         // Attach error listener immediately so an immediate post-connect RST
@@ -513,6 +520,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
           forwardResponse,
         )
       } else if (url.protocol === 'https:') {
+        const dialLookup = options.lookupForPort?.(port) ?? options.lookup
         proxyReq = httpsRequest(
           {
             hostname,
@@ -524,11 +532,12 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             ...(options.tlsTerminateUpstreamCA
               ? { ca: options.tlsTerminateUpstreamCA }
               : {}),
-            ...(options.lookup ? { lookup: options.lookup } : {}),
+            ...(dialLookup ? { lookup: dialLookup } : {}),
           },
           forwardResponse,
         )
       } else {
+        const dialLookup = options.lookupForPort?.(port) ?? options.lookup
         proxyReq = httpRequest(
           {
             hostname,
@@ -536,7 +545,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             path: url.pathname + url.search,
             method: req.method,
             headers: fwdHeaders,
-            ...(options.lookup ? { lookup: options.lookup } : {}),
+            ...(dialLookup ? { lookup: dialLookup } : {}),
           },
           forwardResponse,
         )

@@ -98,6 +98,35 @@ describe('generateProxyEnvVars', () => {
       }
     })
 
+    it('drops NO_PROXY entries matched by allowedDomains loopback and private-IP rules', () => {
+      const noProxyTokens = (allowedDomains?: string[]) => {
+        const env = generateProxyEnvVars(
+          3128,
+          1080,
+          undefined,
+          undefined,
+          undefined,
+          {
+            allowedDomains,
+          },
+        )
+        const raw = env
+          .find(e => e.startsWith('NO_PROXY='))!
+          .slice('NO_PROXY='.length)
+        return raw ? raw.split(',') : []
+      }
+
+      expect(noProxyTokens(['127.0.0.1:11434'])).not.toContain('127.0.0.1')
+      expect(noProxyTokens(['127.0.0.1:11434'])).toContain('localhost')
+
+      expect(noProxyTokens(['localhost:11434'])).not.toContain('localhost')
+      expect(noProxyTokens(['[::1]:8080'])).not.toContain('::1')
+      expect(noProxyTokens(['10.0.0.5:8080'])).not.toContain('10.0.0.0/8')
+      expect(noProxyTokens(['10.0.0.5:8080'])).toContain('192.168.0.0/16')
+
+      expect(noProxyTokens(['example.com'])).toEqual(noProxyTokens(undefined))
+    })
+
     it.if(isLinux)(
       'sandboxed curl to a .local hostname reaches the parent proxy',
       async () => {

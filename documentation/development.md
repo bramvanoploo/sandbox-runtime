@@ -5,19 +5,22 @@
 ```bash
 npm install          # Install dependencies
 npm run build        # Compile TypeScript (dist/)
-npm test             # Run tests (bun test)
+npm run clean        # Remove build artifacts (rm -rf dist)
+npm test             # Run tests (bun test) — run npm run build first for CLI/sidecar tests
 npm run typecheck    # Type check without emitting
 npm run lint         # ESLint with --fix
 npm run lint:check   # ESLint without modifying files
 npm run format       # Prettier formatting
 ```
 
+To compile a standalone CLI binary, use `bun build --compile src/cli.ts`.
+
 ## Building Seccomp Binaries (Linux)
 
-The pre-built static `apply-seccomp` binaries and BPF filters (`x64` and `arm64`) are compiled from C source in `vendor/seccomp-src/`:
+The pre-built static `apply-seccomp` binaries and BPF filters (`x64` and `arm64`) are compiled from C source in `vendor/seccomp-src/` into `vendor/seccomp/<arch>/`:
 
 ```bash
-npm run build:seccomp
+npm run build:seccomp  # runs bun vendor/seccomp/build.ts
 ```
 
 Requires `gcc` and `libseccomp-dev` (or `libseccomp-devel` / `libseccomp` depending on your distro).
@@ -36,11 +39,13 @@ src/
     ├── sandbox-violation-store.ts    # Violation tracking
     ├── sandbox-utils.ts              # Shared sandbox helpers & env sanitization
     ├── sandbox-temp-dir.ts           # Private temp dir & unix socket paths
+    ├── resolve-capabilities.ts       # Capabilities → concrete OS rules & host detection
     ├── domain-pattern.ts             # Domain allowlist/denylist matching
     ├── http-proxy.ts                 # HTTP/HTTPS filtering proxy
     ├── socks-proxy.ts                # SOCKS5 filtering proxy
     ├── mux-proxy.ts                  # Port-multiplexed HTTP/SOCKS5 front-end
     ├── parent-proxy.ts               # Upstream/parent HTTP proxy chaining
+    ├── proxy-auth.ts                 # Per-session proxy authentication tokens
     ├── tls-terminate-proxy.ts        # In-process TLS termination for filterRequest
     ├── request-filter.ts             # Per-request inspection & header mutation
     ├── mitm-ca.ts                    # MITM CA loading & ephemeral CA generation

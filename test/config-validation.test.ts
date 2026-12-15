@@ -1996,4 +1996,256 @@ describe('Config Validation', () => {
       ).toBe(true)
     })
   })
+
+  describe('host:port and IPv4/IPv6 network rules', () => {
+    const baseFs = { denyRead: [], allowWrite: [], denyWrite: [] }
+
+    test('accepts domain:port, wildcard:port, localhost:port, IPv4/IPv6, and *:port in deniedDomains', () => {
+      const result = SandboxRuntimeConfigSchema.safeParse({
+        network: {
+          allowedDomains: [
+            'api.openai.com:443',
+            '*.anthropic.com:443',
+            'localhost:11434',
+            '127.0.0.1',
+            '127.0.0.1:8080',
+            '::1',
+            '[::1]:8080',
+          ],
+          deniedDomains: ['*:25', '127.0.0.1:9000', '[::1]:9000'],
+        },
+        filesystem: baseFs,
+      })
+      expect(result.success).toBe(true)
+    })
+
+    test('rejects *:port in allowedDomains, invalid ports, unbracketed IPv6+port, and numeric pseudo-domains', () => {
+      const invalidAllowed = [
+        '*',
+        '*:443',
+        'example.com:0',
+        'example.com:65536',
+        'example.com:080',
+        'example.com:abc',
+        '2001:db8:1:2:3:4:5:6:8080',
+        '[::1%eth0]:8080',
+        '999.999.999.999',
+      ]
+      for (const rule of invalidAllowed) {
+        expect(
+          SandboxRuntimeConfigSchema.safeParse({
+            network: { allowedDomains: [rule], deniedDomains: [] },
+            filesystem: baseFs,
+          }).success,
+        ).toBe(false)
+      }
+    })
+
+    test('rejects :port on host-only fields (injectHosts, mitmProxy.domains, tlsTerminate.excludeDomains)', () => {
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: {
+            allowedDomains: ['api.github.com:443'],
+            deniedDomains: [],
+            mitmProxy: {
+              socketPath: '/tmp/mitm.sock',
+              domains: ['api.github.com:443'],
+            },
+          },
+          filesystem: baseFs,
+        }).success,
+      ).toBe(false)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: {
+            allowedDomains: ['api.github.com:443'],
+            deniedDomains: [],
+            tlsTerminate: {
+              excludeDomains: ['api.github.com:443'],
+            },
+          },
+          filesystem: baseFs,
+        }).success,
+      ).toBe(false)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: {
+            allowedDomains: ['api.github.com:443'],
+            deniedDomains: [],
+          },
+          filesystem: baseFs,
+          credentials: {
+            envVars: [
+              {
+                name: 'GH_TOKEN',
+                mode: 'mask',
+                injectHosts: ['api.github.com:443'],
+              },
+            ],
+          },
+        }).success,
+      ).toBe(false)
+    })
+
+    test('accepts credential injectHosts covered by host:port in allowedDomains', () => {
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: {
+            allowedDomains: ['api.github.com:443'],
+            deniedDomains: [],
+            tlsTerminate: {},
+          },
+          filesystem: baseFs,
+          credentials: {
+            envVars: [
+              {
+                name: 'GH_TOKEN',
+                mode: 'mask',
+                injectHosts: ['api.github.com'],
+              },
+            ],
+          },
+        }).success,
+      ).toBe(true)
+    })
+  })
+
+  describe('filesystem.allowDevices and capabilities', () => {
+    const baseNet = { allowedDomains: [], deniedDomains: [] }
+
+    test('accepts valid /dev device paths and targeted globs', () => {
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: baseNet,
+          filesystem: {
+            denyRead: [],
+            allowWrite: [],
+            denyWrite: [],
+            allowDevices: [
+              '/dev/dri',
+              '/dev/video*',
+              '/dev/video?',
+              '/dev/dri/renderD*',
+              '/dev/dri/card[0-9]',
+              '/dev/dri/*',
+            ],
+          },
+        }).success,
+      ).toBe(true)
+    })
+
+    test('rejects invalid device paths, catch-alls, traversal, and non-/dev paths', () => {
+      const invalid = [
+        '/dev',
+        '/dev/',
+        '/dev/*',
+        '/dev/**',
+        '/dev/../etc/passwd',
+        '/etc/passwd',
+        '/dev/dri ',
+        // Redundant separators and `.` segments normalize back to a catch-all.
+        '/dev//*',
+        '/dev/./*',
+        // Wildcards at more than one level, inline globstars, and catch-alls are rejected.
+        '/dev/*/*',
+        '/dev/**/*',
+        '/dev/dri/**',
+        '/dev/d**',
+        '/dev/?*',
+        '/dev/??',
+        '/dev/dri/?/?',
+      ]
+      for (const dev of invalid) {
+        expect(
+          SandboxRuntimeConfigSchema.safeParse({
+            network: baseNet,
+            filesystem: {
+              denyRead: [],
+              allowWrite: [],
+              denyWrite: [],
+              allowDevices: [dev],
+            },
+          }).success,
+        ).toBe(false)
+      }
+    })
+
+    test('accepts valid capabilities flags and rejects unknown keys or non-booleans', () => {
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: baseNet,
+          filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+          capabilities: {
+            display: true,
+            gpu: false,
+            audioPlayback: true,
+            audioCapture: false,
+            videoCapture: true,
+            desktopPortals: false,
+            clipboard: true,
+            pty: true,
+          },
+        }).success,
+      ).toBe(true)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: baseNet,
+          filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+          capabilities: { unknownCap: true },
+        }).success,
+      ).toBe(false)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: baseNet,
+          filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+          capabilities: { display: 'yes' },
+        }).success,
+      ).toBe(false)
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: baseNet,
+          filesystem: {
+            denyRead: [],
+            allowWrite: [],
+            denyWrite: [],
+            allowDevices: ['/dev/dri\x00'],
+          },
+        }).success,
+      ).toBe(false)
+    })
+
+    test('rejects invalid deniedDomains patterns and full excludeDomains coverage with :port', () => {
+      for (const bad of [
+        'example.com:0',
+        'not-a-domain',
+        'https://example.com',
+      ]) {
+        expect(
+          SandboxRuntimeConfigSchema.safeParse({
+            network: { allowedDomains: [], deniedDomains: [bad] },
+            filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+          }).success,
+        ).toBe(false)
+      }
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          network: {
+            allowedDomains: ['api.github.com:443'],
+            deniedDomains: [],
+            tlsTerminate: { excludeDomains: ['api.github.com'] },
+          },
+          filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+          credentials: {
+            envVars: [{ name: 'GH_TOKEN', mode: 'mask' }],
+          },
+        }).success,
+      ).toBe(false)
+    })
+  })
 })

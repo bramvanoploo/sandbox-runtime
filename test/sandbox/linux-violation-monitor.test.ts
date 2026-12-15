@@ -16,13 +16,24 @@ const d = isLinux ? describe : describe.skip
 
 d('linux-violation-monitor (listener)', () => {
   let mon: LinuxViolationMonitor
-  const violations: { line: string; encodedCommand?: string }[] = []
+  const violations: {
+    line: string
+    encodedCommand?: string
+    kind?: string
+    path?: string
+  }[] = []
   const allow = '/tmp/srt-test-allow'
   const deny = '/tmp/srt-test-allow/deny'
 
   beforeAll(async () => {
     mon = startLinuxSandboxViolationMonitor(
-      v => violations.push({ line: v.line, encodedCommand: v.encodedCommand }),
+      v =>
+        violations.push({
+          line: v.line,
+          encodedCommand: v.encodedCommand,
+          kind: v.kind,
+          path: v.path,
+        }),
       { allowWritePaths: [allow, '/dev'], denyWritePaths: [deny] },
     )
     await mon.ready
@@ -60,6 +71,10 @@ d('linux-violation-monitor (listener)', () => {
       'deny unlinkat /etc/passwd',
     ])
     expect(violations[0].encodedCommand).toBe('dGVzdA==')
+    expect(violations[0].kind).toBe('filesystem')
+    expect(violations[0].path).toBe(`${deny}/bad`)
+    expect(violations[1].kind).toBe('filesystem')
+    expect(violations[1].path).toBe('/etc/passwd')
   })
 
   it('drops unresolved relative paths instead of guessing', async () => {

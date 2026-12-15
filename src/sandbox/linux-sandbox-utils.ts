@@ -8,10 +8,12 @@ import type { ChildProcess } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import path, { join } from 'node:path'
 import {
-  generateProxyEnvVars,
-  normalizePathForSandbox,
-  isSymlinkOutsideBoundary,
+  containsGlobChars,
   encodeSandboxedCommand,
+  expandGlobPattern,
+  generateProxyEnvVars,
+  isSymlinkOutsideBoundary,
+  normalizePathForSandbox,
 } from './sandbox-utils.js'
 import type {
   FsReadRestrictionConfig,
@@ -45,6 +47,8 @@ export interface LinuxSandboxParams {
   /** socksProxyPort points at an external proxy, not the local mux — the
    * auth token must not be embedded in SOCKS proxy env URLs. */
   socksProxyExternal?: boolean
+  /** Allowed domain/IP rules passed to proxy env var generation for NO_PROXY filtering. */
+  allowedDomains?: readonly string[]
   /** Path to the TLS-termination CA cert; injected as trust env vars. */
   caCertPath?: string
   readConfig?: FsReadRestrictionConfig
@@ -63,6 +67,8 @@ export interface LinuxSandboxParams {
    * sandbox cannot write the bind sources even if allowWrite covers it.
    */
   maskedFileStoreDir?: string
+  /** Optional `/dev/...` device paths or globs to expose via `bwrap --dev-bind`. */
+  allowDevices?: string[]
   enableWeakerNestedSandbox?: boolean
   allowAllUnixSockets?: boolean
   binShell?: string
@@ -499,14 +505,13 @@ export function checkLinuxDependencies(
   }
 
   if (!seccompConfig?.argv0) {
-    const resolvedSeccomp = getApplySeccompBinaryPath(seccompConfig?.applyPath)
     if (seccompConfig?.applyPath) {
-      if (!resolvedSeccomp) {
+      if (!isExecutable(seccompConfig.applyPath)) {
         errors.push(
           `apply-seccomp binary not executable at ${seccompConfig.applyPath}`,
         )
       }
-    } else if (resolvedSeccomp === null) {
+    } else if (getApplySeccompBinaryPath() === null) {
       warnings.push('seccomp not available - unix socket access not restricted')
     }
   }
@@ -1471,6 +1476,81 @@ function generateFilesystemArgs(
 }
 
 /**
+ * Resolve explicit `/dev/...` device paths and globs into deduplicated,
+ * normalized, existing `/dev/...` device paths. Rejects `..` traversal and
+ * non-`/dev/...` targets even if called directly outside schema validation.
+ */
+export function resolveAllowedDevicePaths(
+  allowDevices?: readonly string[],
+): string[] {
+  if (!allowDevices || allowDevices.length === 0) return []
+  const resolved: string[] = []
+  const seen = new Set<string>()
+
+  const pushDevice = (devicePath: string) => {
+    if (devicePath.split('/').includes('..')) {
+      logForDebugging(
+        `[Sandbox Linux] Ignoring unsafe device path with traversal: ${devicePath}`,
+      )
+      return
+    }
+    const clean = path.posix.normalize(devicePath).replace(/\/+$/, '')
+    if (!clean.startsWith('/dev/') || clean === '/dev') return
+    if (seen.has(clean)) return
+    seen.add(clean)
+    resolved.push(clean)
+  }
+
+  for (const pattern of allowDevices) {
+    if (pattern.split('/').includes('..')) {
+      logForDebugging(
+        `[Sandbox Linux] Ignoring unsafe device pattern with traversal: ${pattern}`,
+      )
+      continue
+    }
+    if (containsGlobChars(pattern)) {
+      const matches = expandGlobPattern(pattern)
+      if (matches.length === 0) {
+        logForDebugging(
+          `[Sandbox Linux] No /dev devices matched pattern: ${pattern}`,
+        )
+        continue
+      }
+      for (const match of matches) {
+        pushDevice(match)
+      }
+    } else {
+      const clean = path.posix.normalize(pattern).replace(/\/+$/, '')
+      if (!clean.startsWith('/dev/') || clean === '/dev') continue
+      if (!fs.existsSync(clean)) {
+        logForDebugging(
+          `[Sandbox Linux] Skipping non-existent device path: ${clean}`,
+        )
+        continue
+      }
+      pushDevice(clean)
+    }
+  }
+
+  return resolved
+}
+
+/**
+ * Expand explicit `/dev/...` device paths and globs into `bwrap --dev-bind` args.
+ * Missing devices or unmatched globs are skipped with a debug log so optional
+ * hardware (e.g. an unplugged webcam) never prevents the sandbox from starting.
+ */
+export function generateDevBindArgs(
+  allowDevices?: readonly string[],
+): string[] {
+  return resolveAllowedDevicePaths(allowDevices).flatMap(clean => [
+    '--dev-bind',
+    clean,
+    clean,
+  ])
+}
+
+/**
  * Wrap a command with sandbox restrictions on Linux
  *
  * UNIX SOCKET BLOCKING (APPLY-SECCOMP):
@@ -1534,6 +1614,7 @@ export async function wrapCommandWithSandboxLinux(
     proxyAuthToken,
     httpProxyExternal,
     socksProxyExternal,
+    allowedDomains,
     caCertPath,
     readConfig,
     writeConfig,
@@ -1541,6 +1622,7 @@ export async function wrapCommandWithSandboxLinux(
     setEnvVars,
     maskedFileBinds,
     maskedFileStoreDir,
+    allowDevices,
     enableWeakerNestedSandbox,
     allowAllUnixSockets,
     binShell,
@@ -1694,7 +1776,7 @@ export async function wrapCommandWithSandboxLinux(
           writeConfig === undefined,
           // The socat bridges forward to the host endpoint, which may be
           // an external proxy — the token must not ride along to it.
-          { httpProxyExternal, socksProxyExternal },
+          { httpProxyExternal, socksProxyExternal, allowedDomains },
         )
         bwrapArgs.push(
           ...proxyEnv.flatMap((env: string) => {
@@ -1757,8 +1839,9 @@ export async function wrapCommandWithSandboxLinux(
       }
     }
 
-    // Always bind /dev
+    // Always bind /dev, followed by any explicitly allowed --dev-bind devices
     bwrapArgs.push('--dev', '/dev')
+    bwrapArgs.push(...generateDevBindArgs(allowDevices))
 
     // ========== PID NAMESPACE ISOLATION ==========
     // IMPORTANT: These must come AFTER filesystem binds for nested bwrap to work

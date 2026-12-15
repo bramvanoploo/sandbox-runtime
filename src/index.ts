@@ -5,12 +5,18 @@ export {
   type ISandboxManager,
 } from './sandbox/sandbox-manager.js'
 export { SandboxViolationStore } from './sandbox/sandbox-violation-store.js'
+export type {
+  SandboxViolationEvent,
+  SandboxViolationKind,
+  NetworkDenialReason,
+} from './sandbox/sandbox-violation-store.js'
 
 // Configuration types and schemas
 export type {
   SandboxRuntimeConfig,
   NetworkConfig,
   FilesystemConfig,
+  CapabilitiesConfig,
   CredentialsConfig,
   CredentialFileConfig,
   CredentialEnvVarConfig,
@@ -22,9 +28,29 @@ export {
   SandboxRuntimeConfigSchema,
   NetworkConfigSchema,
   FilesystemConfigSchema,
+  CapabilitiesConfigSchema,
   CredentialsConfigSchema,
   IgnoreViolationsConfigSchema,
 } from './sandbox/sandbox-config.js'
+
+// Capability resolution & host environment detection
+export {
+  detectHostEnvironment,
+  resolveCapabilities,
+  type HostEnvironmentInfo,
+  type LinuxHostEnvironment,
+  type CapabilityWarningCode,
+  type CapabilityResolutionWarning,
+  type MacOSDeviceFlags,
+  type ResolvedCapabilities,
+} from './sandbox/resolve-capabilities.js'
+
+// Network rule parsing
+export {
+  parseNetworkPattern,
+  matchesNetworkRule,
+  type ParsedNetworkPattern,
+} from './sandbox/domain-pattern.js'
 
 // Schema types and utilities
 export type {
@@ -44,7 +70,6 @@ export type {
 } from './sandbox/request-filter.js'
 
 // Platform-specific utilities
-export type { SandboxViolationEvent } from './sandbox/macos-sandbox-utils.js'
 export { type SandboxDependencyCheck } from './sandbox/linux-sandbox-utils.js'
 
 // Utility functions

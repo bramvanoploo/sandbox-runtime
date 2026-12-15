@@ -35,11 +35,13 @@ import {
   checkLinuxDependencies,
   type SandboxDependencyCheck,
   cleanupBwrapMountPoints,
+  resolveAllowedDevicePaths,
 } from './linux-sandbox-utils.js'
 import {
   wrapCommandWithSandboxMacOS,
   startMacOSSandboxLogMonitor,
 } from './macos-sandbox-utils.js'
+import type { NetworkDenialReason } from './sandbox-violation-store.js'
 import {
   startLinuxSandboxViolationMonitor,
   type LinuxViolationMonitor,
@@ -63,7 +65,11 @@ import {
   redactUrl,
   resolveParentProxy,
 } from './parent-proxy.js'
-import { matchesDomainPattern } from './domain-pattern.js'
+import { matchesDomainPattern, matchesNetworkRule } from './domain-pattern.js'
+import {
+  resolveCapabilities,
+  type MacOSDeviceFlags,
+} from './resolve-capabilities.js'
 import type { ChildProcess } from 'node:child_process'
 import type { ResolvedParentProxy } from './parent-proxy.js'
 import { EOL } from 'node:os'
@@ -154,7 +160,9 @@ export interface ISandboxManager {
   ): Promise<void>
   isSupportedPlatform(): boolean
   isSandboxingEnabled(): boolean
-  checkDependencies(): SandboxDependencyCheck
+  checkDependencies(
+    overrideConfig?: SandboxRuntimeConfig,
+  ): SandboxDependencyCheck
   getFsReadConfig(): FsReadRestrictionConfig
   getFsWriteConfig(): FsWriteRestrictionConfig
   getNetworkRestrictionConfig(): NetworkRestrictionConfig
@@ -208,6 +216,7 @@ export function createSandboxManager(): ISandboxManager {
   let resetPromise: Promise<void> | undefined
   let logMonitorShutdown: (() => void) | undefined
   let linuxMonitor: LinuxViolationMonitor | undefined
+  let monitorAllowDevicePaths: string[] = []
   let parentProxy: ResolvedParentProxy | undefined
   let mitmCA: MitmCA | undefined
   const macosSessionSuffix = `_${randomBytes(6).toString('hex')}_SBX`
@@ -226,6 +235,22 @@ export function createSandboxManager(): ISandboxManager {
   // ============================================================================
   // Private Helper Functions (not exported)
   // ============================================================================
+
+  function recordNetworkViolation(
+    host: string,
+    port: number,
+    reason: NetworkDenialReason,
+    detail?: string,
+  ): void {
+    sandboxViolationStore.addViolation({
+      line: detail ?? `deny network ${host}:${port} (${reason})`,
+      timestamp: new Date(),
+      kind: 'network',
+      host,
+      port,
+      reason,
+    })
+  }
 
   async function filterNetworkRequest(
     port: number,
@@ -250,6 +275,7 @@ export function createSandboxManager(): ISandboxManager {
           level: 'error',
         },
       )
+      recordNetworkViolation(host, port, 'malformed')
       return { allowed: false }
     }
 
@@ -272,20 +298,22 @@ export function createSandboxManager(): ISandboxManager {
       : (config.network.deniedPorts ?? []).includes(port)
     if (portDenied) {
       logForDebugging(`Denied by port rule: ${host}:${port}`)
+      recordNetworkViolation(canonicalHost, port, 'port')
       return { allowed: false, reason: 'port' }
     }
 
     // Check denied domains first
     for (const deniedDomain of config.network.deniedDomains) {
-      if (matchesDomainPattern(canonicalHost, deniedDomain)) {
+      if (matchesNetworkRule(canonicalHost, port, deniedDomain)) {
         logForDebugging(`Denied by config rule: ${host}:${port}`)
+        recordNetworkViolation(canonicalHost, port, 'denied')
         return { allowed: false }
       }
     }
 
     // Check allowed domains
     for (const allowedDomain of config.network.allowedDomains) {
-      if (matchesDomainPattern(canonicalHost, allowedDomain)) {
+      if (matchesNetworkRule(canonicalHost, port, allowedDomain)) {
         logForDebugging(`Allowed by config rule: ${host}:${port}`)
         return { allowed: true }
       }
@@ -295,6 +323,7 @@ export function createSandboxManager(): ISandboxManager {
     // allowlist deterministic enforcement: never fall through to the callback.
     if (!sandboxAskCallback || config.network.strictAllowlist) {
       logForDebugging(`No matching config rule, denying: ${host}:${port}`)
+      recordNetworkViolation(canonicalHost, port, 'allowlist')
       return { allowed: false }
     }
 
@@ -311,11 +340,15 @@ export function createSandboxManager(): ISandboxManager {
           ? `User allowed: ${host}:${port}`
           : `User denied: ${host}:${port}`,
       )
+      if (!userAllowed) {
+        recordNetworkViolation(canonicalHost, port, 'allowlist')
+      }
       return { allowed: userAllowed }
     } catch (error) {
       logForDebugging(`Error in permission callback: ${error}`, {
         level: 'error',
       })
+      recordNetworkViolation(canonicalHost, port, 'allowlist')
       return { allowed: false }
     }
   }
@@ -355,61 +388,75 @@ export function createSandboxManager(): ISandboxManager {
    * against `config.network.deniedDomains`, blocking DNS rebinding / SSRF to
    * denylisted IPs (e.g. 169.254.169.254, 127.0.0.1).
    */
-  const safeDnsLookup: LookupFunction = (hostname, options, callback) => {
-    const denied = config?.network.deniedDomains
-    if (!denied || denied.length === 0) {
-      dnsLookup(hostname, options, callback as never)
-      return
-    }
-    const isIpDenied = (addr: string): boolean => {
-      const canon = canonicalizeHost(addr) ?? addr
-      return denied.some(p => matchesDomainPattern(canon, p))
-    }
-    dnsLookup(hostname, options, ((
-      err: NodeJS.ErrnoException | null,
-      address: string | Array<{ address: string; family: number }>,
-      family?: number,
-    ) => {
-      if (err) {
-        ;(callback as (e: NodeJS.ErrnoException | null) => void)(err)
+  const makeSafeDnsLookup = (port: number): LookupFunction => {
+    return (hostname, options, callback) => {
+      const denied = config?.network.deniedDomains
+      if (!denied || denied.length === 0) {
+        dnsLookup(hostname, options, callback as never)
         return
       }
-      if (Array.isArray(address)) {
-        const filtered = address.filter(entry => !isIpDenied(entry.address))
-        if (filtered.length === 0) {
+      const isIpDenied = (addr: string): boolean => {
+        const canon = canonicalizeHost(addr) ?? addr
+        return denied.some(p => matchesNetworkRule(canon, port, p))
+      }
+      dnsLookup(hostname, options, ((
+        err: NodeJS.ErrnoException | null,
+        address: string | Array<{ address: string; family: number }>,
+        family?: number,
+      ) => {
+        if (err) {
+          ;(callback as (e: NodeJS.ErrnoException | null) => void)(err)
+          return
+        }
+        if (Array.isArray(address)) {
+          const filtered = address.filter(entry => !isIpDenied(entry.address))
+          if (filtered.length === 0) {
+            recordNetworkViolation(
+              hostname,
+              port,
+              'dns-rebinding',
+              `Resolved IP(s) for ${hostname}:${port} blocked by deniedDomains`,
+            )
+            const blocked = Object.assign(
+              new Error(
+                `Resolved IP(s) for ${hostname} blocked by deniedDomains`,
+              ),
+              { code: 'EACCES' },
+            )
+            ;(callback as (e: NodeJS.ErrnoException | null) => void)(blocked)
+            return
+          }
+          ;(
+            callback as (
+              e: null,
+              addrs: Array<{ address: string; family: number }>,
+            ) => void
+          )(null, filtered)
+          return
+        }
+        if (isIpDenied(address)) {
+          recordNetworkViolation(
+            hostname,
+            port,
+            'dns-rebinding',
+            `Resolved IP ${address} for ${hostname}:${port} blocked by deniedDomains`,
+          )
           const blocked = Object.assign(
             new Error(
-              `Resolved IP(s) for ${hostname} blocked by deniedDomains`,
+              `Resolved IP ${address} for ${hostname} blocked by deniedDomains`,
             ),
             { code: 'EACCES' },
           )
           ;(callback as (e: NodeJS.ErrnoException | null) => void)(blocked)
           return
         }
-        ;(
-          callback as (
-            e: null,
-            addrs: Array<{ address: string; family: number }>,
-          ) => void
-        )(null, filtered)
-        return
-      }
-      if (isIpDenied(address)) {
-        const blocked = Object.assign(
-          new Error(
-            `Resolved IP ${address} for ${hostname} blocked by deniedDomains`,
-          ),
-          { code: 'EACCES' },
+        ;(callback as (e: null, addr: string, fam: number) => void)(
+          null,
+          address,
+          family ?? 4,
         )
-        ;(callback as (e: NodeJS.ErrnoException | null) => void)(blocked)
-        return
-      }
-      ;(callback as (e: null, addr: string, fam: number) => void)(
-        null,
-        address,
-        family ?? 4,
-      )
-    }) as never)
+      }) as never)
+    }
   }
 
   function buildCredentialInjector(): MutateForwardedHeaders | undefined {
@@ -505,7 +552,7 @@ export function createSandboxManager(): ISandboxManager {
           : undefined,
       getParentProxy: () => parentProxy,
       proxyAuthToken,
-      lookup: safeDnsLookup,
+      lookupForPort: makeSafeDnsLookup,
     })
 
     socksProxyServer = createSocksProxyServer({
@@ -518,7 +565,7 @@ export function createSandboxManager(): ISandboxManager {
         ? undefined
         : proxyAuthToken,
       isBlocked: () => Boolean(config?.network.filterRequest),
-      lookup: safeDnsLookup,
+      lookupForPort: makeSafeDnsLookup,
     })
 
     muxProxyServer = createMuxProxyServer({
@@ -535,6 +582,17 @@ export function createSandboxManager(): ISandboxManager {
   // ============================================================================
   // Public Module Functions (will be exported via namespace)
   // ============================================================================
+
+  function computeLinuxMonitorDevicePaths(cfg: SandboxRuntimeConfig): string[] {
+    if (getPlatform() !== 'linux') return []
+    const hasActiveCaps = Boolean(
+      cfg.capabilities && Object.values(cfg.capabilities).some(Boolean),
+    )
+    const allowDevices = hasActiveCaps
+      ? resolveCapabilities(cfg).config.filesystem.allowDevices
+      : cfg.filesystem.allowDevices
+    return resolveAllowedDevicePaths(allowDevices)
+  }
 
   async function initialize(
     runtimeConfig: SandboxRuntimeConfig,
@@ -601,12 +659,14 @@ export function createSandboxManager(): ISandboxManager {
           logForDebugging('Started macOS sandbox log monitor')
         }
         if (enableLogMonitor && getPlatform() === 'linux') {
+          monitorAllowDevicePaths = computeLinuxMonitorDevicePaths(config)
           linuxMonitor = startLinuxSandboxViolationMonitor(
             sandboxViolationStore.addViolation.bind(sandboxViolationStore),
             {
               allowWritePaths: [
                 ...getDefaultWritePaths(),
                 ...stripLinuxWriteGlobs(config.filesystem.allowWrite),
+                ...monitorAllowDevicePaths,
               ],
               denyWritePaths: stripLinuxWriteGlobs(config.filesystem.denyWrite),
               ignoreViolations: config.ignoreViolations,
@@ -614,6 +674,7 @@ export function createSandboxManager(): ISandboxManager {
                 allowWritePaths: [
                   ...getDefaultWritePaths(),
                   ...stripLinuxWriteGlobs(config?.filesystem.allowWrite ?? []),
+                  ...monitorAllowDevicePaths,
                 ],
                 denyWritePaths: stripLinuxWriteGlobs(
                   config?.filesystem.denyWrite ?? [],
@@ -706,21 +767,24 @@ export function createSandboxManager(): ISandboxManager {
    * Check sandbox dependencies for the current platform
    * @returns { warnings, errors } - errors mean sandbox cannot run, warnings mean degraded functionality
    */
-  function checkDependencies(): SandboxDependencyCheck {
+  function checkDependencies(
+    overrideConfig?: SandboxRuntimeConfig,
+  ): SandboxDependencyCheck {
     if (!isSupportedPlatform()) {
       return { errors: ['Unsupported platform'], warnings: [] }
     }
 
     const errors: string[] = []
     const warnings: string[] = []
+    const cfg = overrideConfig ?? config
 
     const platform = getPlatform()
     if (platform === 'linux') {
       const linuxDeps = checkLinuxDependencies({
-        seccompConfig: config?.seccomp,
-        bwrapPath: config?.bwrapPath,
-        socatPath: config?.socatPath,
-        enableWeakerNestedSandbox: config?.enableWeakerNestedSandbox,
+        seccompConfig: cfg?.seccomp,
+        bwrapPath: cfg?.bwrapPath,
+        socatPath: cfg?.socatPath,
+        enableWeakerNestedSandbox: cfg?.enableWeakerNestedSandbox,
       })
       errors.push(...linuxDeps.errors)
       warnings.push(...linuxDeps.warnings)
@@ -1006,6 +1070,60 @@ export function createSandboxManager(): ISandboxManager {
         : config?.network?.allowedDomains,
     )
 
+    const effectiveCaps = customConfig?.capabilities ?? config?.capabilities
+    const hasActiveCaps =
+      effectiveCaps !== undefined && Object.values(effectiveCaps).some(Boolean)
+
+    let effectiveFs = customConfig?.filesystem ?? config?.filesystem
+    let effectiveAllowAllUnixSockets =
+      customConfig?.network !== undefined
+        ? customConfig.network.allowAllUnixSockets
+        : getAllowAllUnixSockets()
+    let effectiveAllowMachLookup =
+      customConfig?.network !== undefined
+        ? customConfig.network.allowMachLookup
+        : getAllowMachLookup()
+    let effectiveAllowPty = customConfig?.allowPty ?? config?.allowPty
+    let macosDevices: MacOSDeviceFlags = {
+      allowAudioCapture: false,
+      allowVideoCapture: false,
+      allowGpu: false,
+    }
+
+    const needsCapOrGuardrailResolution =
+      hasActiveCaps ||
+      (platform === 'linux' && Boolean(effectiveAllowAllUnixSockets))
+
+    if (needsCapOrGuardrailResolution) {
+      const baseNetwork = customConfig?.network ?? config?.network
+      const mergedForCaps: SandboxRuntimeConfig = {
+        ...(config ?? {}),
+        ...(customConfig ?? {}),
+        network: baseNetwork ?? { allowedDomains: [], deniedDomains: [] },
+        filesystem: effectiveFs ?? {
+          denyRead: [],
+          allowWrite: [],
+          denyWrite: [],
+        },
+        capabilities: effectiveCaps,
+        allowPty: effectiveAllowPty,
+      }
+      const resolvedCaps = resolveCapabilities(mergedForCaps)
+      for (const w of resolvedCaps.warnings) {
+        logForDebugging(`[Capabilities] ${w.code}: ${w.message}`, {
+          level: 'warn',
+        })
+      }
+      effectiveFs = resolvedCaps.config.filesystem
+      effectiveAllowAllUnixSockets =
+        resolvedCaps.config.network.allowAllUnixSockets
+      effectiveAllowMachLookup = resolvedCaps.config.network.allowMachLookup
+      effectiveAllowPty = resolvedCaps.config.allowPty
+      macosDevices = resolvedCaps.macosDevices
+    }
+
+    const allowDevices = effectiveFs?.allowDevices
+
     // Get configs - use custom if provided, otherwise fall back to main config
     // If neither exists, defaults to empty arrays (most restrictive)
     // Always include default system write paths (like /dev/null, /tmp/agents)
@@ -1016,29 +1134,19 @@ export function createSandboxManager(): ISandboxManager {
     let writeConfig: FsWriteRestrictionConfig | undefined
     let readConfig: FsReadRestrictionConfig | undefined
     if (!fsDisabled) {
-      const userAllowWrite = stripLinuxWriteGlobs(
-        customConfig?.filesystem?.allowWrite ??
-          config?.filesystem.allowWrite ??
-          [],
-      )
+      const userAllowWrite = stripLinuxWriteGlobs(effectiveFs?.allowWrite ?? [])
       writeConfig = {
         allowOnly: [...getDefaultWritePaths(), ...userAllowWrite],
-        denyWithinAllow: stripLinuxWriteGlobs(
-          customConfig?.filesystem?.denyWrite ??
-            config?.filesystem.denyWrite ??
-            [],
-        ),
+        denyWithinAllow: stripLinuxWriteGlobs(effectiveFs?.denyWrite ?? []),
       }
 
       const rawDenyRead = unionDenyReadPaths(
-        customConfig?.filesystem?.denyRead ?? config?.filesystem.denyRead ?? [],
+        effectiveFs?.denyRead ?? [],
         credentialRestrictions.denyReadPaths,
       )
       const expandedDenyRead = expandLinuxReadPaths(rawDenyRead)
       const expandedAllowRead = expandLinuxReadPaths(
-        customConfig?.filesystem?.allowRead ??
-          config?.filesystem.allowRead ??
-          [],
+        effectiveFs?.allowRead ?? [],
       )
       // Keep the MITM CA private key unreadable from inside the sandbox even
       // when its parent temp dir or user-supplied location is otherwise readable.
@@ -1064,6 +1172,11 @@ export function createSandboxManager(): ISandboxManager {
       customConfig?.network?.allowedDomains !== undefined ||
       config?.network?.allowedDomains !== undefined
 
+    const effectiveAllowedDomains =
+      customConfig?.network !== undefined
+        ? customConfig.network.allowedDomains
+        : config?.network?.allowedDomains
+
     // Which proxy legs are external (not the local mux): the auth token must
     // not be embedded in env URLs aimed at an external endpoint.
     const { httpProxyExternal, socksProxyExternal } = externalProxyLegs()
@@ -1087,12 +1200,18 @@ export function createSandboxManager(): ISandboxManager {
       }
     }
 
-    // Check custom config to allow pseudo-terminal (can be applied dynamically)
-    const allowPty = customConfig?.allowPty ?? config?.allowPty
-
     // Check custom config to allow browser process operations (Chrome/Chromium)
     const allowBrowserProcess =
       customConfig?.allowBrowserProcess ?? config?.allowBrowserProcess
+
+    const effectiveAllowUnixSockets =
+      customConfig?.network !== undefined
+        ? customConfig.network.allowUnixSockets
+        : getAllowUnixSockets()
+    const effectiveAllowLocalBinding =
+      customConfig?.network !== undefined
+        ? customConfig.network.allowLocalBinding
+        : getAllowLocalBinding()
 
     switch (platform) {
       case 'macos':
@@ -1106,18 +1225,22 @@ export function createSandboxManager(): ISandboxManager {
           proxyAuthToken: needsNetworkProxy ? proxyAuthToken : undefined,
           httpProxyExternal,
           socksProxyExternal,
+          allowedDomains: effectiveAllowedDomains,
           caCertPath: mitmCA?.trustBundlePath,
           readConfig,
           writeConfig,
           unsetEnvVars: credentialRestrictions.unsetEnvVars,
           setEnvVars: credentialRestrictions.setEnvVars,
           maskedFileBinds: credentialRestrictions.maskedFileBinds,
-          allowUnixSockets: getAllowUnixSockets(),
-          allowAllUnixSockets: getAllowAllUnixSockets(),
-          allowLocalBinding: getAllowLocalBinding(),
-          allowMachLookup: getAllowMachLookup(),
+          allowUnixSockets: effectiveAllowUnixSockets,
+          allowAllUnixSockets: effectiveAllowAllUnixSockets,
+          allowLocalBinding: effectiveAllowLocalBinding,
+          allowMachLookup: effectiveAllowMachLookup,
           ignoreViolations: getIgnoreViolations(),
-          allowPty,
+          allowPty: effectiveAllowPty,
+          allowAudioCapture: macosDevices.allowAudioCapture,
+          allowVideoCapture: macosDevices.allowVideoCapture,
+          allowGpu: macosDevices.allowGpu,
           allowBrowserProcess,
           allowProcessSignals:
             customConfig?.allowProcessSignals ?? config?.allowProcessSignals,
@@ -1147,6 +1270,7 @@ export function createSandboxManager(): ISandboxManager {
           proxyAuthToken: needsNetworkProxy ? proxyAuthToken : undefined,
           httpProxyExternal,
           socksProxyExternal,
+          allowedDomains: effectiveAllowedDomains,
           caCertPath: mitmCA?.trustBundlePath,
           readConfig,
           writeConfig,
@@ -1154,8 +1278,9 @@ export function createSandboxManager(): ISandboxManager {
           setEnvVars: credentialRestrictions.setEnvVars,
           maskedFileBinds: credentialRestrictions.maskedFileBinds,
           maskedFileStoreDir: credentialRestrictions.maskedFileStoreDir,
+          allowDevices,
           enableWeakerNestedSandbox: getEnableWeakerNestedSandbox(),
-          allowAllUnixSockets: getAllowAllUnixSockets(),
+          allowAllUnixSockets: effectiveAllowAllUnixSockets,
           binShell,
           seccompConfig: getSeccompConfig(),
           bwrapPath: config?.bwrapPath,
@@ -1274,9 +1399,11 @@ export function createSandboxManager(): ISandboxManager {
       )
       sentinelRegistry.updateInjectHosts(resolveInjectHosts)
     }
-    // Re-resolve parent proxy so hot-reload picks up changes. The proxy
-    // servers read `parentProxy` per request through a getter, so the new
-    // value applies to running sessions immediately — no re-initialize.
+    // Recompute monitor device allowlist and re-resolve parent proxy so
+    // hot-reload picks up changes. The proxy servers read `parentProxy` per
+    // request through a getter, so the new value applies to running sessions
+    // immediately — no re-initialize.
+    monitorAllowDevicePaths = computeLinuxMonitorDevicePaths(config)
     parentProxy = resolveParentProxy(config.network.parentProxy)
     logForDebugging('Sandbox configuration updated')
   }
@@ -1521,6 +1648,7 @@ export function createSandboxManager(): ISandboxManager {
 
     // Clear references
     config = undefined
+    monitorAllowDevicePaths = []
     sandboxViolationStore.clear()
     muxProxyServer = undefined
     httpProxyServer = undefined

@@ -1050,3 +1050,33 @@ describe('macOS Seatbelt Profile Generation (cross-platform)', () => {
     expect(re.test('/Users/alice/.ssh/id_rsa')).toBe(true)
   })
 })
+
+describe.if(isMacOS)('macOS Seatbelt Capability Directives', () => {
+  it('compiles and runs sandbox-exec with audioCapture, videoCapture, gpu, pty, and Mach rules', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      command: 'echo macos-caps-ok',
+      needsNetworkRestriction: true,
+      readConfig: { denyOnly: [] },
+      writeConfig: { allowOnly: [], denyWithinAllow: [] },
+      allowAudioCapture: true,
+      allowVideoCapture: true,
+      allowGpu: true,
+      allowPty: true,
+      allowMachLookup: [
+        'com.apple.windowserver.active',
+        'com.apple.tccd',
+        'com.apple.audio.coreaudiod',
+        'com.apple.audio.audiohald',
+      ],
+    })
+
+    const result = spawnSync(wrapped, {
+      shell: true,
+      encoding: 'utf8',
+      timeout: 5000,
+    })
+
+    expect(result.status).toBe(0)
+    expect(result.stdout.trim()).toBe('macos-caps-ok')
+  })
+})

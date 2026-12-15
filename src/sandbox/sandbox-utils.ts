@@ -1,8 +1,10 @@
 import { homedir } from 'os'
 import * as path from 'path'
 import * as fs from 'fs'
+import { BlockList, isIP } from 'node:net'
 import { getPlatform } from '../utils/platform.js'
 import { logForDebugging } from '../utils/debug.js'
+import { parseNetworkPattern } from './domain-pattern.js'
 import {
   DEFAULT_SANDBOX_TMPDIR,
   resolveSandboxTmpdir,
@@ -307,6 +309,60 @@ export const CA_TRUST_VARS = [
   'NIX_SSL_CERT_FILE',
 ] as const
 
+const DEFAULT_NO_PROXY_ENTRIES = [
+  'localhost',
+  '127.0.0.1',
+  '::1',
+  '169.254.0.0/16', // Link-local
+  '10.0.0.0/8', // Private network
+  '172.16.0.0/12', // Private network
+  '192.168.0.0/16', // Private network
+] as const
+
+const PRIVATE_NO_PROXY_SUBNETS: ReadonlyMap<string, BlockList> = (() => {
+  const map = new Map<string, BlockList>()
+  for (const cidr of [
+    '169.254.0.0/16',
+    '10.0.0.0/8',
+    '172.16.0.0/12',
+    '192.168.0.0/16',
+  ]) {
+    const [net, prefix] = cidr.split('/')
+    const bl = new BlockList()
+    bl.addSubnet(net!, Number(prefix), 'ipv4')
+    map.set(cidr, bl)
+  }
+  return map
+})()
+
+/**
+ * Build the `NO_PROXY` list for sandboxed children, omitting any loopback or
+ * private-CIDR entry matched by `allowedDomains` so clients route explicitly
+ * allowed local/LAN targets through SRT's proxy instead of failing direct
+ * connects inside the isolated network namespace.
+ */
+function computeNoProxyAddresses(allowedDomains?: readonly string[]): string {
+  if (!allowedDomains || allowedDomains.length === 0) {
+    return DEFAULT_NO_PROXY_ENTRIES.join(',')
+  }
+  const allowedHosts = allowedDomains
+    .map(rule => parseNetworkPattern(rule)?.host)
+    .filter((h): h is string => h !== undefined)
+  if (allowedHosts.length === 0) {
+    return DEFAULT_NO_PROXY_ENTRIES.join(',')
+  }
+  const allowedHostSet = new Set(allowedHosts)
+  const allowedIpv4s = allowedHosts.filter(h => isIP(h) === 4)
+
+  return DEFAULT_NO_PROXY_ENTRIES.filter(entry => {
+    const bl = PRIVATE_NO_PROXY_SUBNETS.get(entry)
+    if (bl) {
+      return !allowedIpv4s.some(ip => bl.check(ip, 'ipv4'))
+    }
+    return !allowedHostSet.has(entry)
+  }).join(',')
+}
+
 export function generateProxyEnvVars(
   httpProxyPort?: number,
   socksProxyPort?: number,
@@ -318,6 +374,8 @@ export function generateProxyEnvVars(
     httpProxyExternal?: boolean
     /** socksProxyPort points at an external proxy, not the local mux. */
     socksProxyExternal?: boolean
+    /** Allowed domain/IP rules; matching loopback/private NO_PROXY entries are dropped. */
+    allowedDomains?: readonly string[]
   },
 ): string[] {
   // When a proxy requires auth, embed the credential in the URL so clients
@@ -356,20 +414,13 @@ export function generateProxyEnvVars(
   }
 
   // Always set NO_PROXY to exclude localhost and private networks from
-  // proxying. *.local is intentionally absent: under network restriction the
-  // child has no usable resolver/routes (bwrap --unshare-net on Linux,
-  // loopback-only under seatbelt), so a NO_PROXY match makes the client try
-  // direct getaddrinfo() and fail. Routing .local hostnames through the proxy
-  // lets the parent resolve them (e.g. Kubernetes *.svc.cluster.local).
-  const noProxyAddresses = [
-    'localhost',
-    '127.0.0.1',
-    '::1',
-    '169.254.0.0/16', // Link-local
-    '10.0.0.0/8', // Private network
-    '172.16.0.0/12', // Private network
-    '192.168.0.0/16', // Private network
-  ].join(',')
+  // proxying (unless explicitly allowed in allowedDomains). *.local is
+  // intentionally absent: under network restriction the child has no usable
+  // resolver/routes (bwrap --unshare-net on Linux, loopback-only under
+  // seatbelt), so a NO_PROXY match makes the client try direct getaddrinfo()
+  // and fail. Routing .local hostnames through the proxy lets the parent
+  // resolve them (e.g. Kubernetes *.svc.cluster.local).
+  const noProxyAddresses = computeNoProxyAddresses(opts?.allowedDomains)
   envVars.push(`NO_PROXY=${noProxyAddresses}`)
   envVars.push(`no_proxy=${noProxyAddresses}`)
 

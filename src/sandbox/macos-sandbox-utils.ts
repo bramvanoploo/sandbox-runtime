@@ -14,6 +14,10 @@ import {
   globToRegex,
   globBaseDir,
 } from './sandbox-utils.js'
+import type {
+  SandboxViolationCallback,
+  SandboxViolationKind,
+} from './sandbox-violation-store.js'
 
 import type {
   FsReadRestrictionConfig,
@@ -34,6 +38,8 @@ export interface MacOSSandboxParams {
   /** socksProxyPort points at an external proxy, not the local mux — the
    * auth token must not be embedded in SOCKS proxy env URLs. */
   socksProxyExternal?: boolean
+  /** Allowed domain/IP rules passed to proxy env var generation for NO_PROXY filtering. */
+  allowedDomains?: readonly string[]
   /** Path to the TLS-termination CA cert; injected as trust env vars. */
   caCertPath?: string
   allowUnixSockets?: string[]
@@ -54,6 +60,9 @@ export interface MacOSSandboxParams {
   maskedFileBinds?: Array<{ realPath: string; fakePath: string }>
   ignoreViolations?: IgnoreViolationsConfig | undefined
   allowPty?: boolean
+  allowAudioCapture?: boolean
+  allowVideoCapture?: boolean
+  allowGpu?: boolean
   allowBrowserProcess?: boolean
   allowProcessSignals?: boolean
   enableWeakerNetworkIsolation?: boolean
@@ -62,17 +71,6 @@ export interface MacOSSandboxParams {
   /** Optional per-session log suffix so multiple managers do not cross-talk. */
   sessionSuffix?: string
 }
-
-export interface SandboxViolationEvent {
-  line: string
-  command?: string
-  encodedCommand?: string
-  timestamp: Date
-}
-
-export type SandboxViolationCallback = (
-  violation: SandboxViolationEvent,
-) => void
 
 const defaultSessionSuffix = `_${randomBytes(6).toString('hex')}_SBX`
 const SESSION_SUFFIX_RE = /^[A-Za-z0-9_-]+$/
@@ -531,6 +529,9 @@ function generateSandboxProfile({
   allowLocalBinding,
   allowMachLookup,
   allowPty,
+  allowAudioCapture = false,
+  allowVideoCapture = false,
+  allowGpu = false,
   allowBrowserProcess = false,
   allowProcessSignals = false,
   enableWeakerNetworkIsolation = false,
@@ -548,6 +549,9 @@ function generateSandboxProfile({
   allowLocalBinding?: boolean
   allowMachLookup?: string[]
   allowPty?: boolean
+  allowAudioCapture?: boolean
+  allowVideoCapture?: boolean
+  allowGpu?: boolean
   allowBrowserProcess?: boolean
   allowProcessSignals?: boolean
   enableWeakerNetworkIsolation?: boolean
@@ -840,6 +844,29 @@ function generateSandboxProfile({
     profile.push(')')
   }
 
+  if (allowAudioCapture) {
+    profile.push('')
+    profile.push('; Audio capture (microphone)')
+    profile.push('(allow device-microphone)')
+  }
+
+  if (allowVideoCapture) {
+    profile.push('')
+    profile.push('; Video capture (camera)')
+    profile.push('(allow device-camera)')
+  }
+
+  if (allowGpu) {
+    profile.push('')
+    profile.push('; Hardware GPU / Metal acceleration')
+    profile.push('(allow iokit-open')
+    profile.push('  (iokit-user-client-class "IOAccelerator")')
+    profile.push('  (iokit-user-client-class "AGXDeviceUserClient")')
+    profile.push('  (iokit-registry-entry-class "AGXAccelerator")')
+    profile.push('  (iokit-registry-entry-class "IOGraphicsAccelerator2")')
+    profile.push(')')
+  }
+
   // Browser process support (Chrome/Chromium)
   //
   // Chromium-based browsers need significantly broader OS permissions than
@@ -926,6 +953,7 @@ export function wrapCommandWithSandboxMacOS(
     proxyAuthToken,
     httpProxyExternal,
     socksProxyExternal,
+    allowedDomains,
     caCertPath,
     allowUnixSockets,
     allowAllUnixSockets,
@@ -937,6 +965,9 @@ export function wrapCommandWithSandboxMacOS(
     setEnvVars,
     maskedFileBinds,
     allowPty,
+    allowAudioCapture = false,
+    allowVideoCapture = false,
+    allowGpu = false,
     allowBrowserProcess = false,
     allowProcessSignals = false,
     enableWeakerNetworkIsolation = false,
@@ -995,6 +1026,9 @@ export function wrapCommandWithSandboxMacOS(
     allowLocalBinding,
     allowMachLookup,
     allowPty,
+    allowAudioCapture,
+    allowVideoCapture,
+    allowGpu,
     allowBrowserProcess,
     allowProcessSignals,
     enableWeakerNetworkIsolation,
@@ -1009,7 +1043,7 @@ export function wrapCommandWithSandboxMacOS(
     caCertPath,
     proxyAuthToken,
     writeConfig === undefined,
-    { httpProxyExternal, socksProxyExternal },
+    { httpProxyExternal, socksProxyExternal, allowedDomains },
   )
 
   // Seatbelt's (remote ip "localhost:*") filter — used for the
@@ -1081,6 +1115,37 @@ export function wrapCommandWithSandboxMacOS(
   )
 
   return wrappedCommand
+}
+
+/**
+ * Infer a structured `SandboxViolationKind` from a macOS Seatbelt log detail
+ * line (e.g. `bash(123) deny(1) network-outbound ...` -> `'network'`).
+ * Returns `undefined` for non-filesystem/network operations (`mach-lookup`,
+ * `iokit-open`, etc.) so callers do not mislabel them.
+ */
+export function classifyMacOSViolationKind(
+  violationDetails: string,
+): SandboxViolationKind | undefined {
+  const m = /\bdeny(?:\(\d+\))?\s+([a-z0-9*-]+)/i.exec(violationDetails)
+  if (!m) return undefined
+  const op = m[1]!.toLowerCase()
+  if (op.startsWith('file-')) return 'filesystem'
+  if (op.startsWith('network-') || op === 'system-socket') return 'network'
+  return undefined
+}
+
+/**
+ * Extract the denied filesystem path from a macOS Seatbelt `file-*` log line,
+ * stripping any inline `CMD64_...` log-tag suffix.
+ */
+export function extractMacOSViolationPath(
+  violationDetails: string,
+): string | undefined {
+  const m = /\bdeny(?:\(\d+\))?\s+file-[a-z0-9*-]+\s+(\/[^\r\n]*)/i.exec(
+    violationDetails,
+  )
+  if (!m?.[1]) return undefined
+  return m[1].replace(/\s+CMD64_\S+$/, '').trim() || undefined
 }
 
 /**
@@ -1162,11 +1227,18 @@ export function startMacOSSandboxLogMonitor(
       }
     }
 
+    const kind = classifyMacOSViolationKind(violationDetails)
+    const violationPath =
+      kind === 'filesystem'
+        ? extractMacOSViolationPath(violationDetails)
+        : undefined
     callback({
       line: violationDetails,
       command,
       encodedCommand,
       timestamp: new Date(),
+      ...(kind ? { kind } : {}),
+      ...(violationPath ? { path: violationPath } : {}),
     })
   }
 

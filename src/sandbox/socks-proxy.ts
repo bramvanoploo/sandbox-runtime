@@ -44,6 +44,12 @@ export interface SocksProxyServerOptions {
    * validate resolved IPs against deniedDomains and prevent DNS rebinding).
    */
   lookup?: LookupFunction
+
+  /**
+   * Port-aware variant of `lookup`, allowing port-scoped `deniedDomains`
+   * rules (e.g. `127.0.0.1:8080`) to be enforced on resolved IPs.
+   */
+  lookupForPort?: (port: number) => LookupFunction
 }
 
 export interface SocksProxyWrapper {
@@ -187,9 +193,10 @@ export function createSocksProxyServer(
       isHttps: true,
     })
 
+    const dialLookup = options.lookupForPort?.(port) ?? options.lookup
     const open = parentUrl
       ? connectViaParentProxy(parentUrl, host, port, dialAc.signal)
-      : dialDirect(host, port, undefined, dialAc.signal, options.lookup)
+      : dialDirect(host, port, undefined, dialAc.signal, dialLookup)
 
     open
       .then(upstream => {

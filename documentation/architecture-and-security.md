@@ -6,7 +6,7 @@ Effective sandboxing requires both filesystem and network isolation: without fil
 
 ### Network Isolation
 
-Host-side HTTP and SOCKS5 proxies enforce `allowedDomains` and `deniedDomains` (both hostname patterns and resolved IPs), plus the optional `allowedPorts`/`deniedPorts` destination-port gate (a hard port cap that can only subtract access):
+Host-side HTTP and SOCKS5 proxies enforce `allowedDomains` and `deniedDomains` (exact domains, wildcards, IPv4/IPv6 literals, and `host:port` rules, with canonicalization for `inet_aton` shorthands and IPv4-mapped IPv6), perform port-aware DNS-rebinding/SSRF checks at dial time (rejecting resolved IPs matching `deniedDomains` with `EACCES` and recording a `dns-rebinding` violation), and enforce the optional `allowedPorts`/`deniedPorts` destination-port gate (a hard port cap that can only subtract access). Explicitly allowed loopback or private/link-local targets are stripped from `NO_PROXY`/`no_proxy` inside the sandbox so HTTP clients route them through the proxy:
 
 - **macOS:** Seatbelt profiles allow outbound localhost communication only to the proxy ports and block all other network access.
 - **Linux:** The bubblewrap container has its network and IPC namespaces removed (`--unshare-net`, `--unshare-ipc`). Traffic is bridged via `socat` over bind-mounted Unix domain sockets (in a `0700` bridge directory) to the host proxies.
@@ -16,11 +16,11 @@ HTTP denials carry an `X-Proxy-Error` header — `blocked-by-allowlist` for doma
 ### Filesystem Isolation
 
 - **macOS:** `sandbox-exec` with dynamically generated Seatbelt profiles.
-- **Linux:** `bubblewrap` bind mounts marking paths read-only or read-write.
+- **Linux:** `bubblewrap` bind mounts marking paths read-only or read-write, with a minimal `--dev /dev` mount plus explicit `--dev-bind` entries for `filesystem.allowDevices`.
 
 ## Unix Socket Restrictions (Linux)
 
-On Linux (`x64` and `arm64`), a pre-built static `apply-seccomp` binary blocks `socket(AF_UNIX, ...)`, `socketpair(AF_UNIX, SOCK_DGRAM|SOCK_RAW, ...)`, and `io_uring_setup` / `io_uring_enter` / `io_uring_register` syscalls with `EPERM`:
+On Linux (`x64` and `arm64`), a pre-built static `apply-seccomp` binary blocks `socket(AF_UNIX, ...)`, `socketpair(AF_UNIX, SOCK_DGRAM|SOCK_RAW, ...)`, `socket(AF_VSOCK, ...)`, and `io_uring_setup` / `io_uring_enter` / `io_uring_register` syscalls with `EPERM`:
 
 1. Outer `bwrap` sets up filesystem, network, IPC, and PID namespaces.
 2. `socat` network bridges start inside the sandbox.
@@ -36,7 +36,7 @@ Denied operations return `EPERM` at the OS level.
   ```bash
   log stream --predicate 'process == "sandbox-exec"' --style syslog
   ```
-- **Linux:** `SandboxViolationStore` also receives real-time seccomp `EPERM` events over a Unix observe socket when seccomp filtering is active. For filesystem denials, use `strace`:
+- **Linux:** `apply-seccomp`'s `USER_NOTIF` observer reports write-intent filesystem syscalls over a Unix observe socket and classifies them against `allowWrite`/`denyWrite`/`ignoreViolations` to emit `kind: 'filesystem'` violations in `SandboxViolationStore` (`allowDevices` paths are included in allowed write paths so `O_RDWR` opens on allowed `/dev` nodes do not emit false positives). Because `USER_NOTIF` runs inside `apply-seccomp`, Linux filesystem violation monitoring is inactive whenever `allowAllUnixSockets: true` (including when elevated by Linux `display`, PipeWire/PulseAudio, or `desktopPortals` capabilities), while network proxy violations (`malformed`, `port`, `denied`, `allowlist`, `dns-rebinding`) remain active on both platforms. For manual syscall debugging, use `strace`:
   ```bash
   strace -f srt <your-command> 2>&1 | grep EPERM
   ```
@@ -48,3 +48,4 @@ Denied operations return `EPERM` at the OS level.
 - **Broad write paths:** Allowing writes to `$PATH` directories, system configs, or shell profiles (`.bashrc`, `.zshrc`) can enable code execution outside the sandbox.
 - **Linux proxy env vars:** Proxy routing on Linux relies on `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`. Programs that ignore these variables cannot reach the network (`--unshare-net` still blocks direct connections).
 - **Weakening flags:** `enableWeakerNestedSandbox`, `enableWeakerNetworkIsolation`, `allowAppleEvents`, `allowProcessSignals`, and `allowBrowserProcess` widen the attack surface — see [Configuration](./configuration.md#other-options) for details and only load them from trusted user config.
+- **Capability toggles:** `capabilities.display`, `capabilities.audioPlayback`/`audioCapture`, and `capabilities.desktopPortals` lift the process-wide seccomp `AF_UNIX` block on Linux (they set `allowAllUnixSockets`) so the sandbox can reach the Wayland/X11, audio, and D-Bus sockets they need. Treat them like weakening flags: only enable what a trusted command requires. The [sensitive-socket guardrail](./configuration.md#capabilities) denies the highest-risk host sockets in that mode (note that because it operates via `filesystem.denyRead`, it does not apply when `filesystem.disabled: true`). The guardrail is a denylist of known high-risk sockets, matched through symlinks so allowing an aliased path exempts its alias; a sensitive socket not on the list stays reachable under an allowed directory.

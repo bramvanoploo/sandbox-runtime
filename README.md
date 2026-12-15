@@ -1,22 +1,24 @@
 # sandbox-runtime (`srt`)
 
-Lightweight OS-level sandboxing for enforcing filesystem and network restrictions on arbitrary processes, CLI commands, AI agents, and local MCP servers — without requiring a container.
+Lightweight OS-level sandboxing for enforcing filesystem, device, IPC, credential, and network restrictions on arbitrary processes — CLI/TUI/GUI applications, AI agents, and local MCP servers — without requiring a container.
 
 - **macOS:** `sandbox-exec` with dynamically generated Seatbelt profiles
-- **Linux:** `bubblewrap` (`bwrap`) with network namespace isolation and `seccomp` BPF Unix socket filtering
+- **Linux & WSL2 / WSLg:** `bubblewrap` (`bwrap`) with network namespace isolation, `seccomp` BPF Unix socket filtering, and WSLg socket/GPU support (WSL1 and native Windows are unsupported)
 
 ## Key Capabilities
 
-- **Filesystem restrictions:** control which paths processes can read and write
-- **Network restrictions:** allowlist/denylist domains and destination ports via local HTTP and SOCKS5 proxies, with optional `filterRequest` inspection, `tlsTerminate`, and `parentProxy` chaining
+- **Filesystem & device restrictions:** control which paths processes can read and write, plus explicit `/dev/...` device access (`filesystem.allowDevices` on Linux)
+- **Network restrictions:** allowlist/denylist domains, IPv4/IPv6 literals, `host:port` rules, and global destination-port caps via local HTTP and SOCKS5 proxies, with optional `filterRequest` inspection, `tlsTerminate`, and `parentProxy` chaining
+- **Hardware & desktop capabilities:** platform-agnostic `capabilities` toggles (`display`, `gpu`, `audioPlayback`, `audioCapture`, `videoCapture`, `desktopPortals`, `clipboard`, `pty`) resolved into OS-specific socket, device, and Mach IPC rules
 - **Credential protection:** deny or mask declared secret files and env vars with proxy-side sentinel substitution
-- **Unix socket restrictions:** block or selectively allow local IPC sockets
-- **Violation monitoring:** real-time blocked-access alerts on macOS and Linux (`SandboxViolationStore`)
+- **Unix socket restrictions:** block `AF_UNIX` / `AF_VSOCK` / `io_uring_*` via Linux `seccomp` (or Seatbelt on macOS) or selectively allow IPC sockets with the Linux sensitive-socket guardrail
+- **Violation monitoring & sidecar protocol:** real-time blocked-access alerts on macOS and Linux (`SandboxViolationStore`, including live `.onViolation()` streaming) plus CLI sidecar integration (`--control-fd`, `--events-fd`, `--check-env`)
 
 ## Prerequisites
 
+- **Runtime:** Node.js `>=26.13.0`
 - **macOS:** No additional dependencies.
-- **Linux:** `bubblewrap` and `socat` on your `PATH` (e.g. `apt-get install bubblewrap socat`, `dnf install bubblewrap socat`, or `pacman -S bubblewrap socat`).
+- **Linux & WSL2 / WSLg:** `bubblewrap` and `socat` on your `PATH` (e.g. `apt-get install bubblewrap socat`, `dnf install bubblewrap socat`, or `pacman -S bubblewrap socat`). WSL1 is unsupported.
   - *Ubuntu 24.04+:* if unprivileged user namespaces are restricted by AppArmor, run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` or add an AppArmor profile granting `userns`.
 
 ## Installation
@@ -77,10 +79,11 @@ For multi-session processes on macOS/Linux, use `createSandboxManager()` to isol
 
 ## Documentation
 
-- [Configuration](./documentation/configuration.md) — `~/.srt-settings.json`, network/filesystem rules, TLS termination, platform options, and recipes
-- [Usage & API](./documentation/usage.md) — CLI flags, library API, independent sessions, MCP server sandboxing, and troubleshooting tips
+- [Configuration](./documentation/configuration.md) — `~/.srt-settings.json`, `host:port` & filesystem rules, `capabilities`, credentials, TLS termination, platform options, and recipes
+- [Usage & API](./documentation/usage.md) — CLI flags, sidecar (`--events-fd` / `--control-fd` / `--check-env`), library API, independent sessions, MCP server sandboxing, and troubleshooting tips
 - [Architecture & Security](./documentation/architecture-and-security.md) — OS isolation model, Linux seccomp filtering, violation monitoring, and security limitations
 - [Development](./documentation/development.md) — local build, tests, linting, seccomp binaries, and source layout
+- [Codebase Specification](./specs/sandbox-runtime-spec.md) — complete technical specification across config validation, network/filesystem/capability enforcement, sidecar protocol, and test coverage
 
 ## Credits & Acknowledgements
 

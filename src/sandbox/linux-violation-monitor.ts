@@ -8,7 +8,7 @@ import { logForDebugging } from '../utils/debug.js'
 import type {
   SandboxViolationCallback,
   SandboxViolationEvent,
-} from './macos-sandbox-utils.js'
+} from './sandbox-violation-store.js'
 import type { IgnoreViolationsConfig } from './sandbox-config.js'
 import {
   decodeSandboxedCommand,
@@ -217,6 +217,8 @@ export function startLinuxSandboxViolationMonitor(
       command,
       encodedCommand,
       timestamp: new Date(),
+      kind: 'filesystem',
+      path: safePath,
     }
     callback(violation)
   }

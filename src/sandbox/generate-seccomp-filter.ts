@@ -127,14 +127,31 @@ function getLocalSeccompPaths(filename: string): string[] {
   const arch = getVendorArchitecture()
   if (!arch) return []
 
-  const baseDir = dirname(fileURLToPath(import.meta.url))
   const relativePath = join('vendor', 'seccomp', arch, filename)
+  const candidates: string[] = []
 
-  return [
-    join(baseDir, relativePath), // bundled: same directory as bundle (e.g., when bundled into claude-cli)
-    join(baseDir, '..', '..', relativePath), // package root: vendor/seccomp/...
-    join(baseDir, '..', relativePath), // dist: dist/vendor/seccomp/...
-  ]
+  try {
+    const baseDir = dirname(fileURLToPath(import.meta.url))
+    candidates.push(
+      join(baseDir, relativePath), // bundled: same directory as bundle (e.g., when bundled into claude-cli)
+      join(baseDir, '..', '..', relativePath), // package root: vendor/seccomp/...
+      join(baseDir, '..', relativePath), // dist: dist/vendor/seccomp/...
+    )
+  } catch {
+    // Non-file:// or virtual bundler import.meta.url — fall back to execPath
+  }
+
+  try {
+    const execDir = dirname(process.execPath)
+    candidates.push(
+      join(execDir, relativePath), // compiled sidecar with sibling vendor/seccomp/<arch>/
+      join(execDir, filename), // compiled sidecar with sibling apply-seccomp
+    )
+  } catch {
+    // Ignore if process.execPath is unavailable
+  }
+
+  return [...new Set(candidates)]
 }
 
 /**
@@ -149,7 +166,12 @@ function getLocalSeccompPaths(filename: string): string[] {
  * 1. vendor/seccomp/{arch}/apply-seccomp (bundled - when bundled into consuming packages)
  * 2. ../../vendor/seccomp/{arch}/apply-seccomp (package root - standard npm installs)
  * 3. ../vendor/seccomp/{arch}/apply-seccomp (dist/vendor - for bundlers)
- * 4. Global npm install (if seccompBinaryPath not provided) - for native builds
+ * 4. <dirname(process.execPath)>/vendor/seccomp/{arch}/apply-seccomp (compiled sidecar with sibling vendor/seccomp/)
+ * 5. <dirname(process.execPath)>/apply-seccomp (compiled sidecar with sibling apply-seccomp)
+ * 6. Global npm install (if seccompBinaryPath not provided) - for native builds
+ *
+ * If none resolve, `checkLinuxDependencies` reports "seccomp not available -
+ * unix socket access not restricted" so the degradation stays visible.
  *
  * @param seccompBinaryPath - Optional explicit path to the apply-seccomp binary. If provided
  *   and exists, it will be used. If not provided, falls back to searching local paths and

@@ -5,60 +5,87 @@
 
 import type { FilterRequestCallback } from './request-filter.js'
 
-import { isAbsolute } from 'node:path'
+import { isAbsolute, normalize } from 'node:path'
 import { z } from 'zod/v3'
-import { isInjectHostCoveredByAllowedDomains } from './domain-pattern.js'
+import {
+  isInjectHostCoveredByAllowedDomains,
+  parseNetworkPattern,
+} from './domain-pattern.js'
 
 /**
- * Schema for domain patterns (e.g., "example.com", "*.npmjs.org")
- * Validates that domain patterns are safe and don't include overly broad wildcards
+ * Schema for host-only domain/IP patterns (e.g., "example.com", "*.npmjs.org",
+ * "127.0.0.1", "::1") — rejects `:port` suffixes and bare `*`.
+ * Used for `mitmProxy.domains`, `credentials.*.injectHosts`, and
+ * `tlsTerminate.excludeDomains`.
  */
 const domainPatternSchema = z.string().refine(
   val => {
-    // Reject protocols, paths, ports, whitespace, etc.
-    if (
-      val.includes('://') ||
-      val.includes('/') ||
-      val.includes(':') ||
-      /\s/.test(val)
-    ) {
-      return false
-    }
-
-    // Allow localhost
-    if (val === 'localhost') return true
-
-    // Strip optional leading wildcard `*.`, then reject any remaining `*`.
-    let domain = val
-    if (val.startsWith('*.')) {
-      domain = val.slice(2)
-    }
-    if (domain.includes('*')) {
-      return false
-    }
-
-    // Require at least two dot-separated non-empty DNS/hostname labels.
-    if (
-      !domain.includes('.') ||
-      domain.startsWith('.') ||
-      domain.endsWith('.')
-    ) {
-      return false
-    }
-    const parts = domain.split('.')
-    const labelRe = /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/
-    return parts.length >= 2 && parts.every(p => labelRe.test(p))
+    const parsed = parseNetworkPattern(val)
+    return parsed !== null && parsed.port === undefined && parsed.host !== '*'
   },
   {
     message:
-      'Invalid domain pattern. Must be a valid domain (e.g., "example.com") or wildcard (e.g., "*.example.com"). Overly broad patterns like "*.com" or "*" are not allowed for security reasons.',
+      'Invalid host pattern. Must be a valid domain (e.g., "example.com"), wildcard (e.g., "*.example.com"), or IP address (e.g., "127.0.0.1", "::1"). Overly broad patterns like "*.com" or "*" and ":port" suffixes are not allowed here.',
   },
 )
+
+const NETWORK_RULE_MESSAGE =
+  'Invalid network rule. Must be a valid domain ("example.com"), wildcard ("*.example.com"), "localhost", IPv4 ("127.0.0.1"), IPv6 ("::1", "[::1]"), or any of those with ":port" (e.g., "api.openai.com:443", "127.0.0.1:11434", "[::1]:8080"). Overly broad patterns like "*.com" or "*" are not allowed.'
+
+/**
+ * Schema for `network.allowedDomains` rules (supports `:port`; disallows `*` / `*:port`).
+ */
+const networkAllowedRuleSchema = z.string().refine(
+  val => {
+    const parsed = parseNetworkPattern(val)
+    return parsed !== null && parsed.host !== '*'
+  },
+  { message: NETWORK_RULE_MESSAGE },
+)
+
+/**
+ * Schema for `network.deniedDomains` rules (supports `:port` and `*` / `*:port`).
+ */
+const networkDeniedRuleSchema = z
+  .string()
+  .refine(val => parseNetworkPattern(val) !== null, {
+    message:
+      'Invalid denied network rule. Must be a valid domain, wildcard ("*.example.com"), "localhost", IPv4, IPv6, "*", or any of those with ":port" (e.g., "127.0.0.1:8080", "*:25").',
+  })
 
 /**
  * Schema for filesystem paths
  */
 const filesystemPathSchema = z.string().min(1, 'Path cannot be empty')
+
+/**
+ * Schema for explicit Linux `/dev/...` device paths or single-level globs.
+ * Trusts explicit device choices (e.g., `/dev/dri`, `/dev/video*`) while
+ * rejecting broad `/dev` or `/dev/*` catch-alls and traversal segments.
+ */
+const devicePathSchema = z
+  .string()
+  .min(1, 'Device path cannot be empty')
+  .refine(
+    val => {
+      // eslint-disable-next-line no-control-regex
+      if (/[\x00-\x1f\x7f]/.test(val) || /\s/.test(val)) return false
+      if (!val.startsWith('/dev/')) return false
+      if (val.split('/').includes('..')) return false
+      // Normalize before comparing: `/dev//*` and `/dev/./*` collapse to the
+      // `/dev/*` catch-all, and glob expansion runs on the normalized path.
+      const subpath = normalize(val).slice(5).replace(/\/+$/, '')
+      if (!subpath || subpath.includes('**')) return false
+      if (/^[?*]+$/.test(subpath)) return false
+      const segments = subpath.split('/')
+      if (segments.filter(s => /[*?[\]]/.test(s)).length > 1) return false
+      return true
+    },
+    {
+      message:
+        'Invalid device path. Must start with "/dev/", name a specific device or a single-level glob (e.g., "/dev/dri", "/dev/video*"), and cannot be "/dev/*", "/dev/**", a nested/multi-level glob, or contain "..".',
+    },
+  )
 
 /**
  * Schema for an absolute path to an external binary.
@@ -554,14 +581,14 @@ export const CredentialsConfigSchema = z
 export const NetworkConfigSchema = z
   .object({
     allowedDomains: z
-      .array(domainPatternSchema)
+      .array(networkAllowedRuleSchema)
       .describe(
-        'List of allowed domains (e.g., ["github.com", "*.npmjs.org"])',
+        'List of allowed hosts/rules (e.g., ["github.com", "*.npmjs.org", "api.openai.com:443", "127.0.0.1:11434", "[::1]:8080"])',
       ),
     deniedDomains: z
-      .array(z.union([z.literal('*'), domainPatternSchema]))
+      .array(networkDeniedRuleSchema)
       .describe(
-        'List of denied domains. Unlike allowedDomains, a bare "*" is accepted here (deny-all).',
+        'List of denied hosts/rules (domains, wildcards, IPs, or host:port). Unlike allowedDomains, "*" and "*:port" are accepted here.',
       ),
     allowedPorts: z
       .array(z.number().int().min(1).max(65535))
@@ -763,6 +790,66 @@ export const FilesystemConfigSchema = z
     denyWrite: z
       .array(filesystemPathSchema)
       .describe('Paths denied for writing (takes precedence over allowWrite)'),
+    allowDevices: z
+      .array(devicePathSchema)
+      .optional()
+      .describe(
+        'Linux only: Explicit /dev device paths or globs to expose via bwrap --dev-bind ' +
+          '(e.g., ["/dev/dri", "/dev/video*"]). Ignored on macOS.',
+      ),
+  })
+  .strict()
+
+/**
+ * Platform-agnostic capability flags resolved into concrete OS sandbox rules.
+ * All capabilities default to false (default-deny).
+ */
+export const CapabilitiesConfigSchema = z
+  .object({
+    display: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow GUI display output (Wayland/X11 + GPU on Linux; WindowServer on macOS).',
+      ),
+    gpu: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow hardware GPU access without full display (/dev/dri, /dev/kfd, /dev/nvidia* on Linux; Metal/IOKit on macOS).',
+      ),
+    audioPlayback: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow audio playback (PipeWire/PulseAudio on Linux; CoreAudio on macOS).',
+      ),
+    audioCapture: z
+      .boolean()
+      .optional()
+      .describe('Allow microphone / audio recording.'),
+    videoCapture: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow webcam / video capture (/dev/video* on Linux; device-camera on macOS).',
+      ),
+    desktopPortals: z
+      .boolean()
+      .optional()
+      .describe('Allow desktop portal / session D-Bus IPC (Linux).'),
+    clipboard: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow clipboard access (implied by display on Linux; pasteboard on macOS).',
+      ),
+    pty: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow interactive pseudo-terminal (PTY) operations (TUI & CLI apps).',
+      ),
   })
   .strict()
 
@@ -862,6 +949,9 @@ export const SandboxRuntimeConfigSchema = z
           'that spawn a Chrome/Chromium subprocess. Without this, Chrome will crash on startup ' +
           'due to denied Mach service lookups and bootstrap registrations.',
       ),
+    capabilities: CapabilitiesConfigSchema.optional().describe(
+      'Platform-agnostic capability toggles resolved into OS-specific filesystem, device, socket, and Mach IPC rules.',
+    ),
     seccomp: SeccompConfigSchema.optional().describe(
       'Custom seccomp binary paths (Linux only).',
     ),
@@ -1084,4 +1174,5 @@ export type IgnoreViolationsConfig = z.infer<
   typeof IgnoreViolationsConfigSchema
 >
 export type SeccompConfig = z.infer<typeof SeccompConfigSchema>
+export type CapabilitiesConfig = z.infer<typeof CapabilitiesConfigSchema>
 export type SandboxRuntimeConfig = z.infer<typeof SandboxRuntimeConfigSchema>

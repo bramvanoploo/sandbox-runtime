@@ -40,15 +40,18 @@ Unknown keys in any configuration block are rejected (`.strict()` validation) so
 
 Network access uses an **allow-only** model — all outbound connections are denied by default.
 
-- `network.allowedDomains` — Allowed domain patterns (supports wildcards like `*.example.com`). Empty array = no network access.
-- `network.deniedDomains` — Denied domain patterns (checked first; overrides `allowedDomains`).
+- `network.allowedDomains` — Allowed host/domain rules. Supports exact domains (`"github.com"`), subdomain wildcards (`"*.github.com"`), `"localhost"`, IPv4 (`"127.0.0.1"`), IPv6 (`"::1"`, `"[::1]"`), and paired `host:port` rules (`"api.openai.com:443"`, `"*.anthropic.com:443"`, `"127.0.0.1:11434"`, `"[::1]:8080"`). Empty array = no network access. Explicitly allowed loopback or private/link-local targets are automatically stripped from the sandbox's `NO_PROXY`/`no_proxy` environment variables so HTTP clients route them through the proxy.
+- `network.deniedDomains` — Denied host/domain rules (checked first; overrides `allowedDomains`). Supports the same syntax plus `"*"` and `"*:port"`.
 - `network.allowedPorts` — Destination ports allowed for outbound connections (integers 1–65535). If unset, all ports are allowed; an empty array blocks all ports. Checked before the domain rules: a connection to a port outside the list is denied even for `allowedDomains` hosts. The gate only runs when network filtering is active — without `allowedDomains`, network access is unrestricted and port lists are never consulted. Port rules are session-level: they come from the settings file or `initialize()`/`updateConfig()` — per-call network overrides in library code do not apply port rules.
 - `network.deniedPorts` — Destination ports to block (e.g. `[25]` to stop SMTP egress). Only applies when `allowedPorts` is unset; ignored when `allowedPorts` is set (every non-listed port is already denied then). Empty array = deny no ports. Port rules only restrict — they never allow a host that `allowedDomains` would block.
 
 > **External proxies:** pointing `httpProxyPort`/`socksProxyPort` at external proxies skips SRT's own filtering — the external proxy must enforce domain and port policy itself. When both legs are external, nothing is filtered locally.
 - `network.allowLocalBinding` — Allow binding to local ports (boolean, default `false`).
+- `network.allowMachLookup` — *(macOS)* Additional XPC/Mach service names to allow looking up. Supports an optional single trailing `"*"` wildcard (e.g. `"com.example.*"`).
 - `network.allowUnauthenticatedSocksProxy` — Disable SOCKS5 auth (boolean, default `false`). Needed for Git-over-SSH with macOS `nc`. Domain filtering still applies, though any local process that discovers the port can use the proxy while the sandbox is running.
 - `network.strictAllowlist` — Deny hosts not in `allowedDomains` without consulting `SandboxAskCallback` (boolean, default `false`).
+- `network.mitmProxy` — Optional upstream MITM proxy configuration (`{ socketPath, domains }`), mutually exclusive with `network.tlsTerminate`. Routes matching domains over a Unix socket while SRT enforces allow/deny domain and port filtering.
+- `network.httpProxyPort` / `network.socksProxyPort` — External proxy ports to use instead of starting local HTTP/SOCKS5 proxies.
 - `network.parentProxy` — Upstream HTTP proxy (`{ http?, https?, noProxy? }`) used when SRT runs behind a corporate proxy. Falls back to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` env vars when unset.
 - `network.filterRequest` — *(Library API only)* Per-request async callback `(req: Request) => Promise<RequestDecision>` for plain HTTP and terminated HTTPS. Throwing/rejecting denies with `403`.
 
@@ -81,7 +84,7 @@ Unix sockets are **blocked by default** on macOS and Linux:
 | Setting | macOS | Linux |
 | --- | --- | --- |
 | `allowUnixSockets: string[]` | Allowlist of socket paths (e.g. `["/var/run/docker.sock"]`) | _Ignored_ (seccomp cannot filter by path) |
-| `allowAllUnixSockets: boolean` | Allow all sockets | Disable seccomp socket blocking |
+| `allowAllUnixSockets: boolean` | Allow all sockets | Disable seccomp socket blocking (also unblocks `AF_VSOCK`) |
 
 On Linux, blocking uses seccomp filters (`x64`/`arm64` only). If seccomp is unavailable, sockets are unrestricted and a warning is logged.
 
@@ -95,26 +98,58 @@ Read and write rules use intentionally opposite precedence:
 Paths can be absolute, relative to the current working directory, or use `~` for the home directory.
 
 - **macOS:** Supports `.gitignore`-style globs (`*`, `**`, `?`, `[abc]`), e.g. `"allowWrite": ["src/**/*.ts"]`.
-- **Linux:** **Does not support glob matching** — use literal paths only (e.g. `"src/"`, `"/home/user/.ssh"`).
-- `filesystem.disabled` — Disable all filesystem policy enforcement (`denyRead`/`allowRead`/`allowWrite`/`denyWrite` are ignored). Network and credential-env restrictions still apply.
+- **Linux:** Read rules (`denyRead`, `allowRead`) expand globs to matching host paths at wrap time; trailing `/**` works as a directory subpath across read/write rules, while other glob patterns in `allowWrite` and `denyWrite` are skipped (and reported by `getLinuxGlobPatternWarnings()`).
+- `filesystem.disabled` — Disable all filesystem policy enforcement (`denyRead`/`allowRead`/`allowWrite`/`denyWrite` are ignored). Network and credential-env restrictions still apply. `allowDevices` still applies on Linux.
+- `filesystem.allowDevices` — *(Linux only; ignored on macOS)* Explicit `/dev/...` device paths or single-level globs (e.g. `["/dev/dri", "/dev/video*"]`) to expose via `bwrap --dev-bind`. Rejects `/dev`, `/dev/*`, `/dev/**`, nested or multi-level globs (e.g. `/dev/*/*`, `/dev/dri/**`), and `..` traversal; missing devices or unmatched globs are skipped cleanly.
+
+## Capabilities
+
+The optional `capabilities` block provides platform-agnostic hardware, display, audio, and terminal toggles (all default to `false`):
+
+```json
+{
+  "capabilities": {
+    "display": true,
+    "gpu": false,
+    "audioPlayback": true,
+    "audioCapture": false,
+    "videoCapture": false,
+    "desktopPortals": false,
+    "clipboard": false,
+    "pty": true
+  }
+}
+```
+
+- `display` — GUI display output: on Linux/WSL2, detects Wayland/X11/XWayland sockets (including `/mnt/wslg`), `$XAUTHORITY` (read-only), and GPU nodes (`/dev/dri`, `/dev/kfd`, `/dev/dxg`, `/dev/nvidia*`); on macOS, grants WindowServer/rendering Mach lookups and GPU IOKit access (clipboard remains gated separately by `clipboard`).
+- `gpu` — Hardware GPU acceleration without full display access.
+- `audioPlayback` / `audioCapture` — Audio output and microphone input. On macOS, `audioCapture` is gated independently via `(allow device-microphone)`. On Linux, PipeWire and PulseAudio share a single Unix socket for playback and capture, so enabling `audioPlayback` without `audioCapture` emits a `linux-audio-capture-not-separable` warning.
+- `videoCapture` — Webcam / camera access (`/dev/video*` on Linux; `(allow device-camera)` on macOS).
+- `desktopPortals` — *(Linux)* Session D-Bus socket access for desktop portals (emits a `linux-dbus-broad-ipc` warning, or `missing-dbus-session` when no session bus socket exists).
+- `clipboard` — Clipboard access (implied by `display` on Linux; `com.apple.pasteboard.1` on macOS).
+- `pty` — Interactive pseudo-terminal (PTY) operations for TUI and CLI apps.
+
+> **Linux sensitive-socket guardrail:** Whenever the seccomp `AF_UNIX` block is lifted on Linux — by a desktop capability (`display`, audio, or `desktopPortals`) or by you setting `network.allowAllUnixSockets` directly — `resolveCapabilities()` automatically adds sensitive host sockets (`/var/run/docker.sock`, `/run/docker.sock`, `/run/dbus/system_bus_socket`, `$SSH_AUTH_SOCK`, plus `/run/WSL` and `$WSL_INTEROP` on WSL2) to `filesystem.denyRead` unless you explicitly allow them. When elevated by a capability, it masks `$XDG_RUNTIME_DIR` on `tmpfs` (exposing only active capability sockets and your allowed paths), masks `/tmp/.X11-unix` when `display` is off, and falls back to per-path denies (`$XDG_RUNTIME_DIR/systemd`, `bus` when `desktopPortals` is off, `keyring`, `gnupg`, `podman/podman.sock`) on direct `allowAllUnixSockets` or when `$XDG_RUNTIME_DIR` is explicitly allowed. Because this guardrail operates through `filesystem.denyRead`, it does not apply when `filesystem.disabled: true`.
 
 ## Credentials
 
 Declare sensitive files and environment variables under `credentials` (`files` and `envVars`):
 
 - `mode: "deny"` — Block reads (`files`) or unset the variable (`envVars`) inside the sandbox.
-- `mode: "mask"` — Replace the secret inside the sandbox with a per-session sentinel; the host proxy substitutes the real secret on outbound HTTP/terminated-HTTPS requests matching `injectHosts` (defaults to `network.allowedDomains`; non-Latin-1 env secrets are kept masked and never injected).
-  - For `credentials.files` (Linux only; degrades to `deny` on macOS): optional `extract` (regex with capture group 1), `decode: "jwt"` + `maskClaims`, `maskDuplicates`, and `onExtractNoMatch` (`"warn"` | `"deny"` | `"error"`). Non-UTF-8 files fail closed (`deny`).
+- `mode: "mask"` — Replace the secret inside the sandbox with a per-session sentinel; the host proxy substitutes the real secret on outbound requests matching `injectHosts` (defaults to `network.allowedDomains`; non-Latin-1 env secrets are kept masked and never injected). Masked credentials require `network.tlsTerminate` unless `credentials.allowPlaintextInject: true` is explicitly set (not recommended outside trusted test fixtures).
+  - Supported on both `credentials.files` (Linux only; degrades to `deny` on macOS) and `credentials.envVars`: `extract` (regex with capture group 1), `decode: "jwt"` + `maskClaims`, and `onExtractNoMatch` (`"warn"` | `"deny"` | `"error"`).
+  - `maskDuplicates` applies to `credentials.files` (and non-UTF-8 files fail closed with `deny`); on `credentials.envVars`, `decode: "jwt"` and `maskClaims` fail open with a stderr warning if verification or claim matching finds nothing.
 
 ## Other Options
 
 - `ignoreViolations` — Map of command patterns to path arrays whose violations should be ignored.
 - `enableWeakerNestedSandbox` — Weaker Linux mode for running inside Docker without privileged namespaces (boolean, default `false`).
-- `bwrapPath` / `socatPath` — *(Linux)* Absolute paths to `bwrap` and `socat` binaries instead of resolving via `PATH`.
-- `seccomp` — *(Linux)* Custom `{ applyPath?, argv0? }` for `apply-seccomp` (supports multicall binaries dispatching on `ARGV0`).
+- `bwrapPath` / `socatPath` — *(Linux)* Absolute paths to `bwrap` and `socat` binaries instead of resolving via `PATH`. Explicit overrides fail closed in `checkDependencies()` when missing or non-executable rather than falling back to `PATH`.
+- `seccomp` — *(Linux)* Custom `{ applyPath?, argv0? }` for `apply-seccomp` (supports multicall binaries dispatching on `ARGV0`). When `applyPath` is set without `argv0`, `checkDependencies()` fails closed if the binary is missing or non-executable rather than falling back to bundled binaries.
 - `enableWeakerNetworkIsolation` — *(macOS)* Allow `com.apple.trustd.agent` and `com.apple.SystemConfiguration.configd` (boolean, default `false`). Needed by Go/Rust tools (`gh`, `gcloud`, `terraform`, `kubectl`, `uv`, `cargo`) for system TLS verification or proxy discovery. **Security warning:** opens a potential exfiltration vector via `trustd` and exposes host network config via `configd`.
-- `allowAppleEvents` — *(macOS)* Allow Apple Events and Launch Services `open` requests (boolean, default `false`). **Security warning:** removes code-execution isolation, as sandboxed commands can launch external apps outside the sandbox via `open` without a prompt. Only source from trusted user config, never project-local files.
+- `allowAppleEvents` — *(macOS)* Allow Apple Events and Launch Services `open` requests (boolean, default `false`). **Security warning:** removes code-execution isolation, as sandboxed commands can launch external apps outside the sandbox via `open` without a prompt, and can script running apps subject to TCC consent. Only source from trusted user config, never project-local files.
 - `allowProcessSignals` — *(macOS)* Allow signaling processes outside the current sandbox (boolean, default `false`), e.g. stopping a dev server started by an earlier command. **Security warning:** not scoped to sandbox-started processes; can signal any process the user owns. Only source from trusted user config.
+- `allowPty` — *(macOS)* Allow pseudo-terminal (PTY) operations (boolean, default `false`; also enabled by `capabilities.pty`).
 - `allowBrowserProcess` — *(macOS)* Grant Mach IPC, process-info, IOKit, and shared-memory permissions needed by Chromium-based browsers (e.g. `agent-browser`) (boolean, default `false`). **Security warning:** significantly widens the Mach IPC and process-inspection surface.
 
 ## Common Recipes

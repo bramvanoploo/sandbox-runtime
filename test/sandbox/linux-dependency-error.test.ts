@@ -73,10 +73,22 @@ describe('checkLinuxDependencies', () => {
     )
   })
 
-  test('passes custom applyPath through to the resolver', () => {
-    checkLinuxDependencies({ seccompConfig: { applyPath: '/custom/apply' } })
+  test('fails closed when explicit applyPath is missing or not executable without falling back', () => {
+    const missing = checkLinuxDependencies({
+      seccompConfig: { applyPath: '/no/such/apply-seccomp' },
+    })
 
-    expect(applySpy).toHaveBeenCalledWith('/custom/apply')
+    expect(applySpy).not.toHaveBeenCalled()
+    expect(missing.errors).toContain(
+      'apply-seccomp binary not executable at /no/such/apply-seccomp',
+    )
+
+    const valid = checkLinuxDependencies({
+      seccompConfig: { applyPath: '/bin/sh' },
+    })
+
+    expect(applySpy).not.toHaveBeenCalled()
+    expect(valid.errors).toEqual([])
   })
 
   test('argv0 mode: no seccomp warning even when binary lookup would fail', () => {

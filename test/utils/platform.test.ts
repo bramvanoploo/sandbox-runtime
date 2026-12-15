@@ -1,6 +1,10 @@
 import { describe, test, expect, afterEach, spyOn } from 'bun:test'
 import * as fs from 'node:fs'
-import { getPlatform, getWslVersion } from '../../src/utils/platform.js'
+import {
+  getPlatform,
+  getWslVersion,
+  parseWslVersion,
+} from '../../src/utils/platform.js'
 
 const realPlatform = process.platform
 
@@ -90,6 +94,8 @@ describe('platform utilities', () => {
 
     test('falls back to WSL1 when Microsoft appears without a version marker', () => {
       stubPlatform('linux')
+      const prevInterop = process.env.WSL_INTEROP
+      delete process.env.WSL_INTEROP
       const readSpy = spyOn(fs, 'readFileSync').mockImplementation(
         (() => 'Linux version 4.4.0-19041-Microsoft Standard BS') as never,
       )
@@ -97,7 +103,32 @@ describe('platform utilities', () => {
         expect(getWslVersion()).toBe('1')
       } finally {
         readSpy.mockRestore()
+        if (prevInterop !== undefined) process.env.WSL_INTEROP = prevInterop
       }
+    })
+
+    test('parseWslVersion distinguishes WSL2 microsoft-standard / WSL_INTEROP from WSL1', () => {
+      expect(
+        parseWslVersion(
+          'Linux version 5.15.153.1-microsoft-standard-WSL2 (gcc)',
+          false,
+        ),
+      ).toBe('2')
+      expect(
+        parseWslVersion(
+          'Linux version 4.19.128-microsoft-standard (gcc)',
+          false,
+        ),
+      ).toBe('2')
+      expect(
+        parseWslVersion('Linux version 6.1.0-custom-microsoft (gcc)', true),
+      ).toBe('2')
+      expect(
+        parseWslVersion('Linux version 4.4.0-19041-Microsoft (gcc)', false),
+      ).toBe('1')
+      expect(
+        parseWslVersion('Linux version 6.12.0-arch1-1 (gcc)', false),
+      ).toBeUndefined()
     })
 
     test('returns undefined on a plain (non-WSL) kernel', () => {
