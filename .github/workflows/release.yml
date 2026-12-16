@@ -35,7 +35,7 @@ jobs:
                 echo "Tests pipeline succeeded for ${GITHUB_SHA:0:7}."
                 exit 0
                 ;;
-              failed|cancelled|timed_out|startup_failure|stale|action_required)
+              failure|cancelled|timed_out|startup_failure|stale|action_required)
                 echo "::error::Tests pipeline for ${GITHUB_SHA:0:7} ended '$conclusion'. Refusing to publish."
                 exit 1
                 ;;
