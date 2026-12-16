@@ -425,6 +425,11 @@ export type LinuxDependencyOptions = {
   bwrapPath?: string
   socatPath?: string
   /**
+   * When true (`network.disabled: true`), no Linux network bridge is started
+   * and `socat` is not required.
+   */
+  networkDisabled?: boolean
+  /**
    * When false (the default secure mode), dependency checks probe whether
    * bwrap can mount a private /proc. This fails in unprivileged containers
    * (e.g. Docker's default), where the fix is to enable the weaker nested
@@ -496,7 +501,7 @@ function isExecutable(p: string): boolean {
 export function checkLinuxDependencies(
   opts?: LinuxDependencyOptions,
 ): SandboxDependencyCheck {
-  const { seccompConfig, bwrapPath, socatPath } = opts ?? {}
+  const { seccompConfig, bwrapPath, socatPath, networkDisabled } = opts ?? {}
   const errors: string[] = []
   const warnings: string[] = []
 
@@ -509,11 +514,13 @@ export function checkLinuxDependencies(
     errors.push('bubblewrap (bwrap) not installed')
   }
 
-  if (socatPath) {
-    if (!isExecutable(socatPath))
-      errors.push(`socat not executable at ${socatPath}`)
-  } else if (whichSync('socat') === null) {
-    errors.push('socat not installed')
+  if (!networkDisabled) {
+    if (socatPath) {
+      if (!isExecutable(socatPath))
+        errors.push(`socat not executable at ${socatPath}`)
+    } else if (whichSync('socat') === null) {
+      errors.push('socat not installed')
+    }
   }
 
   if (!seccompConfig?.argv0) {
@@ -1801,6 +1808,14 @@ export function generateDevBindArgs(
   ])
 }
 
+/** Turn "KEY=value" env strings into bwrap --setenv argument triples. */
+function toSetenvArgs(envVars: readonly string[]): string[] {
+  return envVars.flatMap(envVar => {
+    const firstEq = envVar.indexOf('=')
+    return ['--setenv', envVar.slice(0, firstEq), envVar.slice(firstEq + 1)]
+  })
+}
+
 /**
  * Wrap a command with sandbox restrictions on Linux
  *
@@ -2047,14 +2062,7 @@ export async function wrapCommandWithSandboxLinux(
             proxyUser,
           },
         )
-        bwrapArgs.push(
-          ...proxyEnv.flatMap((env: string) => {
-            const firstEq = env.indexOf('=')
-            const key = env.slice(0, firstEq)
-            const value = env.slice(firstEq + 1)
-            return ['--setenv', key, value]
-          }),
-        )
+        bwrapArgs.push(...toSetenvArgs(proxyEnv))
 
         // Add host proxy port environment variables for debugging/transparency
         // These show which host ports the Unix socket bridges connect to
@@ -2074,6 +2082,20 @@ export async function wrapCommandWithSandboxLinux(
         }
       }
       // If no sockets provided, network is completely blocked (--unshare-net without proxy)
+    }
+
+    if (!bindNetworkSockets) {
+      // Still set SANDBOX_RUNTIME=1 and (when FS restrictions are active)
+      // TMPDIR so temp-file writers land in the default writable sandbox temp
+      // directory, matching macOS behavior when no proxy is configured.
+      const baseEnv = generateProxyEnvVars(
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        writeConfig === undefined,
+      )
+      bwrapArgs.push(...toSetenvArgs(baseEnv))
     }
 
     // ========== FILESYSTEM RESTRICTIONS ==========

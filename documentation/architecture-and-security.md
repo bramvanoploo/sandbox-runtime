@@ -15,6 +15,8 @@ When `network.tlsTerminate` is enabled (bounded by `maxTunnels` and `handshakeTi
 
 HTTP denials carry an `X-Proxy-Error` header — `blocked-by-allowlist` for domain rules, `blocked-by-port` for the port gate, `address_not_allowed` for resolved-address/DNS-rebinding blocks, `opaque-tunnel-refused` for `refuseOpaqueTunnels`, `host-mismatch` for `requireHostMatch`, `ambiguous-request-target` for `ambiguousRequestTarget: "refuse"`, `tunnel-limit-reached` (`503`) for `maxTunnels`, `sigv4-denied` for unsupported SigV4 shapes, `plaintext_header_set` for cleartext `setHeaders`, and `method_refused` (`405`) for `TRACE`/`TRACK` — so tools and operators can tell which rule rejected a connection.
 
+Allowed connections are observable too: `onNetworkAllowed` streams `network_allowed` events (source `allowlist`, `command-allowlist`, or `ask-callback`) after a request clears both the host/port filter and the resolved-address guard. `network.disabled` opts out of isolation entirely — no proxies, direct TCP/UDP, `(allow network*)` on macOS — while filesystem, credential, and Unix-socket restrictions still apply; proxy-dependent options are rejected at config validation when it is set.
+
 ### Filesystem Isolation
 
 - **macOS:** `sandbox-exec` with dynamically generated Seatbelt profiles, supporting `{ path, literal: true }` literal entries and built-in mandatory write protection for `.git/hooks` and `.git/config` (unless `filesystem.allowGitConfig: true`).

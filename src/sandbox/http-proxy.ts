@@ -41,7 +41,11 @@ import {
   stripBrackets,
   stripHopByHop,
 } from './parent-proxy.js'
-import { isResolvedAddressDenied } from './resolved-address-guard.js'
+import {
+  isResolvedAddressDenied,
+  wireLookupToAllowed,
+} from './resolved-address-guard.js'
+import { type NetworkFilterVerdict, onAllowedOf } from './filter-verdict.js'
 import type { PlanSigv4 } from './credential-aws-pairs.js'
 import {
   prepareBodySubstitution,
@@ -56,7 +60,7 @@ export interface HttpProxyServerOptions {
     host: string,
     socket: Socket | Duplex,
     commandId?: string,
-  ): Promise<FilterVerdict> | FilterVerdict
+  ): Promise<NetworkFilterVerdict> | NetworkFilterVerdict
 
   /**
    * Optional function to get the MITM proxy socket path for a given host.
@@ -127,20 +131,10 @@ export interface HttpProxyServerOptions {
   lookupForPort?: (port: number) => LookupFunction
 }
 
-/**
- * The filter's verdict. Plain booleans remain valid (plain allow/deny);
- * an object may carry `reason` and an optional custom `message` surfaced in
- * the 403 response body.
- */
-export type FilterVerdict =
-  | boolean
-  | {
-      allowed: boolean
-      reason?: 'port' | 'denied' | 'allowlist'
-      message?: string
-    }
-
-function denialResponse(v: FilterVerdict): { error: string; message: string } {
+function denialResponse(v: NetworkFilterVerdict): {
+  error: string
+  message: string
+} {
   if (typeof v === 'object') {
     if (v.reason === 'port') {
       return {
@@ -245,6 +239,8 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         return
       }
 
+      const onAllowed = onAllowedOf(verdict)
+
       const activeFilterRequest = options.getFilterRequest?.()
       const refuseOpaqueTunnels = options.getRefuseOpaqueTunnels?.() ?? false
       const handshakeTimeoutMs = options.getHandshakeTimeoutMs?.()
@@ -322,6 +318,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
               getBodySubstitutions: options.getBodySubstitutions,
               getPlanSigv4: options.getPlanSigv4,
               onClose: releaseTunnelSlot,
+              onAllowed,
             })
             return
           }
@@ -374,6 +371,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       let upstream: Socket
       try {
         if (mitmSocketPath) {
+          onAllowed?.()
           logForDebugging(
             `Routing CONNECT ${hostname}:${port} through MITM proxy at ${mitmSocketPath}`,
           )
@@ -385,6 +383,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             signal: dialAc.signal,
           })
         } else if (parentUrl) {
+          onAllowed?.()
           upstream = await connectViaParentProxy(
             parentUrl,
             hostname,
@@ -397,7 +396,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             port,
             undefined,
             dialAc.signal,
-            dialLookup,
+            wireLookupToAllowed(dialLookup, hostname, onAllowed),
           )
         }
         upstream.on('error', err => {
@@ -507,6 +506,8 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
 
       if (req.socket.destroyed) return
 
+      const onAllowed = onAllowedOf(verdict)
+
       const requireHostMatch = options.getRequireHostMatch?.() ?? false
       if (requireHostMatch) {
         const mismatch = hostMismatch(
@@ -614,6 +615,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
 
       let proxyReq
       if (mitmSocketPath) {
+        onAllowed?.()
         logForDebugging(
           `Routing HTTP ${req.method} ${hostname}:${port} through MITM proxy at ${mitmSocketPath}`,
         )
@@ -635,6 +637,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
           forwardResponse,
         )
       } else if (parentUrl) {
+        onAllowed?.()
         const parentHost = stripBrackets(parentUrl.hostname)
         const parentPort =
           Number(parentUrl.port) || (parentUrl.protocol === 'https:' ? 443 : 80)
@@ -655,6 +658,11 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         )
       } else if (url.protocol === 'https:') {
         const dialLookup = options.lookupForPort?.(port) ?? options.lookup
+        const effectiveLookup = wireLookupToAllowed(
+          dialLookup,
+          hostname,
+          onAllowed,
+        )
         proxyReq = httpsRequest(
           {
             hostname,
@@ -666,12 +674,17 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             ...(options.tlsTerminateUpstreamCA
               ? { ca: options.tlsTerminateUpstreamCA }
               : {}),
-            ...(dialLookup ? { lookup: dialLookup } : {}),
+            ...(effectiveLookup ? { lookup: effectiveLookup } : {}),
           },
           forwardResponse,
         )
       } else {
         const dialLookup = options.lookupForPort?.(port) ?? options.lookup
+        const effectiveLookup = wireLookupToAllowed(
+          dialLookup,
+          hostname,
+          onAllowed,
+        )
         proxyReq = httpRequest(
           {
             hostname,
@@ -679,10 +692,17 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             path: reqPath,
             method: req.method,
             headers: fwdHeaders,
-            ...(dialLookup ? { lookup: dialLookup } : {}),
+            ...(effectiveLookup ? { lookup: effectiveLookup } : {}),
           },
           forwardResponse,
         )
+      }
+
+      if (onAllowed && !mitmSocketPath && !parentUrl) {
+        proxyReq.once('socket', sock => {
+          if (!sock.connecting) onAllowed()
+        })
+        proxyReq.once('response', () => onAllowed())
       }
 
       proxyReq.on('error', err => {

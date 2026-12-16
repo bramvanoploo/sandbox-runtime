@@ -5,6 +5,9 @@ export {
   SandboxInitializeConflictError,
   type ISandboxManager,
   type WrapWithSandboxOptions,
+  type NetworkAllowedSource,
+  type NetworkAllowedEvent,
+  type NetworkAllowedCallback,
 } from './sandbox/sandbox-manager.js'
 export {
   SandboxViolationStore,

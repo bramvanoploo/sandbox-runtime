@@ -92,6 +92,51 @@ export function isResolvedAddressDenied(
   return err instanceof ResolvedAddressDeniedError
 }
 
+/**
+ * Wrap a `LookupFunction` so `onAllowed` fires once DNS resolution settles
+ * without a `ResolvedAddressDeniedError` (including on normal lookup failures
+ * such as ENOTFOUND, where sandbox policy permitted the host/port).
+ */
+export function wrapLookupForAllowed(
+  lookup: LookupFunction,
+  onAllowed: () => void,
+): LookupFunction {
+  return (hostname, options, callback) => {
+    lookup(hostname, options, ((
+      err: NodeJS.ErrnoException | null,
+      ...rest: unknown[]
+    ) => {
+      if (!isResolvedAddressDenied(err)) {
+        onAllowed()
+      }
+      ;(
+        callback as (
+          e: NodeJS.ErrnoException | null,
+          ...args: unknown[]
+        ) => void
+      )(err, ...rest)
+    }) as Parameters<LookupFunction>[2])
+  }
+}
+
+/**
+ * The lookup to dial with, wired so `onAllowed` fires exactly once: when the
+ * address guard settles without a denial — or immediately when no DNS lookup
+ * will run (IP literal host, or no guard lookup configured).
+ */
+export function wireLookupToAllowed(
+  lookup: LookupFunction | undefined,
+  host: string,
+  onAllowed: (() => void) | undefined,
+): LookupFunction | undefined {
+  if (!onAllowed) return lookup
+  if (!lookup || isIP(host) !== 0) {
+    onAllowed()
+    return lookup
+  }
+  return wrapLookupForAllowed(lookup, onAllowed)
+}
+
 interface RuleSet {
   anyPort: BlockList
   byPort: Map<number, BlockList>

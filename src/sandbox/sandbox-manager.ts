@@ -1,4 +1,5 @@
 import { createHttpProxyServer } from './http-proxy.js'
+import { type NetworkFilterVerdict } from './filter-verdict.js'
 import { createSocksProxyServer } from './socks-proxy.js'
 import type { SocksProxyWrapper } from './socks-proxy.js'
 import { createMuxProxyServer, type MuxProxyServer } from './mux-proxy.js'
@@ -24,7 +25,10 @@ import { getPlatform, getWslVersion } from '../utils/platform.js'
 import * as fs from 'fs'
 import { randomBytes } from 'node:crypto'
 import type { LookupFunction } from 'node:net'
-import { SandboxRuntimeConfigSchema } from './sandbox-config.js'
+import {
+  SandboxRuntimeConfigSchema,
+  hasMaskedCredentials,
+} from './sandbox-config.js'
 import type {
   CredentialsConfig,
   FilesystemPathEntry,
@@ -220,6 +224,33 @@ export interface WrapWithSandboxOptions {
   commandText?: string
 }
 
+/** Policy source that permitted a network request. */
+export type NetworkAllowedSource =
+  | 'allowlist'
+  | 'command-allowlist'
+  | 'ask-callback'
+
+/**
+ * Structured telemetry event emitted when a network connection clears host/port
+ * policy and the resolved-address guard.
+ */
+export interface NetworkAllowedEvent {
+  /** Canonicalized destination host. */
+  host: string
+  /** Destination port. */
+  port: number
+  /** Timestamp when the request was permitted. */
+  timestamp: Date
+  /** Policy source that permitted the request. */
+  source: NetworkAllowedSource
+  /** Matched allowlist rule string (present for `allowlist` and `command-allowlist`). */
+  rule?: string
+  /** Command text or `commandId` when attributed via proxy auth. */
+  command?: string
+}
+
+export type NetworkAllowedCallback = (event: NetworkAllowedEvent) => void
+
 const MIN_COMMAND_ID_LEN = 22
 
 function countNonSurrogateChars(s: string): number {
@@ -292,6 +323,12 @@ export interface ISandboxManager {
   unregisterCommandNetworkLists(commandId: string): void
   readonly askCallbackDenyReason: true
   getSandboxViolationStore(): SandboxViolationStore
+  /**
+   * Subscribe to live `network_allowed` events emitted when outbound network
+   * requests are permitted by policy (and clear the resolved-address guard).
+   * Returns an unsubscribe function. Listeners are cleared on `reset()`.
+   */
+  onNetworkAllowed(listener: NetworkAllowedCallback): () => void
   annotateStderrWithSandboxFailures(command: string, stderr: string): string
   getLinuxGlobPatternWarnings(): string[]
   getConfig(): SandboxRuntimeConfig | undefined
@@ -345,6 +382,7 @@ export function createSandboxManager(): ISandboxManager {
   // dialing 127.0.0.1:<proxyPort> can't reach the filter callback.
   let proxyAuthToken: string | undefined
   const sandboxViolationStore = new SandboxViolationStore()
+  const networkAllowedListeners = new Set<NetworkAllowedCallback>()
   // Per-session sentinel↔real-value map for masked credentials. Lives only in
   // process memory; never written to disk or logged. Cleared on reset().
   const sentinelRegistry = new SentinelRegistry()
@@ -408,16 +446,72 @@ export function createSandboxManager(): ISandboxManager {
     )
   }
 
+  function onNetworkAllowed(listener: NetworkAllowedCallback): () => void {
+    networkAllowedListeners.add(listener)
+    return () => {
+      networkAllowedListeners.delete(listener)
+    }
+  }
+
+  /** The allowed-connection fields carried from filterNetworkRequest to the telemetry event. */
+  interface NetworkAllowedInfo {
+    host: string
+    port: number
+    source: NetworkAllowedSource
+    rule?: string
+    commandId?: string
+  }
+
+  function emitNetworkAllowed(info: NetworkAllowedInfo): void {
+    if (networkAllowedListeners.size === 0) return
+    const command =
+      info.commandId !== undefined
+        ? (commandTextByKey.get(info.commandId) ?? info.commandId)
+        : undefined
+    const event: NetworkAllowedEvent = {
+      host: info.host,
+      port: info.port,
+      timestamp: new Date(),
+      source: info.source,
+      ...(info.rule !== undefined ? { rule: info.rule } : {}),
+      ...(command !== undefined ? { command } : {}),
+    }
+    networkAllowedListeners.forEach(listener => {
+      try {
+        listener(event)
+      } catch (err) {
+        logForDebugging(
+          `[SandboxManager] network_allowed listener threw: ${err instanceof Error ? err.message : String(err)}`,
+          { level: 'error' },
+        )
+      }
+    })
+  }
+
+  function allowVerdict(info: NetworkAllowedInfo): {
+    allowed: true
+    onAllowed?: () => void
+  } {
+    if (networkAllowedListeners.size === 0) {
+      return { allowed: true }
+    }
+    let emitted = false
+    return {
+      allowed: true,
+      onAllowed: () => {
+        if (emitted) return
+        emitted = true
+        emitNetworkAllowed(info)
+      },
+    }
+  }
+
   async function filterNetworkRequest(
     port: number,
     host: string,
     sandboxAskCallback?: SandboxAskCallback,
     commandId?: string,
-  ): Promise<{
-    allowed: boolean
-    reason?: 'port' | 'denied' | 'allowlist'
-    message?: string
-  }> {
+  ): Promise<NetworkFilterVerdict> {
     if (!config) {
       logForDebugging('No config available, denying network request')
       return { allowed: false }
@@ -474,7 +568,13 @@ export function createSandboxManager(): ISandboxManager {
     for (const allowedDomain of config.network.allowedDomains) {
       if (matchesNetworkRule(canonicalHost, port, allowedDomain)) {
         logForDebugging(`Allowed by config rule: ${host}:${port}`)
-        return { allowed: true }
+        return allowVerdict({
+          host: canonicalHost,
+          port,
+          source: 'allowlist',
+          rule: allowedDomain,
+          commandId,
+        })
       }
     }
 
@@ -502,7 +602,13 @@ export function createSandboxManager(): ISandboxManager {
             logForDebugging(
               `Allowed by per-command rule (${allowedDomain}): ${host}:${port}`,
             )
-            return { allowed: true }
+            return allowVerdict({
+              host: canonicalHost,
+              port,
+              source: 'command-allowlist',
+              rule: allowedDomain,
+              commandId,
+            })
           }
         }
       }
@@ -542,20 +648,26 @@ export function createSandboxManager(): ISandboxManager {
           ? `User allowed: ${host}:${port}`
           : `User denied: ${host}:${port}${customReason ? ` (${customReason})` : ''}`,
       )
-      if (!userAllowed) {
-        recordNetworkViolation(
-          canonicalHost,
+      if (userAllowed) {
+        return allowVerdict({
+          host: canonicalHost,
           port,
-          'allowlist',
-          customReason
-            ? `deny network ${canonicalHost}:${port} (${customReason})`
-            : undefined,
+          source: 'ask-callback',
           commandId,
-        )
+        })
       }
+      recordNetworkViolation(
+        canonicalHost,
+        port,
+        'allowlist',
+        customReason
+          ? `deny network ${canonicalHost}:${port} (${customReason})`
+          : undefined,
+        commandId,
+      )
       return {
-        allowed: userAllowed,
-        ...(userAllowed ? {} : { reason: 'allowlist' as const }),
+        allowed: false,
+        reason: 'allowlist' as const,
         ...(customReason ? { message: customReason } : {}),
       }
     } catch (error) {
@@ -745,11 +857,8 @@ export function createSandboxManager(): ISandboxManager {
     })
 
     socksProxyServer = createSocksProxyServer({
-      // SOCKS denials are protocol-level (reply code), so the reason is
-      // not surfaced per-leg — just the boolean verdict.
-      filter: async (port: number, host: string, commandId?: string) =>
-        (await filterNetworkRequest(port, host, sandboxAskCallback, commandId))
-          .allowed,
+      filter: (port: number, host: string, commandId?: string) =>
+        filterNetworkRequest(port, host, sandboxAskCallback, commandId),
       getParentProxy: () => parentProxy,
       proxyAuthToken: config?.network.allowUnauthenticatedSocksProxy
         ? undefined
@@ -839,14 +948,18 @@ export function createSandboxManager(): ISandboxManager {
         const { filterRequest, ...restNetwork } = parsed.network
         config = structuredClone({ ...parsed, network: restNetwork })
         config.network.filterRequest = filterRequest
-        rebuildResolvedAddressGuard()
-
-        parentProxy = resolveParentProxy(config.network.parentProxy)
-        if (parentProxy) {
-          logForDebugging(
-            `Parent proxy configured: http=${redactUrl(parentProxy.httpUrl)} ` +
-              `https=${redactUrl(parentProxy.httpsUrl)}`,
-          )
+        if (config.network.disabled) {
+          resolvedAddressGuard = undefined
+          parentProxy = undefined
+        } else {
+          rebuildResolvedAddressGuard()
+          parentProxy = resolveParentProxy(config.network.parentProxy)
+          if (parentProxy) {
+            logForDebugging(
+              `Parent proxy configured: http=${redactUrl(parentProxy.httpUrl)} ` +
+                `https=${redactUrl(parentProxy.httpsUrl)}`,
+            )
+          }
         }
 
         if (config.network.tlsTerminate && config.network.mitmProxy) {
@@ -922,50 +1035,60 @@ export function createSandboxManager(): ISandboxManager {
 
         registerCleanup(reset, resetSession)
 
-        // Any local proxy leg needs a token, even when the other leg is an
-        // external proxy: e.g. external HTTP + local SOCKS still runs a mux
-        // SOCKS server, which must be authenticated (the config's
-        // allowUnauthenticatedSocksProxy opt-in is the only way to leave it
-        // open). The token is only embedded in env URLs for local legs —
-        // generateProxyEnvVars takes httpProxyExternal/socksProxyExternal so
-        // it never reaches an external proxy endpoint.
-        const anyProxyLegLocal =
-          config.network.httpProxyPort === undefined ||
-          config.network.socksProxyPort === undefined
-        proxyAuthToken = anyProxyLegLocal
-          ? randomBytes(16).toString('hex')
-          : undefined
-        const muxPort = anyProxyLegLocal
-          ? await startMuxProxyServer(sandboxAskCallback)
-          : undefined
-        const httpProxyPort = config.network.httpProxyPort ?? muxPort!
-        const socksProxyPort = config.network.socksProxyPort ?? muxPort!
-        if (config.network.httpProxyPort !== undefined) {
-          logForDebugging(`Using external HTTP proxy on port ${httpProxyPort}`)
-        }
-        if (config.network.socksProxyPort !== undefined) {
+        if (config.network.disabled) {
+          proxyAuthToken = undefined
+          managerContext = undefined
           logForDebugging(
-            `Using external SOCKS proxy on port ${socksProxyPort}`,
+            'Network isolation disabled (network.disabled: true); skipping proxy and bridge initialization',
           )
-        }
+        } else {
+          // Any local proxy leg needs a token, even when the other leg is an
+          // external proxy: e.g. external HTTP + local SOCKS still runs a mux
+          // SOCKS server, which must be authenticated (the config's
+          // allowUnauthenticatedSocksProxy opt-in is the only way to leave it
+          // open). The token is only embedded in env URLs for local legs —
+          // generateProxyEnvVars takes httpProxyExternal/socksProxyExternal so
+          // it never reaches an external proxy endpoint.
+          const anyProxyLegLocal =
+            config.network.httpProxyPort === undefined ||
+            config.network.socksProxyPort === undefined
+          proxyAuthToken = anyProxyLegLocal
+            ? randomBytes(16).toString('hex')
+            : undefined
+          const muxPort = anyProxyLegLocal
+            ? await startMuxProxyServer(sandboxAskCallback)
+            : undefined
+          const httpProxyPort = config.network.httpProxyPort ?? muxPort!
+          const socksProxyPort = config.network.socksProxyPort ?? muxPort!
+          if (config.network.httpProxyPort !== undefined) {
+            logForDebugging(
+              `Using external HTTP proxy on port ${httpProxyPort}`,
+            )
+          }
+          if (config.network.socksProxyPort !== undefined) {
+            logForDebugging(
+              `Using external SOCKS proxy on port ${socksProxyPort}`,
+            )
+          }
 
-        let linuxBridge: LinuxNetworkBridgeContext | undefined
-        if (getPlatform() === 'linux') {
-          linuxBridge = await initializeLinuxNetworkBridge(
+          let linuxBridge: LinuxNetworkBridgeContext | undefined
+          if (getPlatform() === 'linux') {
+            linuxBridge = await initializeLinuxNetworkBridge(
+              httpProxyPort,
+              socksProxyPort,
+              config.socatPath,
+            )
+          }
+
+          managerContext = {
             httpProxyPort,
             socksProxyPort,
-            config.socatPath,
-          )
-        }
-
-        managerContext = {
-          httpProxyPort,
-          socksProxyPort,
-          linuxBridge,
+            linuxBridge,
+          }
+          logForDebugging('Network infrastructure initialized')
         }
         initialized = true
         inFlightInitFingerprint = undefined
-        logForDebugging('Network infrastructure initialized')
       } catch (error) {
         // Await full teardown BEFORE clearing initializationPromise so a
         // concurrent initialize() cannot start and get wiped by stale resetSession().
@@ -1018,6 +1141,7 @@ export function createSandboxManager(): ISandboxManager {
         seccompConfig: cfg?.seccomp,
         bwrapPath: cfg?.bwrapPath,
         socatPath: cfg?.socatPath,
+        networkDisabled: cfg?.network.disabled,
         enableWeakerNestedSandbox: cfg?.enableWeakerNestedSandbox,
       })
       errors.push(...linuxDeps.errors)
@@ -1203,7 +1327,7 @@ export function createSandboxManager(): ISandboxManager {
   }
 
   function getNetworkRestrictionConfig(): NetworkRestrictionConfig {
-    if (!config) {
+    if (!config || config.network.disabled) {
       return {}
     }
 
@@ -1289,7 +1413,7 @@ export function createSandboxManager(): ISandboxManager {
     if (initializationPromise) {
       try {
         await initializationPromise
-        return true
+        return managerContext !== undefined
       } catch {
         return false
       }
@@ -1337,6 +1461,9 @@ export function createSandboxManager(): ISandboxManager {
         'Sandbox network proxy is not initialized. Initialize the sandbox before running commands.',
       )
     }
+    if (!initialized && initializationPromise) {
+      await initializationPromise
+    }
     const platform = getPlatform()
 
     if (options?.commandId) assertCommandIdEncodable(options.commandId)
@@ -1372,6 +1499,22 @@ export function createSandboxManager(): ISandboxManager {
       ensureSandboxTempDirectory(resolveSandboxTmpdir())
     }
 
+    // Precedence mirrors filesystem.disabled: when a caller passes a per-call
+    // network override, its `disabled` (defaulting to false) wins outright so
+    // a global disabled=true cannot silently weaken a per-call restriction.
+    const networkDisabled =
+      customConfig?.network !== undefined
+        ? (customConfig.network.disabled ?? false)
+        : (config?.network.disabled ?? false)
+
+    const effectiveCredentials =
+      customConfig?.credentials ?? config?.credentials
+    if (networkDisabled && hasMaskedCredentials(effectiveCredentials)) {
+      throw new Error(
+        'Cannot disable network (network.disabled: true) while masked credentials (mode: "mask") are active.',
+      )
+    }
+
     // Credential env handling is independent of filesystem policy: unsetEnvVars /
     // setEnvVars must be applied even when fsDisabled (the credential file
     // deny-reads are dropped, but env scrubbing still happens). Only use
@@ -1379,7 +1522,7 @@ export function createSandboxManager(): ISandboxManager {
     // customConfig also overrides credentials, so a per-call network override
     // cannot mutate injectHosts on existing session sentinels.
     const credentialRestrictions = getCredentialRestrictions(
-      customConfig?.credentials ?? config?.credentials,
+      effectiveCredentials,
       customConfig?.credentials
         ? (customConfig.network?.allowedDomains ??
             config?.network?.allowedDomains)
@@ -1489,13 +1632,14 @@ export function createSandboxManager(): ISandboxManager {
     }
 
     // Check if network config is specified - this determines if we need network restrictions
-    // Network restriction is needed when:
+    // Network restriction is needed when network.disabled is not true AND:
     // 1. customConfig has network.allowedDomains defined (even if empty array = block all)
     // 2. OR config has network.allowedDomains defined (even if empty array = block all)
     // An empty allowedDomains array means "no domains allowed" = block all network access
     const hasNetworkConfig =
-      customConfig?.network?.allowedDomains !== undefined ||
-      config?.network?.allowedDomains !== undefined
+      !networkDisabled &&
+      (customConfig?.network?.allowedDomains !== undefined ||
+        config?.network?.allowedDomains !== undefined)
 
     const baseAllowedDomains =
       customConfig?.network !== undefined
@@ -1524,7 +1668,9 @@ export function createSandboxManager(): ISandboxManager {
     // 2. The proxy blocks all requests when allowlist is empty
     const needsNetworkProxy = hasNetworkConfig
 
-    // Wait for network initialization only if proxy is actually needed
+    // Backstop for a per-call customConfig on an uninitialized manager; an
+    // in-flight initialize() was already awaited at the top of wrapWithSandbox
+    // (propagating its error), so this only fires when no init ever started.
     if (needsNetworkProxy) {
       if (!(await waitForNetworkInitialization()) || !managerContext) {
         throw new Error(
@@ -1568,8 +1714,10 @@ export function createSandboxManager(): ISandboxManager {
           gitSafeDirectories: effectiveGitSafeDirectories,
           httpProxyExternal,
           socksProxyExternal,
-          allowedDomains: effectiveAllowedDomains,
-          caCertPath: mitmCA?.trustBundlePath,
+          allowedDomains: needsNetworkProxy
+            ? effectiveAllowedDomains
+            : undefined,
+          caCertPath: needsNetworkProxy ? mitmCA?.trustBundlePath : undefined,
           readConfig,
           writeConfig,
           unsetEnvVars: credentialRestrictions.unsetEnvVars,
@@ -1618,8 +1766,10 @@ export function createSandboxManager(): ISandboxManager {
           gitSafeDirectories: effectiveGitSafeDirectories,
           httpProxyExternal,
           socksProxyExternal,
-          allowedDomains: effectiveAllowedDomains,
-          caCertPath: mitmCA?.trustBundlePath,
+          allowedDomains: needsNetworkProxy
+            ? effectiveAllowedDomains
+            : undefined,
+          caCertPath: needsNetworkProxy ? mitmCA?.trustBundlePath : undefined,
           readConfig,
           writeConfig,
           unsetEnvVars: credentialRestrictions.unsetEnvVars,
@@ -1679,6 +1829,15 @@ export function createSandboxManager(): ISandboxManager {
     const parsed = SandboxRuntimeConfigSchema.parse(newConfig)
     if (
       config &&
+      Boolean(config.network.disabled) !== Boolean(parsed.network.disabled)
+    ) {
+      throw new Error(
+        'updateConfig: network.disabled cannot change after initialize() — ' +
+          'call reset() then initialize() to apply.',
+      )
+    }
+    if (
+      config &&
       (parsed.network.httpProxyPort !== config.network.httpProxyPort ||
         parsed.network.socksProxyPort !== config.network.socksProxyPort)
     ) {
@@ -1728,7 +1887,11 @@ export function createSandboxManager(): ISandboxManager {
     const { filterRequest, ...restNetwork } = parsed.network
     config = structuredClone({ ...parsed, network: restNetwork })
     config.network.filterRequest = filterRequest
-    rebuildResolvedAddressGuard()
+    // network.disabled is invariant here (checked above); initialize() owns
+    // the disabled case — guard and parentProxy are already undefined.
+    if (!config.network.disabled) {
+      rebuildResolvedAddressGuard()
+    }
     // Prune removed/downgraded credentials and update injectHosts on surviving
     // entries so narrowing injectHosts takes effect immediately on live proxies.
     if (!config.credentials) {
@@ -1825,7 +1988,9 @@ export function createSandboxManager(): ISandboxManager {
     // request through a getter, so the new value applies to running sessions
     // immediately — no re-initialize.
     monitorAllowDevicePaths = computeLinuxMonitorDevicePaths(config)
-    parentProxy = resolveParentProxy(config.network.parentProxy)
+    if (!config.network.disabled) {
+      parentProxy = resolveParentProxy(config.network.parentProxy)
+    }
     logForDebugging('Sandbox configuration updated')
   }
 
@@ -1979,6 +2144,7 @@ export function createSandboxManager(): ISandboxManager {
     awsPairRegistry.clear()
     commandNetworkLists.clear()
     commandTextByKey.clear()
+    networkAllowedListeners.clear()
     resolvedAddressGuard = undefined
     inFlightInitFingerprint = undefined
     maskedFileStore.dispose()
@@ -2181,6 +2347,7 @@ export function createSandboxManager(): ISandboxManager {
     getAwsPairRegistry: () => awsPairRegistry,
     getMaskedFileStore: () => maskedFileStore,
     getSandboxViolationStore,
+    onNetworkAllowed,
     annotateStderrWithSandboxFailures,
     getLinuxGlobPatternWarnings,
     getConfig,

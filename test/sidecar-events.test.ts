@@ -1,22 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
-import { spawn, spawnSync } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { isLinux, isMacOS } from './helpers/platform.js'
-
-const CLI_PATH = path.join(process.cwd(), 'dist', 'cli.js')
-
-interface CliEvent {
-  type: string
-  kind?: string
-  host?: string
-  port?: number
-  reason?: string
-  pid?: number | null
-  code?: number | null
-  warnings?: Array<{ code: string; message: string }>
-}
+import { CLI_PATH, runSidecar, writeSettings } from './helpers/sidecar.js'
 
 describe('Sidecar & Live Event Readiness', () => {
   let tmpDir: string
@@ -77,64 +67,21 @@ describe('Sidecar & Live Event Readiness', () => {
   it.if(isLinux || isMacOS)(
     '--events-fd streams ready, network violation, and exit NDJSON events',
     async () => {
-      const settingsPath = path.join(tmpDir, 'settings.json')
-      fs.writeFileSync(
-        settingsPath,
-        JSON.stringify({
-          network: {
-            allowedDomains: ['allowed.example:443'],
-            deniedDomains: ['blocked.example'],
-          },
-          filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
-        }),
-      )
-
-      const eventLines: string[] = []
-      const child = spawn(
-        'node',
-        [
-          CLI_PATH,
-          '--settings',
-          settingsPath,
-          '--events-fd',
-          '3',
-          '-c',
-          'curl -s -o /dev/null --max-time 2 http://blocked.example:8080 || true',
-        ],
-        {
-          stdio: ['inherit', 'pipe', 'pipe', 'pipe'],
-        },
-      )
-
-      let eventsBuf = ''
-      const fd3 = child.stdio[3]
-      if (fd3 && 'on' in fd3) {
-        fd3.on('data', (chunk: Buffer) => {
-          eventsBuf += chunk.toString('utf8')
-        })
-      }
-
-      const exitCode = await new Promise<number | null>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          child.kill('SIGKILL')
-          reject(new Error('Timed out waiting for srt --events-fd child'))
-        }, 10_000)
-        child.on('error', err => {
-          clearTimeout(timer)
-          reject(err)
-        })
-        child.on('exit', code => {
-          clearTimeout(timer)
-          resolve(code)
-        })
+      const settingsPath = writeSettings(tmpDir, {
+        allowedDomains: ['allowed.example:443'],
+        deniedDomains: ['blocked.example'],
       })
 
-      expect(exitCode).toBe(0)
-      for (const line of eventsBuf.split('\n')) {
-        if (line.trim()) eventLines.push(line)
-      }
+      const res = await runSidecar({
+        settingsPath,
+        command:
+          'curl -s -o /dev/null --max-time 2 http://blocked.example:8080 || true',
+        timeoutMs: 10_000,
+        label: 'srt --events-fd',
+      })
 
-      const events = eventLines.map(line => JSON.parse(line) as CliEvent)
+      expect(res.exitCode).toBe(0)
+      const events = res.events
       const ready = events.find(e => e.type === 'ready')
       expect(ready).toBeDefined()
       expect(typeof ready?.pid).toBe('number')
@@ -146,10 +93,71 @@ describe('Sidecar & Live Event Readiness', () => {
       expect(violation?.host).toBe('blocked.example')
       expect(violation?.port).toBe(8080)
       expect(violation?.reason).toBe('denied')
+      expect(
+        events.some(
+          e => e.type === 'network_allowed' && e.host === 'blocked.example',
+        ),
+      ).toBe(false)
 
       const exitEv = events.find(e => e.type === 'exit')
       expect(exitEv).toBeDefined()
       expect(exitEv?.code).toBe(0)
+    },
+  )
+
+  it.if(isLinux || isMacOS)(
+    '--events-fd streams network_allowed for allowed requests and only violation for denied requests',
+    async () => {
+      const origin = createHttpServer((_req, res) => {
+        res.writeHead(200)
+        res.end('ok')
+      })
+      await new Promise<void>(r => origin.listen(0, '127.0.0.1', r))
+      const originPort = (origin.address() as AddressInfo).port
+
+      try {
+        const allowRule = `127.0.0.1:${originPort}`
+        const settingsPath = writeSettings(tmpDir, {
+          allowedDomains: [allowRule],
+          deniedDomains: ['blocked.example'],
+        })
+
+        const res = await runSidecar({
+          settingsPath,
+          command: `curl -s -o /dev/null --max-time 2 http://127.0.0.1:${originPort}/ && (curl -s -o /dev/null --max-time 2 http://blocked.example:8080/ || true)`,
+          timeoutMs: 10_000,
+          label: 'srt --events-fd network_allowed',
+        })
+
+        expect(res.exitCode).toBe(0)
+        const events = res.events
+
+        const allowed = events.find(e => e.type === 'network_allowed')
+        expect(allowed).toBeDefined()
+        expect(allowed?.host).toBe('127.0.0.1')
+        expect(allowed?.port).toBe(originPort)
+        expect(allowed?.source).toBe('allowlist')
+        expect(allowed?.rule).toBe(allowRule)
+        expect(typeof allowed?.timestamp).toBe('string')
+        expect(Number.isNaN(Date.parse(allowed!.timestamp!))).toBe(false)
+
+        expect(
+          events.some(
+            e => e.type === 'network_allowed' && e.host === 'blocked.example',
+          ),
+        ).toBe(false)
+        expect(
+          events.some(
+            e =>
+              e.type === 'violation' &&
+              e.kind === 'network' &&
+              e.host === 'blocked.example',
+          ),
+        ).toBe(true)
+      } finally {
+        origin.closeAllConnections?.()
+        await new Promise<void>(r => origin.close(() => r()))
+      }
     },
   )
 
@@ -189,72 +197,35 @@ describe('Sidecar & Live Event Readiness', () => {
   it.if(isLinux || isMacOS)(
     'oversized control-fd line is rejected and the stream resyncs',
     async () => {
-      const settingsPath = path.join(tmpDir, 'settings.json')
-      fs.writeFileSync(
-        settingsPath,
-        JSON.stringify({
-          network: { allowedDomains: [], deniedDomains: [] },
-          filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
-        }),
-      )
-
-      const child = spawn(
-        'node',
-        [
-          CLI_PATH,
-          '--settings',
-          settingsPath,
-          '--events-fd',
-          '3',
-          '--control-fd',
-          '4',
-          '-c',
-          'sleep 1',
-        ],
-        { stdio: ['inherit', 'pipe', 'pipe', 'pipe', 'pipe'] },
-      )
-
-      let eventsBuf = ''
-      const fd3 = child.stdio[3]
-      if (fd3 && 'on' in fd3) {
-        fd3.on('data', (chunk: Buffer) => {
-          eventsBuf += chunk.toString('utf8')
-        })
-      }
-
-      const fd4 = child.stdio[4] as NodeJS.WritableStream | null
-      // 2 MiB oversized line, then a valid config line that must still apply.
-      if (fd4) {
-        fd4.write('x'.repeat(2 * 1024 * 1024) + '\n')
-        fd4.write(
-          JSON.stringify({
-            network: { allowedDomains: ['example.com:443'], deniedDomains: [] },
-            filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
-          }) + '\n',
-        )
-        fd4.end()
-      }
-
-      const exitCode = await new Promise<number | null>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          child.kill('SIGKILL')
-          reject(new Error('Timed out waiting for oversized-line child'))
-        }, 15_000)
-        child.on('error', err => {
-          clearTimeout(timer)
-          reject(err)
-        })
-        child.on('exit', code => {
-          clearTimeout(timer)
-          resolve(code)
-        })
+      const settingsPath = writeSettings(tmpDir, {
+        allowedDomains: [],
+        deniedDomains: [],
       })
 
-      expect(exitCode).toBe(0)
-      const events = eventsBuf
-        .split('\n')
-        .filter(l => l.trim())
-        .map(l => JSON.parse(l) as CliEvent & { message?: string })
+      const res = await runSidecar({
+        settingsPath,
+        controlFd: true,
+        timeoutMs: 15_000,
+        command: 'sleep 1',
+        label: 'oversized-line',
+        onSpawn(control) {
+          // 2 MiB oversized line, then a valid config line that must still apply.
+          control?.write('x'.repeat(2 * 1024 * 1024) + '\n')
+          control?.write(
+            JSON.stringify({
+              network: {
+                allowedDomains: ['example.com:443'],
+                deniedDomains: [],
+              },
+              filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+            }) + '\n',
+          )
+          control?.end()
+        },
+      })
+
+      expect(res.exitCode).toBe(0)
+      const events = res.events
 
       const overflow = events.find(
         e => e.type === 'config_error' && /exceeds/.test(e.message ?? ''),
@@ -268,146 +239,66 @@ describe('Sidecar & Live Event Readiness', () => {
   it.if(isLinux || isMacOS)(
     'unterminated control-fd line at EOF is reported as config_error',
     async () => {
-      const settingsPath = path.join(tmpDir, 'settings.json')
-      fs.writeFileSync(
-        settingsPath,
-        JSON.stringify({
-          network: { allowedDomains: [], deniedDomains: [] },
-          filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
-        }),
-      )
-
-      const child = spawn(
-        'node',
-        [
-          CLI_PATH,
-          '--settings',
-          settingsPath,
-          '--events-fd',
-          '3',
-          '--control-fd',
-          '4',
-          '-c',
-          'sleep 0.3',
-        ],
-        { stdio: ['inherit', 'pipe', 'pipe', 'pipe', 'pipe'] },
-      )
-
-      let eventsBuf = ''
-      const fd3 = child.stdio[3]
-      if (fd3 && 'on' in fd3) {
-        fd3.on('data', (chunk: Buffer) => {
-          eventsBuf += chunk.toString('utf8')
-        })
-      }
-
-      const fd4 = child.stdio[4] as NodeJS.WritableStream | null
-      if (fd4) {
-        fd4.write('{invalid json without newline')
-        fd4.end()
-      }
-
-      const exitCode = await new Promise<number | null>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          child.kill('SIGKILL')
-          reject(new Error('Timed out waiting for EOF-line child'))
-        }, 10_000)
-        child.on('error', err => {
-          clearTimeout(timer)
-          reject(err)
-        })
-        child.on('exit', code => {
-          clearTimeout(timer)
-          resolve(code)
-        })
+      const settingsPath = writeSettings(tmpDir, {
+        allowedDomains: [],
+        deniedDomains: [],
       })
 
-      expect(exitCode).toBe(0)
-      const events = eventsBuf
-        .split('\n')
-        .filter(l => l.trim())
-        .map(l => JSON.parse(l) as CliEvent)
-      expect(events.some(e => e.type === 'config_error')).toBe(true)
+      const res = await runSidecar({
+        settingsPath,
+        controlFd: true,
+        timeoutMs: 10_000,
+        command: 'sleep 0.3',
+        label: 'EOF-line',
+        onSpawn(control) {
+          control?.write('{invalid json without newline')
+          control?.end()
+        },
+      })
+
+      expect(res.exitCode).toBe(0)
+      expect(res.events.some(e => e.type === 'config_error')).toBe(true)
     },
   )
 
   it.if(isLinux)(
     '--events-fd streams config_updated, config_error, and Linux filesystem violations',
     async () => {
-      const settingsPath = path.join(tmpDir, 'settings.json')
-      fs.writeFileSync(
+      const settingsPath = writeSettings(
+        tmpDir,
+        { allowedDomains: [], deniedDomains: [] },
+        { denyRead: [], allowWrite: ['/tmp'], denyWrite: [] },
+      )
+
+      const res = await runSidecar({
         settingsPath,
-        JSON.stringify({
-          network: { allowedDomains: [], deniedDomains: [] },
-          filesystem: {
-            denyRead: [],
-            allowWrite: ['/tmp'],
-            denyWrite: [],
-          },
-        }),
-      )
-
-      const child = spawn(
-        'node',
-        [
-          CLI_PATH,
-          '--settings',
-          settingsPath,
-          '--events-fd',
-          '3',
-          '--control-fd',
-          '4',
-          '-c',
-          'sleep 0.25; touch /etc/srt-denied-probe 2>/dev/null || true',
-        ],
-        {
-          stdio: ['inherit', 'pipe', 'pipe', 'pipe', 'pipe'],
+        controlFd: true,
+        timeoutMs: 10_000,
+        command: 'sleep 0.25; touch /etc/srt-denied-probe 2>/dev/null || true',
+        label: 'combined fd',
+        onSpawn(control) {
+          setTimeout(() => {
+            control?.write(
+              JSON.stringify({
+                network: {
+                  allowedDomains: ['example.com:443'],
+                  deniedDomains: [],
+                },
+                filesystem: {
+                  denyRead: [],
+                  allowWrite: ['/tmp'],
+                  denyWrite: [],
+                },
+              }) + '\n',
+            )
+            control?.write('{invalid json\n')
+            control?.end()
+          }, 120)
         },
-      )
-
-      let eventsBuf = ''
-      const fd3 = child.stdio[3]
-      if (fd3 && 'on' in fd3) {
-        fd3.on('data', (chunk: Buffer) => {
-          eventsBuf += chunk.toString('utf8')
-        })
-      }
-
-      const fd4 = child.stdio[4] as NodeJS.WritableStream | null
-      await new Promise(r => setTimeout(r, 120))
-      if (fd4) {
-        fd4.write(
-          JSON.stringify({
-            network: { allowedDomains: ['example.com:443'], deniedDomains: [] },
-            filesystem: { denyRead: [], allowWrite: ['/tmp'], denyWrite: [] },
-          }) + '\n',
-        )
-        fd4.write('{invalid json\n')
-        fd4.end()
-      }
-
-      const exitCode = await new Promise<number | null>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          child.kill('SIGKILL')
-          reject(new Error('Timed out waiting for combined fd child'))
-        }, 10_000)
-        child.on('error', err => {
-          clearTimeout(timer)
-          reject(err)
-        })
-        child.on('exit', code => {
-          clearTimeout(timer)
-          resolve(code)
-        })
       })
 
-      expect(exitCode).toBe(0)
-      const events = eventsBuf
-        .split('\n')
-        .filter(l => l.trim())
-        .map(
-          l => JSON.parse(l) as CliEvent & { path?: string; message?: string },
-        )
+      expect(res.exitCode).toBe(0)
+      const events = res.events
 
       expect(events.some(e => e.type === 'config_updated')).toBe(true)
       expect(events.some(e => e.type === 'config_error')).toBe(true)

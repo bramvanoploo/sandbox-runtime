@@ -1,5 +1,8 @@
 #!/usr/bin/env node
+import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
+import * as net from 'node:net'
+import type { Readable } from 'node:stream'
 import { quote } from './utils/shell-quote.js'
 import { Command } from 'commander'
 import {
@@ -8,6 +11,10 @@ import {
   resolveCapabilities,
 } from './index.js'
 import type { SandboxRuntimeConfig } from './sandbox/sandbox-config.js'
+import type {
+  SandboxAskCallback,
+  SandboxAskDecision,
+} from './sandbox/sandbox-schemas.js'
 import { spawn } from 'child_process'
 import { logForDebugging, redactSecrets } from './utils/debug.js'
 import {
@@ -86,9 +93,75 @@ function parseFd(flagName: string): (val: string) => number {
   }
 }
 
+function openControlStream(fd: number): Readable {
+  const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined'
+  if (!isBun) {
+    const stat = fs.fstatSync(fd)
+    if (stat.isFIFO() || stat.isSocket()) {
+      // On Node.js, fs.createReadStream on a pipe/socket runs blocking
+      // uv_fs_read on the libuv threadpool, which hangs process.exit() until
+      // the peer closes the fd. net.Socket uses non-blocking I/O instead.
+      return new net.Socket({ fd, readable: true, writable: false })
+    }
+  }
+  return fs.createReadStream('', { fd })
+}
+
 // A control-fd config update is a small JSON document; cap the pending
 // buffer so a flooding writer cannot exhaust sidecar memory.
 const MAX_CONTROL_LINE_LENGTH = 1_048_576
+
+const DEFAULT_ASK_TIMEOUT_MS = 30_000
+const MIN_ASK_TIMEOUT_MS = 1_000
+const MAX_ASK_TIMEOUT_MS = 300_000
+const MAX_PENDING_ASKS = 128
+/** Wire value hosts match on when a pending prompt is denied without a host answer. */
+const ASK_CHANNEL_CLOSED = 'ask-channel-closed'
+
+function parseAskTimeoutMs(val: string): number {
+  const ms = /^\d+$/.test(val) ? Number.parseInt(val, 10) : Number.NaN
+  if (
+    !Number.isSafeInteger(ms) ||
+    ms < MIN_ASK_TIMEOUT_MS ||
+    ms > MAX_ASK_TIMEOUT_MS
+  ) {
+    throw new Error(
+      `Invalid --ask-timeout-ms value: ${val} (expected an integer between ${MIN_ASK_TIMEOUT_MS} and ${MAX_ASK_TIMEOUT_MS})`,
+    )
+  }
+  return ms
+}
+
+type ParsedAskResponse =
+  | { ok: true; requestId: string; decision: SandboxAskDecision }
+  | { ok: false; message: string }
+
+function parseAskResponse(obj: Record<string, unknown>): ParsedAskResponse {
+  if (typeof obj.requestId !== 'string' || obj.requestId.trim().length === 0) {
+    return {
+      ok: false,
+      message: 'Invalid ask_response: requestId must be a non-empty string',
+    }
+  }
+  if (typeof obj.allow !== 'boolean') {
+    return {
+      ok: false,
+      message: 'Invalid ask_response: allow must be a boolean',
+    }
+  }
+  if (obj.reason !== undefined && typeof obj.reason !== 'string') {
+    return {
+      ok: false,
+      message: 'Invalid ask_response: reason must be a string',
+    }
+  }
+  const decision: SandboxAskDecision = obj.allow
+    ? true
+    : obj.reason !== undefined && obj.reason.length > 0
+      ? { allow: false, reason: obj.reason }
+      : false
+  return { ok: true, requestId: obj.requestId, decision }
+}
 
 function redactConfigForDebug(cfg: SandboxRuntimeConfig): string {
   const clone = redactSecrets(cfg) as SandboxRuntimeConfig
@@ -161,6 +234,15 @@ async function main(): Promise<void> {
       parseFd('--events-fd'),
     )
     .option(
+      '--ask-network',
+      'prompt via --events-fd and await allow/deny responses on --control-fd for unmatched network hosts',
+    )
+    .option(
+      '--ask-timeout-ms <ms>',
+      `timeout in ms per --ask-network prompt (default: ${DEFAULT_ASK_TIMEOUT_MS}, range: ${MIN_ASK_TIMEOUT_MS}..${MAX_ASK_TIMEOUT_MS})`,
+      parseAskTimeoutMs,
+    )
+    .option(
       '--check-env',
       'print JSON environment and dependency diagnostics and exit',
     )
@@ -174,31 +256,64 @@ async function main(): Promise<void> {
           c?: string
           controlFd?: number
           eventsFd?: number
+          askNetwork?: boolean
+          askTimeoutMs?: number
           checkEnv?: boolean
         },
       ) => {
         let sandboxInitialized = false
         let eventsStream: fs.WriteStream | null = null
         let unsubscribeViolations: (() => void) | null = null
+        let unsubscribeNetworkAllowed: (() => void) | null = null
 
-        const writeEvent = (event: Record<string, unknown>) => {
+        interface PendingAsk {
+          resolve: (decision: SandboxAskDecision) => void
+          timer: ReturnType<typeof setTimeout>
+        }
+        const pendingAsks = new Map<string, PendingAsk>()
+        let askChannelClosed = false
+
+        const settlePendingAsk = (
+          requestId: string,
+          decision: SandboxAskDecision,
+        ): boolean => {
+          const pending = pendingAsks.get(requestId)
+          if (!pending) return false
+          pendingAsks.delete(requestId)
+          clearTimeout(pending.timer)
+          pending.resolve(decision)
+          return true
+        }
+
+        const denyAllPendingAsks = (reason: string) => {
+          askChannelClosed = true
+          for (const requestId of [...pendingAsks.keys()]) {
+            settlePendingAsk(requestId, { allow: false, reason })
+          }
+        }
+
+        const writeEvent = (event: Record<string, unknown>): boolean => {
           if (
             !eventsStream ||
             eventsStream.destroyed ||
             !eventsStream.writable
           ) {
-            return
+            return false
           }
           try {
             eventsStream.write(`${JSON.stringify(event)}\n`)
+            return true
           } catch {
             // Ignore broken pipe / closed reader
+            return false
           }
         }
 
         const closeEventsStream = async () => {
           unsubscribeViolations?.()
           unsubscribeViolations = null
+          unsubscribeNetworkAllowed?.()
+          unsubscribeNetworkAllowed = null
           const stream = eventsStream
           eventsStream = null
           if (!stream || stream.destroyed) return
@@ -257,6 +372,17 @@ async function main(): Promise<void> {
             process.exit(0)
           }
 
+          // Fail closed if --ask-network is requested without both IPC channels.
+          if (
+            options.askNetwork &&
+            (options.eventsFd === undefined || options.controlFd === undefined)
+          ) {
+            console.error(
+              'Error: --ask-network requires both --events-fd and --control-fd.',
+            )
+            process.exit(1)
+          }
+
           // Validate command presence BEFORE initializing proxies/bridges so
           // invalid invocations never spin up resources.
           if (options.c === undefined && commandArgs.length === 0) {
@@ -285,6 +411,16 @@ async function main(): Promise<void> {
             runtimeConfig = getDefaultConfig()
           }
 
+          // Fail closed if --ask-network is requested while network isolation
+          // is disabled: no proxy runs, so interactive host approval would
+          // silently never be consulted.
+          if (options.askNetwork && runtimeConfig.network.disabled) {
+            console.error(
+              'Error: --ask-network cannot be used when network.disabled is true.',
+            )
+            process.exit(1)
+          }
+
           // Open events fd stream if requested
           if (options.eventsFd !== undefined) {
             try {
@@ -292,19 +428,80 @@ async function main(): Promise<void> {
               eventsStream = fs.createWriteStream('', { fd: options.eventsFd })
               eventsStream.on('error', err => {
                 logForDebugging(`Events fd error: ${err.message}`)
+                denyAllPendingAsks(ASK_CHANNEL_CLOSED)
+              })
+              eventsStream.on('close', () => {
+                denyAllPendingAsks(ASK_CHANNEL_CLOSED)
               })
             } catch (err) {
+              const message = err instanceof Error ? err.message : String(err)
+              if (options.askNetwork) {
+                throw new Error(
+                  `Failed to open events fd ${options.eventsFd}: ${message}`,
+                )
+              }
               logForDebugging(
-                `Failed to open events fd ${options.eventsFd}: ${err instanceof Error ? err.message : String(err)}`,
+                `Failed to open events fd ${options.eventsFd}: ${message}`,
               )
             }
           }
+
+          const askTimeoutMs = options.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS
+          const sandboxAskCallback: SandboxAskCallback | undefined =
+            options.askNetwork
+              ? async params => {
+                  if (
+                    askChannelClosed ||
+                    !eventsStream ||
+                    eventsStream.destroyed ||
+                    !eventsStream.writable
+                  ) {
+                    return { allow: false, reason: ASK_CHANNEL_CLOSED }
+                  }
+                  if (pendingAsks.size >= MAX_PENDING_ASKS) {
+                    logForDebugging(
+                      `Pending ask_network queue full (${pendingAsks.size}/${MAX_PENDING_ASKS}), denying ${params.host}:${params.port}`,
+                      { level: 'warn' },
+                    )
+                    return { allow: false, reason: 'ask-queue-full' }
+                  }
+
+                  const requestId = randomUUID()
+                  return await new Promise<SandboxAskDecision>(resolve => {
+                    const timer = setTimeout(() => {
+                      settlePendingAsk(requestId, {
+                        allow: false,
+                        reason: 'ask-timeout',
+                      })
+                    }, askTimeoutMs)
+                    timer.unref()
+
+                    pendingAsks.set(requestId, { resolve, timer })
+
+                    const wrote = writeEvent({
+                      type: 'ask_network',
+                      requestId,
+                      host: params.host,
+                      ...(params.port !== undefined
+                        ? { port: params.port }
+                        : {}),
+                      timestamp: new Date().toISOString(),
+                    })
+                    if (!wrote) {
+                      settlePendingAsk(requestId, {
+                        allow: false,
+                        reason: ASK_CHANNEL_CLOSED,
+                      })
+                    }
+                  })
+                }
+              : undefined
 
           // Initialize sandbox with config
           logForDebugging('Initializing sandbox...')
           await SandboxManager.initialize(
             runtimeConfig,
-            undefined,
+            sandboxAskCallback,
             options.eventsFd !== undefined,
           )
           sandboxInitialized = true
@@ -324,18 +521,77 @@ async function main(): Promise<void> {
                   timestamp: v.timestamp.toISOString(),
                 })
               })
+            unsubscribeNetworkAllowed = SandboxManager.onNetworkAllowed(e => {
+              writeEvent({
+                type: 'network_allowed',
+                host: e.host,
+                port: e.port,
+                source: e.source,
+                ...(e.rule !== undefined ? { rule: e.rule } : {}),
+                ...(e.command !== undefined ? { command: e.command } : {}),
+                timestamp: e.timestamp.toISOString(),
+              })
+            })
           }
 
           // Set up control fd for dynamic config updates if specified
+          let controlStream: Readable | null = null
           if (options.controlFd !== undefined) {
             try {
-              // `fd` wins over `path`; the empty string is a required placeholder.
-              const controlStream = fs.createReadStream('', {
-                fd: options.controlFd,
-              })
+              controlStream = openControlStream(options.controlFd)
               controlStream.setEncoding('utf8')
 
               const applyControlLine = (line: string) => {
+                if (!line.trim()) {
+                  return
+                }
+
+                let parsed: unknown
+                try {
+                  parsed = JSON.parse(line)
+                } catch {
+                  writeEvent({
+                    type: 'config_error',
+                    message: 'Invalid config JSON',
+                  })
+                  // Only log non-empty lines that failed to parse; omit raw
+                  // line contents so credentials in malformed JSON aren't logged.
+                  logForDebugging(
+                    `Invalid config on control fd (ignored, ${line.length} bytes)`,
+                  )
+                  return
+                }
+
+                if (
+                  typeof parsed === 'object' &&
+                  parsed !== null &&
+                  !Array.isArray(parsed) &&
+                  (parsed as Record<string, unknown>).type === 'ask_response'
+                ) {
+                  const res = parseAskResponse(
+                    parsed as Record<string, unknown>,
+                  )
+                  if (!res.ok) {
+                    writeEvent({ type: 'config_error', message: res.message })
+                    logForDebugging(
+                      `Invalid ask_response on control fd (ignored): ${res.message}`,
+                      { level: 'warn' },
+                    )
+                    return
+                  }
+                  const matched = settlePendingAsk(res.requestId, res.decision)
+                  if (matched) {
+                    logForDebugging(
+                      `Resolved ask_network ${res.requestId}: allow=${res.decision === true}`,
+                    )
+                  } else {
+                    logForDebugging(
+                      `Ignoring ask_response for unknown or expired requestId ${res.requestId}`,
+                    )
+                  }
+                  return
+                }
+
                 const newConfig = loadConfigFromString(line)
                 if (newConfig) {
                   try {
@@ -353,13 +609,11 @@ async function main(): Promise<void> {
                       { level: 'warn' },
                     )
                   }
-                } else if (line.trim()) {
+                } else {
                   writeEvent({
                     type: 'config_error',
                     message: 'Invalid config JSON',
                   })
-                  // Only log non-empty lines that failed to parse; omit raw
-                  // line contents so credentials in malformed JSON aren't logged.
                   logForDebugging(
                     `Invalid config on control fd (ignored, ${line.length} bytes)`,
                   )
@@ -400,18 +654,29 @@ async function main(): Promise<void> {
               controlStream.on('end', () => {
                 const line = buffer.replace(/\r$/, '')
                 if (!discarding && line.trim()) applyControlLine(line)
+                denyAllPendingAsks(ASK_CHANNEL_CLOSED)
               })
               controlStream.on('error', err => {
                 logForDebugging(`Control fd error: ${err.message}`)
+                denyAllPendingAsks(ASK_CHANNEL_CLOSED)
               })
-              process.on('exit', () => controlStream.destroy())
+              controlStream.on('close', () => {
+                denyAllPendingAsks(ASK_CHANNEL_CLOSED)
+              })
+              process.on('exit', () => controlStream?.destroy())
 
               logForDebugging(
                 `Listening for config updates on fd ${options.controlFd}`,
               )
             } catch (err) {
+              const message = err instanceof Error ? err.message : String(err)
+              if (options.askNetwork) {
+                throw new Error(
+                  `Failed to open control fd ${options.controlFd}: ${message}`,
+                )
+              }
               logForDebugging(
-                `Failed to open control fd ${options.controlFd}: ${err instanceof Error ? err.message : String(err)}`,
+                `Failed to open control fd ${options.controlFd}: ${message}`,
               )
             }
           }
@@ -445,6 +710,8 @@ async function main(): Promise<void> {
 
           // Handle process exit
           child.on('exit', async (code, signal) => {
+            denyAllPendingAsks(ASK_CHANNEL_CLOSED)
+            controlStream?.destroy()
             writeEvent({ type: 'exit', code, signal })
             // Clean up bwrap mount point artifacts and await async session
             // teardown (unix sockets, CA temp dirs, masked file store).
@@ -466,6 +733,7 @@ async function main(): Promise<void> {
           })
 
           child.on('error', async error => {
+            denyAllPendingAsks(ASK_CHANNEL_CLOSED)
             await closeEventsStream()
             console.error(`Failed to execute command: ${error.message}`)
             if (sandboxInitialized) {
@@ -477,13 +745,16 @@ async function main(): Promise<void> {
 
           // Handle cleanup on interrupt
           process.on('SIGINT', () => {
+            denyAllPendingAsks(ASK_CHANNEL_CLOSED)
             child.kill('SIGINT')
           })
 
           process.on('SIGTERM', () => {
+            denyAllPendingAsks(ASK_CHANNEL_CLOSED)
             child.kill('SIGTERM')
           })
         } catch (error) {
+          denyAllPendingAsks(ASK_CHANNEL_CLOSED)
           await closeEventsStream()
           console.error(
             `Error: ${error instanceof Error ? error.message : String(error)}`,

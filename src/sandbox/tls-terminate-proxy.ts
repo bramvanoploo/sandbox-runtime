@@ -57,6 +57,7 @@ import {
   prepareBodySubstitution,
   type GetBodySubstitutions,
 } from './body-substitution.js'
+import { wireLookupToAllowed } from './resolved-address-guard.js'
 
 /**
  * True if `buf` starts with a TLS Handshake record header.
@@ -201,6 +202,8 @@ export type TerminateTarget = {
   maxSigv4BodyBytes?: number
   /** Invoked once when the terminated tunnel closes (for active tunnel accounting). */
   onClose?: () => void
+  /** Optional callback invoked once the tunnel clears proxy checks and the resolved-address guard. */
+  onAllowed?: () => void
 }
 
 export function terminateAndForward(
@@ -577,8 +580,10 @@ async function forwardUpstream(
   const parentUrl = resolveParentProxyUrl(parentProxy, target.hostname, {
     isHttps: true,
   })
+  const onAllowed = target.onAllowed
   let upstream: ReturnType<typeof httpsRequest>
   if (parentUrl) {
+    onAllowed?.()
     let tunnelSocket: Socket
     try {
       tunnelSocket = await connectViaParentProxy(
@@ -684,6 +689,11 @@ async function forwardUpstream(
       handleUpRes,
     )
   } else {
+    const effectiveLookup = wireLookupToAllowed(
+      lookup,
+      target.hostname,
+      onAllowed,
+    )
     upstream = httpsRequest(
       {
         host: target.hostname,
@@ -693,7 +703,7 @@ async function forwardUpstream(
         headers: fwdHeaders,
         ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
         ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
-        ...(lookup ? { lookup } : {}),
+        ...(effectiveLookup ? { lookup: effectiveLookup } : {}),
         agent: upstreamAgent,
       },
       handleUpRes,
@@ -717,6 +727,7 @@ async function forwardUpstream(
       assignedSock = sock
       if (connectedUpstreamSockets.has(sock)) {
         clearHsTimer()
+        onAllowed?.()
         return
       }
       const tlsSock = sock as TLSSocket
@@ -730,6 +741,7 @@ async function forwardUpstream(
     upstream.once('response', () => {
       if (assignedSock) connectedUpstreamSockets.add(assignedSock)
       clearHsTimer()
+      onAllowed?.()
     })
     upstream.once('error', clearHsTimer)
     upstream.once('close', clearHsTimer)

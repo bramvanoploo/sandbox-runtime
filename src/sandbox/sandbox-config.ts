@@ -638,6 +638,12 @@ export const CredentialsConfigSchema = z
  */
 export const NetworkConfigSchema = z
   .object({
+    disabled: z
+      .boolean()
+      .optional()
+      .describe(
+        'Disable outbound network policy enforcement and proxy routing. When true, no local HTTP/SOCKS proxy or Linux socat bridge is started, Linux omits --unshare-net and proxy env vars, and macOS Seatbelt allows network access directly (TCP/UDP/WebRTC). Domain/port allow/deny rules and parentProxy are ignored; incompatible proxy features (tlsTerminate, mitmProxy, filterRequest, httpProxyPort, socksProxyPort, and credentials with mode "mask") are rejected. Filesystem, device, credential-deny, capability, and Unix-socket/seccomp restrictions still apply.',
+      ),
     allowedDomains: z
       .array(networkAllowedRuleSchema)
       .describe(
@@ -1137,6 +1143,49 @@ export const SandboxRuntimeConfigSchema = z
       })
     }
 
+    if (cfg.network.disabled) {
+      const incompatible: [
+        (
+          | 'tlsTerminate'
+          | 'mitmProxy'
+          | 'filterRequest'
+          | 'httpProxyPort'
+          | 'socksProxyPort'
+        ),
+        string,
+      ][] = [
+        [
+          'tlsTerminate',
+          'network.tlsTerminate cannot be used when network.disabled is true (no proxy runs to terminate TLS).',
+        ],
+        [
+          'mitmProxy',
+          'network.mitmProxy cannot be used when network.disabled is true (no proxy runs to route through the MITM proxy).',
+        ],
+        [
+          'filterRequest',
+          'network.filterRequest cannot be used when network.disabled is true (no proxy runs to inspect requests).',
+        ],
+        [
+          'httpProxyPort',
+          'network.httpProxyPort cannot be used when network.disabled is true.',
+        ],
+        [
+          'socksProxyPort',
+          'network.socksProxyPort cannot be used when network.disabled is true.',
+        ],
+      ]
+      for (const [key, message] of incompatible) {
+        if (cfg.network[key] !== undefined) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['network', key],
+            message,
+          })
+        }
+      }
+    }
+
     const creds = cfg.credentials
     if (!creds) return
 
@@ -1168,13 +1217,13 @@ export const SandboxRuntimeConfigSchema = z
     // reachable host), so absence is fine. An *explicit* empty list is
     // rejected — "mask but never inject" is self-contradictory and almost
     // certainly a config mistake. Applies to both env vars and files.
-    let hasMasked = false
+    const hasMasked = hasMaskedCredentials(creds)
     const checkMaskedEntry = (
       entry: { mode: string; injectHosts?: string[] },
       path: (string | number)[],
     ) => {
       if (entry.mode !== 'mask') return
-      hasMasked = true
+      if (cfg.network.disabled) return
       if (entry.injectHosts) {
         checkSubset(entry.injectHosts, [...path, 'injectHosts'])
       }
@@ -1282,10 +1331,19 @@ export const SandboxRuntimeConfigSchema = z
       }
     }
 
-    // Masked credentials require the TLS-terminated proxy path so the real
-    // value is only sent to a cert-verified upstream. allowPlaintextInject
-    // is the explicit escape hatch.
-    if (
+    // Masked credentials require a running proxy to substitute sentinels on
+    // egress (and TLS termination by default so the real value is only sent to
+    // a cert-verified upstream).
+    if (hasMasked && cfg.network.disabled) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['credentials'],
+        message:
+          'Credential masking (mode: "mask") cannot be used when ' +
+          'network.disabled is true (no proxy runs to substitute sentinels). ' +
+          'Use mode: "deny" or enable network isolation.',
+      })
+    } else if (
       hasMasked &&
       cfg.network.tlsTerminate === undefined &&
       !creds.allowPlaintextInject
@@ -1329,3 +1387,19 @@ export type IgnoreViolationsConfig = z.infer<
 export type SeccompConfig = z.infer<typeof SeccompConfigSchema>
 export type CapabilitiesConfig = z.infer<typeof CapabilitiesConfigSchema>
 export type SandboxRuntimeConfig = z.infer<typeof SandboxRuntimeConfigSchema>
+
+/**
+ * True when any credential entry uses mode "mask" — masked entries need a
+ * running proxy to substitute sentinels on egress. Single source of this
+ * question for the schema, the manager (per-call configs), and callers that
+ * must fail closed.
+ */
+export function hasMaskedCredentials(
+  credentials: CredentialsConfig | undefined,
+): boolean {
+  if (!credentials) return false
+  return (
+    (credentials.envVars ?? []).some(v => v.mode === 'mask') ||
+    (credentials.files ?? []).some(f => f.mode === 'mask')
+  )
+}

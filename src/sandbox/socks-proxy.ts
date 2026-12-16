@@ -1,4 +1,4 @@
-import type { LookupFunction, Socket } from 'net'
+import { type LookupFunction, type Socket } from 'net'
 import { createServer } from '@pondwader/socks5-server'
 import { logForDebugging } from '../utils/debug.js'
 import { decodeProxyUser, verifyProxyToken } from './proxy-auth.js'
@@ -10,6 +10,8 @@ import {
   isValidHost,
   resolveParentProxyUrl,
 } from './parent-proxy.js'
+import { wireLookupToAllowed } from './resolved-address-guard.js'
+import { type NetworkFilterVerdict, onAllowedOf } from './filter-verdict.js'
 
 const SOCKS_HANDSHAKE_TIMEOUT_MS = 30_000
 const MAX_EARLY_BUFFER_BYTES = 64 * 1024
@@ -19,7 +21,7 @@ export interface SocksProxyServerOptions {
     port: number,
     host: string,
     commandId?: string,
-  ): Promise<boolean> | boolean
+  ): Promise<NetworkFilterVerdict> | NetworkFilterVerdict
 
   /**
    * Optional upstream HTTP proxy. When present, SOCKS CONNECT requests are
@@ -89,6 +91,7 @@ export function createSocksProxyServer(
   }
 
   const connCommandIds = new WeakMap<object, string | undefined>()
+  const connOnAllowed = new WeakMap<object, () => void>()
 
   if (options.proxyAuthToken) {
     // Same credential shape as the HTTP proxy's checkAuth (proxy-auth.ts).
@@ -136,17 +139,23 @@ export function createSocksProxyServer(
 
       logForDebugging(`Connection request to ${hostname}:${port}`)
 
-      const allowed = await options.filter(
+      const verdict = await options.filter(
         port,
         hostname,
         connCommandIds.get(conn),
       )
+      const allowed = typeof verdict === 'boolean' ? verdict : verdict.allowed
 
       if (!allowed) {
         logForDebugging(`Connection blocked to ${hostname}:${port}`, {
           level: 'error',
         })
         return false
+      }
+
+      const verdictOnAllowed = onAllowedOf(verdict)
+      if (verdictOnAllowed) {
+        connOnAllowed.set(conn, verdictOnAllowed)
       }
 
       logForDebugging(`Connection allowed to ${hostname}:${port}`)
@@ -198,6 +207,10 @@ export function createSocksProxyServer(
       upstreamRef?.destroy()
     })
 
+    // The manager's allowVerdict closure already dedupes repeated calls.
+    const onAllowed = connOnAllowed.get(conn)
+    connOnAllowed.delete(conn)
+
     // SOCKS is an opaque TCP tunnel — semantically identical to HTTP
     // CONNECT — so always prefer HTTPS_PROXY if set, regardless of dest port.
     const parentUrl = resolveParentProxyUrl(options.getParentProxy?.(), host, {
@@ -205,9 +218,19 @@ export function createSocksProxyServer(
     })
 
     const dialLookup = options.lookupForPort?.(port) ?? options.lookup
-    const open = parentUrl
-      ? connectViaParentProxy(parentUrl, host, port, dialAc.signal)
-      : dialDirect(host, port, undefined, dialAc.signal, dialLookup)
+    let open: Promise<Socket>
+    if (parentUrl) {
+      onAllowed?.()
+      open = connectViaParentProxy(parentUrl, host, port, dialAc.signal)
+    } else {
+      open = dialDirect(
+        host,
+        port,
+        undefined,
+        dialAc.signal,
+        wireLookupToAllowed(dialLookup, host, onAllowed),
+      )
+    }
 
     open
       .then(upstream => {

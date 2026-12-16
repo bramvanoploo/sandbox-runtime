@@ -23,6 +23,9 @@ srt --control-fd 3 3<updates.jsonl my-agent
 # Stream structured NDJSON lifecycle & violation events over an events fd
 srt --events-fd 4 4>events.jsonl my-agent
 
+# Interactive network prompts: blocked requests wait for allow/deny over the control fd
+srt --events-fd 3 --control-fd 4 --ask-network my-agent
+
 # Check CLI version (from package.json)
 srt --version
 
@@ -34,6 +37,8 @@ srt --check-env --settings /path/to/srt-settings.json
 - **`--check-env`:** Emits `{ version, dependencies, hostEnvironment, resolvedCapabilities? }` (`resolvedCapabilities` is included when any capability is enabled and carries `warnings` and `envPassthrough`).
 - **`--events-fd <fd>`:** Enables OS violation monitoring and streams newline-delimited JSON events (`ready`, `violation`, `config_updated`, `config_error`, and `exit`), flushing cleanly on exit while forwarding `SIGINT`/`SIGTERM` to the child process.
 - **`--control-fd <fd>` / `--events-fd <fd>`:** descriptors must be `>= 3` (reserved stdio `0-2` are rejected at startup); control updates are capped at 1 MiB per line — an oversized line emits `config_error` and the reader resyncs at the next newline.
+- **`--ask-network`:** Host-interactive mode. Each request not covered by `allowedDomains` emits an `ask_network` event and blocks until the host writes an `ask_response` (`{ type: "ask_response", requestId, allow, reason? }`) on the control fd; `allow: false` denies with `reason` as the violation line. Requires both `--events-fd` and `--control-fd` (fails closed at startup if either is missing). Pending prompts fail closed with `ask-channel-closed` on control-fd EOF or process signals.
+- **`--ask-timeout-ms <ms>`:** Per-prompt timeout for `--ask-network` (default `30000`, range `1000`–`300000`); on expiry the prompt fails closed with an `ask-timeout` violation.
 
 Flags appearing after the command name (e.g. `srt node -v`) are passed through to the child command rather than parsed by `srt`.
 
@@ -108,11 +113,13 @@ await sandbox.reset()
 
 Each instance owns its proxy ports, credentials, permissions, and violation store, so updating or resetting one instance does not affect another. Do not share an instance across independent sessions.
 
-**Dynamic updates:** `updateConfig(newConfig)` hot-swaps `network.allowedDomains`/`deniedDomains`, port rules, `network.parentProxy`, `tlsTerminate` request/response hardening (even on open keep-alive tunnels), and `credentials` `injectHosts`/AWS pairs for already-running sandboxed children — the proxies read config per request, so no rebind is needed. Proxy topology (`network.httpProxyPort`/`socksProxyPort`), `network.tlsTerminate` enable/disable or CA paths, `network.allowUnauthenticatedSocksProxy`, and `mitmProxy` (while `tlsTerminate` CA is active) are fixed at `initialize()`: changing them throws — call `reset()` + `initialize()` to apply a new topology.
+**Dynamic updates:** `updateConfig(newConfig)` hot-swaps `network.allowedDomains`/`deniedDomains`, port rules, `network.parentProxy`, `tlsTerminate` request/response hardening (even on open keep-alive tunnels), and `credentials` `injectHosts`/AWS pairs for already-running sandboxed children — the proxies read config per request, so no rebind is needed. Proxy topology (`network.httpProxyPort`/`socksProxyPort`), `network.tlsTerminate` enable/disable or CA paths, `network.allowUnauthenticatedSocksProxy`, and `mitmProxy` (while `tlsTerminate` CA is active) are fixed at `initialize()`: changing them throws — call `reset()` + `initialize()` to apply a new topology. `network.disabled` also cannot change after `initialize()`.
+
+**Allowed-network telemetry:** `onNetworkAllowed(callback)` subscribes to live `network_allowed` events (`NetworkAllowedEvent`: `host`, `port`, `timestamp`, `source` — `'allowlist' | 'command-allowlist' | 'ask-callback'`, optional `rule` and `command`) emitted only after a request clears both the host/port filter and the resolved-address guard, so DNS-rebinding-blocked hosts never emit one. Returns an unsubscribe function; listeners are isolated from each other and cleared on `reset()`.
 
 ### Key Exports
 
-- **Managers & tracking:** `SandboxManager`, `createSandboxManager`, `SandboxInitializeConflictError`, `ISandboxManager` (including `registerCommandNetworkLists` / `unregisterCommandNetworkLists`, `askCallbackDenyReason: true`, `getAwsPairRegistry`), `WrapWithSandboxOptions`, `SandboxViolationStore` (including `.onViolation()` for live event streaming), `sanitizeDenialReason`, `MAX_DENIAL_REASON_LENGTH`, `SandboxViolationEvent`, `SandboxViolationKind`, `NetworkDenialReason`
+- **Managers & tracking:** `SandboxManager`, `createSandboxManager`, `SandboxInitializeConflictError`, `ISandboxManager` (including `registerCommandNetworkLists` / `unregisterCommandNetworkLists`, `askCallbackDenyReason: true`, `getAwsPairRegistry`, `onNetworkAllowed`), `WrapWithSandboxOptions`, `NetworkAllowedSource`, `NetworkAllowedEvent`, `NetworkAllowedCallback`, `SandboxViolationStore` (including `.onViolation()` for live event streaming), `sanitizeDenialReason`, `MAX_DENIAL_REASON_LENGTH`, `SandboxViolationEvent`, `SandboxViolationKind`, `NetworkDenialReason`
 - **Config types & schemas:** `SandboxRuntimeConfig`, `NetworkConfig`, `FilesystemConfig`, `FilesystemPathEntry`, `GitConfig`, `CapabilitiesConfig`, `CredentialsConfig`, `CredentialFileConfig`, `CredentialEnvVarConfig`, `AwsPairConfig`, `Sigv4Config`, `CredentialMode`, `IgnoreViolationsConfig` (and corresponding `*Schema` Zod validators)
 - **Capabilities & host detection:** `detectHostEnvironment`, `resolveCapabilities`, `HostEnvironmentInfo`, `LinuxHostEnvironment`, `ResolvedCapabilities`, `CapabilityResolutionWarning`, `CapabilityWarningCode`, `MacOSDeviceFlags`
 - **Network rule parsing & resolved-address guard:** `parseNetworkPattern`, `matchesNetworkRule`, `ParsedNetworkPattern`, `ResolvedAddressDeniedError`, `isResolvedAddressDenied`

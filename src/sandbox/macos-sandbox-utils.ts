@@ -1165,6 +1165,12 @@ function generateSandboxProfile({
   profile.push('; Network')
   if (!needsNetworkRestriction) {
     profile.push('(allow network*)')
+    if (
+      allowAllUnixSockets ||
+      (allowUnixSockets && allowUnixSockets.length > 0)
+    ) {
+      profile.push('(allow system-socket (socket-domain AF_UNIX))')
+    }
   } else {
     // Allow local binding if requested.
     //
