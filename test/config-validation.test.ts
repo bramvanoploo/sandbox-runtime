@@ -2247,5 +2247,150 @@ describe('Config Validation', () => {
         }).success,
       ).toBe(false)
     })
+
+    test('validates Tier 1 & Tier 2 network, filesystem, git, and credential options strictly', () => {
+      const valid = SandboxRuntimeConfigSchema.safeParse({
+        network: {
+          allowedDomains: ['api.example.com'],
+          deniedDomains: ['blocked.example.com'],
+          deniedDomainReasons: {
+            'blocked.example.com': 'Policy violation',
+          },
+          deniedResolvedAddresses: ['10.0.0.0/8', 'fc00::/7'],
+          allowPlaintextHeaderSet: true,
+          stripResponseHeaders: ['Set-Cookie', 'X-Debug-Info'],
+          refuseOpaqueTunnels: true,
+          requireHostMatch: true,
+          ambiguousRequestTarget: 'refuse',
+          tlsTerminate: {
+            maxTunnels: 64,
+            handshakeTimeoutMs: 5000,
+          },
+        },
+        filesystem: {
+          denyRead: [{ path: '/tmp/[secret]', literal: true }],
+          allowRead: [{ path: '/tmp/[secret]/pub', literal: true }],
+          allowWrite: [{ path: '/tmp/[work]', literal: true }],
+          denyWrite: [{ path: '/tmp/[work]/.env', literal: true }],
+          allowGitConfig: true,
+        },
+        git: { safeDirectories: ['/repo', '*'] },
+        mandatoryDenySearchDepth: 4,
+        credentials: {
+          envVars: [
+            { name: 'MY_AKID', mode: 'mask' },
+            { name: 'MY_SECRET', mode: 'mask' },
+          ],
+          awsPairs: [
+            {
+              accessKeyIdVar: 'MY_AKID',
+              secretAccessKeyVar: 'MY_SECRET',
+              sessionTokenVar: 'MY_TOKEN',
+            },
+          ],
+          sigv4: {
+            streaming: 'deny',
+            presigned: 'passthrough',
+            sigv4a: 'deny',
+          },
+        },
+      })
+      expect(valid.success).toBe(true)
+
+      const base = {
+        network: { allowedDomains: ['api.example.com'], deniedDomains: [] },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+      }
+
+      // Invalid stripResponseHeaders token
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: { ...base.network, stripResponseHeaders: ['Bad Header:'] },
+        }).success,
+      ).toBe(false)
+
+      // Invalid ambiguousRequestTarget enum
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: { ...base.network, ambiguousRequestTarget: 'ignore' },
+        }).success,
+      ).toBe(false)
+
+      // Invalid tlsTerminate bounds
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: { ...base.network, tlsTerminate: { maxTunnels: 0 } },
+        }).success,
+      ).toBe(false)
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          network: {
+            ...base.network,
+            tlsTerminate: { handshakeTimeoutMs: 50 },
+          },
+        }).success,
+      ).toBe(false)
+
+      // Invalid mandatoryDenySearchDepth bounds
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          mandatoryDenySearchDepth: -1,
+        }).success,
+      ).toBe(false)
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          mandatoryDenySearchDepth: 11,
+        }).success,
+      ).toBe(false)
+
+      // Strict unknown-key checks on git, awsPairs, sigv4
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          git: { safeDirectories: [], unknownKey: true },
+        }).success,
+      ).toBe(false)
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          credentials: {
+            awsPairs: [
+              {
+                accessKeyIdVar: 'A',
+                secretAccessKeyVar: 'B',
+                extra: 'nope',
+              },
+            ],
+          },
+        }).success,
+      ).toBe(false)
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          credentials: { sigv4: { streaming: 'allow' } },
+        }).success,
+      ).toBe(false)
+
+      // AwsPairConfigSchema enforces valid POSIX env var names
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          credentials: {
+            awsPairs: [
+              {
+                accessKeyIdVar: 'BAD=NAME',
+                secretAccessKeyVar: 'AWS_SECRET_ACCESS_KEY',
+              },
+            ],
+          },
+        }).success,
+      ).toBe(false)
+    })
   })
 })

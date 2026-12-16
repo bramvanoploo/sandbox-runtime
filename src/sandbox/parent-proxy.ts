@@ -20,6 +20,7 @@ import type { IncomingHttpHeaders } from 'node:http'
 import { BlockList, connect as netConnect, isIP } from 'node:net'
 import { connect as tlsConnect } from 'node:tls'
 import { URL } from 'node:url'
+import { isLoopbackAddress, mappedIPv4 } from './address.js'
 import { logForDebugging } from '../utils/debug.js'
 import type { ParentProxyConfig } from './sandbox-config.js'
 
@@ -205,7 +206,7 @@ export function shouldBypassParentProxy(
   if (h === 'localhost') return true
   const fam = isIP(h)
   if (fam) {
-    if (LOOPBACK.check(h, fam === 6 ? 'ipv6' : 'ipv4')) return true
+    if (isLoopbackAddress(h)) return true
   }
 
   if (resolved.noProxy.all) return true
@@ -225,14 +226,6 @@ export function shouldBypassParentProxy(
   }
   return false
 }
-
-const LOOPBACK = (() => {
-  const bl = new BlockList()
-  bl.addSubnet('127.0.0.0', 8, 'ipv4')
-  bl.addAddress('::1', 'ipv6')
-  bl.addSubnet('::ffff:127.0.0.0', 104, 'ipv6') // v4-mapped loopback
-  return bl
-})()
 
 /**
  * Pick which parent proxy URL to use for a given destination.
@@ -517,19 +510,7 @@ export function canonicalizeHost(h: string): string | undefined {
     const stripped = stripBrackets(out).replace(/\.$/, '')
     // Unwrap IPv4-mapped IPv6 addresses (e.g. ::ffff:a9fe:a9fe or
     // ::ffff:169.254.169.254) so IPv4 deniedDomains / NO_PROXY rules apply.
-    const v4MappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(
-      stripped,
-    )
-    if (v4MappedHex) {
-      const hi = parseInt(v4MappedHex[1]!, 16)
-      const lo = parseInt(v4MappedHex[2]!, 16)
-      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
-    }
-    const v4MappedDot = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(stripped)
-    if (v4MappedDot) {
-      return v4MappedDot[1]!
-    }
-    return stripped
+    return mappedIPv4(stripped) ?? stripped
   } catch {
     return undefined
   }

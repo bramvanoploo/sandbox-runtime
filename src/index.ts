@@ -2,10 +2,17 @@
 export {
   SandboxManager,
   createSandboxManager,
+  SandboxInitializeConflictError,
   type ISandboxManager,
+  type WrapWithSandboxOptions,
 } from './sandbox/sandbox-manager.js'
-export { SandboxViolationStore } from './sandbox/sandbox-violation-store.js'
+export {
+  SandboxViolationStore,
+  sanitizeDenialReason,
+  MAX_DENIAL_REASON_LENGTH,
+} from './sandbox/sandbox-violation-store.js'
 export type {
+  SandboxViolationCallback,
   SandboxViolationEvent,
   SandboxViolationKind,
   NetworkDenialReason,
@@ -16,10 +23,14 @@ export type {
   SandboxRuntimeConfig,
   NetworkConfig,
   FilesystemConfig,
+  FilesystemPathEntry,
+  GitConfig,
   CapabilitiesConfig,
   CredentialsConfig,
   CredentialFileConfig,
   CredentialEnvVarConfig,
+  AwsPairConfig,
+  Sigv4Config,
   CredentialMode,
   IgnoreViolationsConfig,
 } from './sandbox/sandbox-config.js'
@@ -28,8 +39,12 @@ export {
   SandboxRuntimeConfigSchema,
   NetworkConfigSchema,
   FilesystemConfigSchema,
+  FilesystemPathEntrySchema,
+  GitConfigSchema,
   CapabilitiesConfigSchema,
   CredentialsConfigSchema,
+  AwsPairConfigSchema,
+  Sigv4ConfigSchema,
   IgnoreViolationsConfigSchema,
 } from './sandbox/sandbox-config.js'
 
@@ -45,16 +60,21 @@ export {
   type ResolvedCapabilities,
 } from './sandbox/resolve-capabilities.js'
 
-// Network rule parsing
+// Network rule parsing & resolved-address guard
 export {
   parseNetworkPattern,
   matchesNetworkRule,
   type ParsedNetworkPattern,
 } from './sandbox/domain-pattern.js'
+export {
+  ResolvedAddressDeniedError,
+  isResolvedAddressDenied,
+} from './sandbox/resolved-address-guard.js'
 
 // Schema types and utilities
 export type {
   SandboxAskCallback,
+  SandboxAskDecision,
   FsReadRestrictionConfig,
   FsWriteRestrictionConfig,
   CredentialRestrictionConfig,
@@ -67,6 +87,7 @@ export type {
   FilterRequestCallback,
   RequestDecision,
   MutateForwardedHeaders,
+  AmbiguousRequestTargetMode,
 } from './sandbox/request-filter.js'
 
 // Platform-specific utilities
@@ -74,6 +95,7 @@ export { type SandboxDependencyCheck } from './sandbox/linux-sandbox-utils.js'
 
 // Utility functions
 export { getDefaultWritePaths } from './sandbox/sandbox-utils.js'
+export { writeRootsOf } from './sandbox/path-entries.js'
 
 // Platform utilities
 export { getWslVersion } from './utils/platform.js'

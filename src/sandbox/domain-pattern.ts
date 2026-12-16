@@ -119,9 +119,9 @@ export function parseNetworkPattern(raw: string): ParsedNetworkPattern | null {
   if (parts.length < 2 || !parts.every(p => DNS_LABEL_RE.test(p))) {
     return null
   }
-  // Reject all-numeric multi-label strings (e.g. 999.999.999.999) — valid IPv4
-  // was already handled above, and DNS forbids all-numeric TLDs.
-  if (parts.every(p => /^\d+$/.test(p))) {
+  // Reject all-numeric TLDs (e.g. 999.999.999.999 or hex IPv4 0x7f.0.0.1) —
+  // valid IPv4 was already handled above, and RFC 1123/3696 forbid numeric TLDs.
+  if (/^\d+$/.test(parts[parts.length - 1]!)) {
     return null
   }
 
@@ -185,6 +185,32 @@ export function matchesNetworkRule(
   if (!parsed) return false
   if (parsed.port !== undefined && parsed.port !== port) return false
   return matchHostPattern(hostname, parsed.host)
+}
+
+export interface IpLiteralRule {
+  range: string
+  port?: number
+}
+
+/**
+ * Extract IP-literal entries (with optional `:port`) from a list of network
+ * rules (`allowedDomains` or `deniedDomains`). Hostname and wildcard entries
+ * are ignored.
+ */
+export function ipLiteralRules(patterns: readonly string[]): IpLiteralRule[] {
+  const out: IpLiteralRule[] = []
+  for (const pattern of patterns) {
+    const parsed = parseNetworkPattern(pattern)
+    if (!parsed) continue
+    if (isIP(parsed.host) !== 0) {
+      out.push(
+        parsed.port !== undefined
+          ? { range: parsed.host, port: parsed.port }
+          : { range: parsed.host },
+      )
+    }
+  }
+  return out
 }
 
 /**

@@ -40,17 +40,22 @@ src/
     ├── sandbox-utils.ts              # Shared sandbox helpers & env sanitization
     ├── sandbox-temp-dir.ts           # Private temp dir & unix socket paths
     ├── resolve-capabilities.ts       # Capabilities → concrete OS rules & host detection
-    ├── domain-pattern.ts             # Domain allowlist/denylist matching
-    ├── http-proxy.ts                 # HTTP/HTTPS filtering proxy
+    ├── path-entries.ts               # Literal vs glob filesystem path entry helpers
+    ├── address.ts                    # IP-literal / CIDR BlockList & embedded-IPv4 helpers
+    ├── resolved-address-guard.ts     # Dial-time DNS rebinding / SSRF / CIDR guard
+    ├── domain-pattern.ts             # Domain allowlist/denylist & host:port matching
+    ├── http-proxy.ts                 # HTTP/HTTPS filtering & hardened proxy
     ├── socks-proxy.ts                # SOCKS5 filtering proxy
     ├── mux-proxy.ts                  # Port-multiplexed HTTP/SOCKS5 front-end
     ├── parent-proxy.ts               # Upstream/parent HTTP proxy chaining
-    ├── proxy-auth.ts                 # Per-session proxy authentication tokens
-    ├── tls-terminate-proxy.ts        # In-process TLS termination for filterRequest
-    ├── request-filter.ts             # Per-request inspection & header mutation
+    ├── proxy-auth.ts                 # Per-session proxy tokens & commandId usernames
+    ├── tls-terminate-proxy.ts        # In-process TLS termination, SigV4 & body substitution
+    ├── request-filter.ts             # Per-request inspection, Host/target hardening & header edits
+    ├── body-substitution.ts          # Streaming sentinel→real request body substitution
+    ├── aws-sigv4.ts                  # AWS SigV4 classification, canonicalization & signing
     ├── mitm-ca.ts                    # MITM CA loading & ephemeral CA generation
     ├── mitm-leaf.ts                  # Per-host leaf certificate minting
-    ├── credential-*.ts               # Credential decode/extract/mask/sentinel
+    ├── credential-*.ts               # Credential decode/extract/mask/sentinel/AWS pairs
     ├── generate-seccomp-filter.ts    # Linux seccomp BPF filter loader
     ├── linux-sandbox-utils.ts        # Linux bubblewrap + seccomp
     ├── linux-violation-monitor.ts    # Linux seccomp observe-socket monitor

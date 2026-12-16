@@ -3,7 +3,12 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { getPlatform, getWslVersion, type Platform } from '../utils/platform.js'
 import type { SandboxRuntimeConfig } from './sandbox-config.js'
-import { expandGlobPattern, expandTilde } from './sandbox-utils.js'
+import {
+  containsGlobChars,
+  expandGlobPattern,
+  expandTilde,
+} from './sandbox-utils.js'
+import type { FilesystemPathEntry } from './path-entries.js'
 
 export interface LinuxHostEnvironment {
   displayServer: 'wayland' | 'x11' | 'xwayland' | 'none'
@@ -61,9 +66,28 @@ export interface ResolvedCapabilities {
   macosDevices: MacOSDeviceFlags
 }
 
-function addUnique(arr: string[], value: string): void {
+function addUnique<T>(arr: T[], value: T): void {
   if (!arr.includes(value)) {
     arr.push(value)
+  }
+}
+
+/**
+ * Append a concrete host-discovered filesystem path, wrapping it as
+ * `{ path, literal: true }` when it contains glob metacharacters so Linux
+ * glob stripping/expansion and macOS regex compilation never misinterpret it.
+ */
+function addUniquePath(arr: FilesystemPathEntry[], value: string): void {
+  const entry: FilesystemPathEntry = containsGlobChars(value)
+    ? { path: value, literal: true }
+    : value
+  const alreadyPresent = arr.some(existing =>
+    typeof existing === 'string'
+      ? existing === value && typeof entry === 'string'
+      : existing.path === value && typeof entry !== 'string',
+  )
+  if (!alreadyPresent) {
+    arr.push(entry)
   }
 }
 
@@ -375,18 +399,21 @@ export function resolveCapabilities(
     }
 
     const addAllowRead = (value: string) =>
-      addUnique((config.filesystem.allowRead ??= []), value)
-    const allowWrite = config.filesystem.allowWrite
-    const denyRead = config.filesystem.denyRead
+      addUniquePath((config.filesystem.allowRead ??= []), value)
+    const addAllowWrite = (value: string) =>
+      addUniquePath(config.filesystem.allowWrite, value)
+    const addDenyRead = (value: string) =>
+      addUniquePath(config.filesystem.denyRead, value)
     const addAllowDevice = (value: string) =>
       addUnique((config.filesystem.allowDevices ??= []), value)
 
     const userExplicitAllows = new Set<string>()
-    for (const rawAllow of [
+    for (const rawEntry of [
       ...(runtimeConfig.filesystem.allowRead ?? []),
       ...runtimeConfig.filesystem.allowWrite,
       ...(runtimeConfig.network.allowUnixSockets ?? []),
     ]) {
+      const rawAllow = typeof rawEntry === 'string' ? rawEntry : rawEntry.path
       userExplicitAllows.add(rawAllow)
       const expanded = expandTilde(rawAllow).replace(/\/+$/, '') || '/'
       userExplicitAllows.add(expanded)
@@ -421,7 +448,7 @@ export function resolveCapabilities(
         elevateUnixSockets()
         if (linux.waylandSocket) {
           addAllowRead(linux.waylandSocket)
-          addUnique(allowWrite, linux.waylandSocket)
+          addAllowWrite(linux.waylandSocket)
           if (linux.waylandSocketAlias) {
             addAllowRead(linux.waylandSocketAlias)
           }
@@ -431,7 +458,7 @@ export function resolveCapabilities(
         }
         if (linux.x11Socket) {
           addAllowRead(linux.x11Socket)
-          addUnique(allowWrite, linux.x11Socket)
+          addAllowWrite(linux.x11Socket)
           if (linux.x11SocketAlias) {
             addAllowRead(linux.x11SocketAlias)
           }
@@ -478,14 +505,14 @@ export function resolveCapabilities(
         elevateUnixSockets()
         if (linux.pulseSocket) {
           addAllowRead(linux.pulseSocket)
-          addUnique(allowWrite, linux.pulseSocket)
+          addAllowWrite(linux.pulseSocket)
           if (linux.pulseSocketAlias) {
             addAllowRead(linux.pulseSocketAlias)
           }
         }
         if (linux.pipewireSocket) {
           addAllowRead(linux.pipewireSocket)
-          addUnique(allowWrite, linux.pipewireSocket)
+          addAllowWrite(linux.pipewireSocket)
         }
         if (linux.pulseCookiePath) {
           addAllowRead(linux.pulseCookiePath)
@@ -527,7 +554,7 @@ export function resolveCapabilities(
       } else {
         elevateUnixSockets()
         addAllowRead(linux.dbusSessionSocket)
-        addUnique(allowWrite, linux.dbusSessionSocket)
+        addAllowWrite(linux.dbusSessionSocket)
         addUnique(envPassthrough, 'DBUS_SESSION_BUS_ADDRESS')
         warnings.push({
           code: 'linux-dbus-broad-ipc',
@@ -550,7 +577,7 @@ export function resolveCapabilities(
 
       let xdgRuntimeDirMasked = false
       if (capElevatedUnixSockets && xdgDir && !isExplicitlyAllowed(xdgDir)) {
-        addUnique(denyRead, xdgDir)
+        addDenyRead(xdgDir)
         xdgRuntimeDirMasked = true
       }
 
@@ -594,7 +621,7 @@ export function resolveCapabilities(
       }
       for (const sock of sensitiveSockets) {
         if (!isExplicitlyAllowed(sock)) {
-          addUnique(denyRead, sock)
+          addDenyRead(sock)
         }
       }
     }

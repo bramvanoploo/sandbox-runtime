@@ -1,11 +1,13 @@
 import { quote } from '../utils/shell-quote.js'
 import { spawn } from 'child_process'
 import { randomBytes } from 'node:crypto'
+import * as fs from 'node:fs'
 import * as path from 'path'
 import { createInterface } from 'node:readline'
 import { logForDebugging } from '../utils/debug.js'
 import { whichSync } from '../utils/which.js'
 import {
+  gitSafeDirEnv,
   normalizePathForSandbox,
   generateProxyEnvVars,
   encodeSandboxedCommand,
@@ -32,6 +34,14 @@ export interface MacOSSandboxParams {
   socksProxyPort?: number
   /** Per-session proxy auth token; embedded in proxy env URLs. */
   proxyAuthToken?: string
+  /** Proxy username for local proxy auth (default: "srt"; may carry encoded commandId). */
+  proxyUser?: string
+  /** Optional per-invocation correlation key used for violation log tags (defaults to command). */
+  commandId?: string
+  /** Allow writes to `.git/config` (default: false; `.git/hooks` is always protected). */
+  allowGitConfig?: boolean
+  /** Paths to mark as `safe.directory` for Git via `GIT_CONFIG_*` env vars. */
+  gitSafeDirectories?: readonly string[]
   /** httpProxyPort points at an external proxy, not the local mux — the
    * auth token must not be embedded in HTTP proxy env URLs. */
   httpProxyExternal?: boolean
@@ -171,9 +181,304 @@ function getAncestorDirectories(pathStr: string): string[] {
  * @param logTag - Log tag for sandbox violations
  * @returns Array of sandbox profile rule lines
  */
+const MAC_GIT_CI = '\\.[gG][iI][tT]'
+const MAC_HOOKS_CI = '[hH][oO][oO][kK][sS]'
+const MAC_CONFIG_CI = '[cC][oO][nN][fF][iI][gG]'
+const MAC_WT_CONFIG_CI =
+  '[cC][oO][nN][fF][iI][gG]\\.[wW][oO][rR][kK][tT][rR][eE][eE]'
+const MAC_MODULES_CI = '[mM][oO][dD][uU][lL][eE][sS]'
+const MAC_WORKTREES_CI = '[wW][oO][rR][kK][tT][rR][eE][eE][sS]'
+
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function readMacGitPointer(dotGitFile: string): string | undefined {
+  try {
+    const content = fs.readFileSync(dotGitFile, 'utf8')
+    const m = /^gitdir:\s*(.+)$/m.exec(content)
+    const raw = m?.[1]?.trim()
+    if (!raw) return undefined
+    return normalizePathForSandbox(
+      path.resolve(path.dirname(dotGitFile), raw),
+      {
+        literal: true,
+      },
+    )
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Emit case-insensitive, regex-escaped macOS Seatbelt write-deny and
+ * move-blocking rules for `.git/hooks`, `.git/config`, worktree/submodule
+ * `.git` pointer files, `.git/modules/**`, and `.git/worktrees/**`.
+ *
+ * Covers `cwd`, enclosing parent (monorepo) repos, and concrete `allowRoots`,
+ * while leaving absent `cwd/.git` creatable so `git init` works.
+ */
+function generateGitMandatoryDenyRules(
+  allowGitConfig: boolean,
+  logTag: string,
+  allowRoots: readonly string[],
+  cwd = process.cwd(),
+): string[] {
+  const rules: string[] = []
+  const seenWriteRegex = new Set<string>()
+  const seenMoveRegex = new Set<string>()
+  const seenUnlinkRegex = new Set<string>()
+  const seenAncestor = new Set<string>()
+
+  const pushWriteDenyRegex = (pattern: string) => {
+    if (seenWriteRegex.has(pattern)) return
+    seenWriteRegex.add(pattern)
+    rules.push(
+      `(deny file-write*`,
+      `  (regex ${escapePath(pattern)})`,
+      `  (with message "${logTag}"))`,
+    )
+  }
+  const pushMoveBlockRegex = (pattern: string) => {
+    if (seenMoveRegex.has(pattern)) return
+    seenMoveRegex.add(pattern)
+    for (const op of ['file-write-unlink', 'file-write-create'] as const) {
+      rules.push(
+        `(deny ${op}`,
+        `  (regex ${escapePath(pattern)})`,
+        `  (with message "${logTag}"))`,
+      )
+    }
+  }
+  const pushUnlinkBlockRegex = (pattern: string) => {
+    if (seenUnlinkRegex.has(pattern)) return
+    seenUnlinkRegex.add(pattern)
+    rules.push(
+      `(deny file-write-unlink`,
+      `  (regex ${escapePath(pattern)})`,
+      `  (with message "${logTag}"))`,
+    )
+  }
+  const protectAncestors = (targetPath: string) => {
+    for (const anc of getAncestorDirectories(targetPath)) {
+      if (seenAncestor.has(anc)) continue
+      seenAncestor.add(anc)
+      for (const op of ['file-write-unlink', 'file-write-create'] as const) {
+        rules.push(
+          `(deny ${op}`,
+          `  (literal ${escapePath(anc)})`,
+          `  (with message "${logTag}"))`,
+        )
+      }
+    }
+  }
+
+  const protectGitDir = (gitDirPath: string) => {
+    const norm = normalizePathForSandbox(gitDirPath, { literal: true })
+    const esc = escapeRegexLiteral(norm)
+    const hooksRe = `^${esc}/${MAC_HOOKS_CI}(/.*)?$`
+    const modHooksRe = `^${esc}/${MAC_MODULES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
+    const wtHooksRe = `^${esc}/${MAC_WORKTREES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
+    for (const re of [hooksRe, modHooksRe, wtHooksRe]) {
+      pushWriteDenyRegex(re)
+      pushMoveBlockRegex(re)
+    }
+    if (!allowGitConfig) {
+      const cfgRe = `^${esc}/${MAC_CONFIG_CI}(/.*)?$`
+      const wtCfgRe = `^${esc}/${MAC_WT_CONFIG_CI}(/.*)?$`
+      const modCfgRe = `^${esc}/${MAC_MODULES_CI}/(.*/)?${MAC_CONFIG_CI}(/.*)?$`
+      const wtSubCfgRe = `^${esc}/${MAC_WORKTREES_CI}/(.*/)?(${MAC_CONFIG_CI}|${MAC_WT_CONFIG_CI})(/.*)?$`
+      for (const re of [cfgRe, wtCfgRe, modCfgRe, wtSubCfgRe]) {
+        pushWriteDenyRegex(re)
+        pushMoveBlockRegex(re)
+      }
+    }
+    pushMoveBlockRegex(`^${esc}$`)
+    protectAncestors(norm)
+  }
+
+  const protectRepoRoot = (rootDir: string, includeNested: boolean) => {
+    const normRoot = normalizePathForSandbox(rootDir, {
+      literal: true,
+    }).replace(/\/+$/, '')
+    const escRoot = escapeRegexLiteral(normRoot)
+    const dotGit = path.join(normRoot, '.git')
+    let st: fs.Stats | undefined
+    try {
+      st = fs.lstatSync(dotGit)
+    } catch {
+      st = undefined
+    }
+    if (st?.isDirectory()) {
+      // Use case-insensitive `.git` match on APFS.
+      const gitPrefix = `${escRoot}/${MAC_GIT_CI}`
+      const hooksRe = `^${gitPrefix}/${MAC_HOOKS_CI}(/.*)?$`
+      const modHooksRe = `^${gitPrefix}/${MAC_MODULES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
+      const wtHooksRe = `^${gitPrefix}/${MAC_WORKTREES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
+      for (const re of [hooksRe, modHooksRe, wtHooksRe]) {
+        pushWriteDenyRegex(re)
+        pushMoveBlockRegex(re)
+      }
+      if (!allowGitConfig) {
+        const cfgRe = `^${gitPrefix}/${MAC_CONFIG_CI}(/.*)?$`
+        const modCfgRe = `^${gitPrefix}/${MAC_MODULES_CI}/(.*/)?${MAC_CONFIG_CI}(/.*)?$`
+        const wtCfgRe = `^${gitPrefix}/${MAC_WORKTREES_CI}/(.*/)?(${MAC_CONFIG_CI}|${MAC_WT_CONFIG_CI})(/.*)?$`
+        for (const re of [cfgRe, modCfgRe, wtCfgRe]) {
+          pushWriteDenyRegex(re)
+          pushMoveBlockRegex(re)
+        }
+      }
+      pushMoveBlockRegex(`^${gitPrefix}$`)
+      protectAncestors(dotGit)
+    } else if (st?.isFile()) {
+      // Worktree/submodule `.git` pointer file: block ALL writes (including
+      // file-write-data overwrite) and protect its resolved gitdir/commondir.
+      pushWriteDenyRegex(`^${escRoot}/${MAC_GIT_CI}$`)
+      protectAncestors(dotGit)
+      const gitDir = readMacGitPointer(dotGit)
+      if (gitDir) {
+        protectGitDir(gitDir)
+        try {
+          const commonRaw = fs
+            .readFileSync(path.join(gitDir, 'commondir'), 'utf8')
+            .trim()
+          if (commonRaw) {
+            protectGitDir(path.resolve(gitDir, commonRaw))
+          }
+        } catch {
+          // No commondir
+        }
+      }
+    }
+
+    if (includeNested) {
+      const nestedPrefix = `${escRoot}/.+/${MAC_GIT_CI}`
+      const nestedHooksRe = `^${nestedPrefix}/${MAC_HOOKS_CI}(/.*)?$`
+      const nestedModHooksRe = `^${nestedPrefix}/${MAC_MODULES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
+      const nestedWtHooksRe = `^${nestedPrefix}/${MAC_WORKTREES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
+      for (const re of [nestedHooksRe, nestedModHooksRe, nestedWtHooksRe]) {
+        pushWriteDenyRegex(re)
+        pushMoveBlockRegex(re)
+      }
+      if (!allowGitConfig) {
+        const nestedCfgRe = `^${nestedPrefix}/${MAC_CONFIG_CI}(/.*)?$`
+        const nestedModCfgRe = `^${nestedPrefix}/${MAC_MODULES_CI}/(.*/)?${MAC_CONFIG_CI}(/.*)?$`
+        const nestedWtCfgRe = `^${nestedPrefix}/${MAC_WORKTREES_CI}/(.*/)?(${MAC_CONFIG_CI}|${MAC_WT_CONFIG_CI})(/.*)?$`
+        for (const re of [nestedCfgRe, nestedModCfgRe, nestedWtCfgRe]) {
+          pushWriteDenyRegex(re)
+          pushMoveBlockRegex(re)
+        }
+      }
+      // Block renaming/deleting nested `.git` directories or worktree files
+      // (stops `mv sub/.git sub/.git_evil` bypass) without blocking `git init`
+      // from creating a brand-new `sub/.git`.
+      pushUnlinkBlockRegex(`^${nestedPrefix}$`)
+      // Also scan shallow nested repos for existing `.git` pointer files so
+      // `file-write-data` overwrites on nested worktrees/submodules are blocked.
+      const scanStack: Array<{ dir: string; depth: number }> = [
+        { dir: normRoot, depth: 0 },
+      ]
+      const seenDirs = new Set<string>()
+      while (scanStack.length > 0) {
+        const cur = scanStack.pop()!
+        if (seenDirs.has(cur.dir)) continue
+        seenDirs.add(cur.dir)
+        if (cur.depth > 0) {
+          const nestedDotGit = path.join(cur.dir, '.git')
+          try {
+            if (fs.lstatSync(nestedDotGit).isFile()) {
+              protectRepoRoot(cur.dir, false)
+            }
+          } catch {
+            // No .git here
+          }
+        }
+        if (cur.depth >= 3) continue
+        try {
+          for (const entry of fs.readdirSync(cur.dir, {
+            withFileTypes: true,
+          })) {
+            if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+            if (
+              entry.name === '.git' ||
+              entry.name === 'node_modules' ||
+              entry.name === '.venv' ||
+              entry.name === 'vendor'
+            ) {
+              continue
+            }
+            scanStack.push({
+              dir: path.join(cur.dir, entry.name),
+              depth: cur.depth + 1,
+            })
+          }
+        } catch {
+          // Unreadable dir
+        }
+      }
+    }
+  }
+
+  const normCwd = normalizePathForSandbox(cwd, { literal: true })
+  const roots = new Set<string>([normCwd])
+  for (const r of allowRoots) {
+    if (!r || r === '/' || r.startsWith('/dev/')) continue
+    if (
+      r === '/tmp' ||
+      r === '/private/tmp' ||
+      r === '/var/tmp' ||
+      r === '/private/var/tmp'
+    ) {
+      continue
+    }
+    roots.add(r)
+  }
+
+  // Protect each root (and nested repos inside it), plus walk upward to catch
+  // enclosing parent (monorepo) repos.
+  const checkedParents = new Set<string>()
+  for (const r of roots) {
+    protectRepoRoot(r, true)
+    let parent = path.dirname(r)
+    while (parent && parent !== '/' && !checkedParents.has(parent)) {
+      checkedParents.add(parent)
+      if (fs.existsSync(path.join(parent, '.git'))) {
+        protectRepoRoot(parent, false)
+      }
+      const next = path.dirname(parent)
+      if (next === parent) break
+      parent = next
+    }
+  }
+
+  return rules
+}
+
+/**
+ * Built-in macOS Seatbelt mandatory write-deny patterns for `.git/hooks` and
+ * (unless `allowGitConfig` is true) `.git/config` in `cwd` and nested repos.
+ */
+export function macGetGitMandatoryDenyPaths(
+  allowGitConfig = false,
+  cwd = process.cwd(),
+): string[] {
+  const paths = [
+    path.resolve(cwd, '.git/hooks'),
+    path.resolve(cwd, '**/.git/hooks'),
+  ]
+  if (!allowGitConfig) {
+    paths.push(
+      path.resolve(cwd, '.git/config'),
+      path.resolve(cwd, '**/.git/config'),
+    )
+  }
+  return paths
+}
+
 function generateMoveBlockingRules(
   normalizedPaths: string[],
   logTag: string,
+  literalPaths: string[] = [],
 ): string[] {
   const rules: string[] = []
   const ops = ['file-write-unlink', 'file-write-create'] as const
@@ -243,6 +548,13 @@ function generateMoveBlockingRules(
     }
   }
 
+  for (const literalPath of literalPaths) {
+    pushSubpath(literalPath)
+    for (const ancestorDir of getAncestorDirectories(literalPath)) {
+      pushLiteral(ancestorDir)
+    }
+  }
+
   return rules
 }
 
@@ -264,6 +576,7 @@ function generateReadRules(
   logTag: string,
   writeAllowPaths?: string[],
   maskedFilePaths?: string[],
+  literalWriteAllowPaths?: string[],
 ): string[] {
   if (!config) {
     return [`(allow file-read*)`]
@@ -276,11 +589,17 @@ function generateReadRules(
   const normalizedDenies = (config.denyOnly || []).map(p =>
     normalizePathForSandbox(p),
   )
+  const normalizedLiteralDenies = (config.literalDenyOnly || []).map(p =>
+    normalizePathForSandbox(p, { literal: true }),
+  )
   const normalizedAllows = (config.allowWithinDeny || []).map(p =>
     normalizePathForSandbox(p),
   )
+  const normalizedLiteralAllows = (config.literalAllowWithinDeny || []).map(p =>
+    normalizePathForSandbox(p, { literal: true }),
+  )
   const normalizedMasked = (maskedFilePaths ?? []).map(p =>
-    normalizePathForSandbox(p),
+    normalizePathForSandbox(p, { literal: true }),
   )
 
   // Start by allowing everything
@@ -304,6 +623,14 @@ function generateReadRules(
         `  (with message "${logTag}"))`,
       )
     }
+  }
+  for (const literalPath of normalizedLiteralDenies) {
+    if (literalPath === '/') deniesRoot = true
+    rules.push(
+      `(deny file-read*`,
+      `  (subpath ${escapePath(literalPath)})`,
+      `  (with message "${logTag}"))`,
+    )
   }
 
   // (subpath "/") denies the root inode itself; allowWithinDeny subpaths don't
@@ -333,6 +660,14 @@ function generateReadRules(
         `  (with message "${logTag}"))`,
       )
     }
+  }
+  for (const literalPath of normalizedLiteralAllows) {
+    allowedSubpaths.push(literalPath)
+    rules.push(
+      `(allow file-read*`,
+      `  (subpath ${escapePath(literalPath)})`,
+      `  (with message "${logTag}"))`,
+    )
   }
   // A denyOnly path nested inside an allowWithinDeny path would
   // otherwise be re-allowed (last-match-wins). Re-emit it so the
@@ -374,6 +709,18 @@ function generateReadRules(
       )
     }
   }
+  for (const literalPath of normalizedLiteralDenies) {
+    if (
+      allowedSubpaths.some(a => isStrictlyUnder(literalPath, a)) ||
+      allowedGlobRegexes.some(re => re.test(literalPath))
+    ) {
+      rules.push(
+        `(deny file-read*`,
+        `  (subpath ${escapePath(literalPath)})`,
+        `  (with message "${logTag}"))`,
+      )
+    }
+  }
 
   // Masked credential files degraded to deny on macOS must ALWAYS win over
   // allowWithinDeny (even exact-match allowRead on the same path).
@@ -387,21 +734,31 @@ function generateReadRules(
 
   // Allow stat/lstat on all directories so that realpath() can traverse
   // path components within denied regions.
-  if (normalizedDenies.length > 0 || normalizedMasked.length > 0) {
+  if (
+    normalizedDenies.length > 0 ||
+    normalizedLiteralDenies.length > 0 ||
+    normalizedMasked.length > 0
+  ) {
     rules.push(`(allow file-read-metadata`, `  (vnode-type DIRECTORY))`)
   }
 
   // Block file movement to prevent bypass via mv/rename
   rules.push(
-    ...generateMoveBlockingRules(
-      [...normalizedDenies, ...normalizedMasked],
-      logTag,
-    ),
+    ...generateMoveBlockingRules(normalizedDenies, logTag, [
+      ...normalizedLiteralDenies,
+      ...normalizedMasked,
+    ]),
   )
 
-  if (writeAllowPaths && writeAllowPaths.length > 0) {
-    const normalizedWriteAllows = writeAllowPaths.map(p =>
+  const hasWriteAllows =
+    (writeAllowPaths && writeAllowPaths.length > 0) ||
+    (literalWriteAllowPaths && literalWriteAllowPaths.length > 0)
+  if (hasWriteAllows) {
+    const normalizedWriteAllows = (writeAllowPaths ?? []).map(p =>
       normalizePathForSandbox(p),
+    )
+    const normalizedLiteralWriteAllows = (literalWriteAllowPaths ?? []).map(p =>
+      normalizePathForSandbox(p, { literal: true }),
     )
     for (const normalizedPath of normalizedWriteAllows) {
       for (const op of ['file-write-unlink', 'file-write-create'] as const) {
@@ -421,31 +778,58 @@ function generateReadRules(
         }
       }
     }
+    for (const literalPath of normalizedLiteralWriteAllows) {
+      for (const op of ['file-write-unlink', 'file-write-create'] as const) {
+        rules.push(
+          `(allow ${op}`,
+          `  (subpath ${escapePath(literalPath)})`,
+          `  (with message "${logTag}"))`,
+        )
+      }
+    }
 
     // Re-emit move-blocking rules for any denyOnly / masked path overlapping
     // an allowWrite path (including ancestor-baseDir selective globs like
     // `/Users/alice/**/.env` when `/Users/alice/project` is writable).
-    const denyUnderWrite = normalizedDenies.filter(nd => {
-      if (containsGlobChars(nd)) {
-        const baseDir = globBaseDir(nd)
-        const exactRe = new RegExp(globToRegex(nd))
-        return normalizedWriteAllows.some(w => {
-          if (containsGlobChars(w)) return true
-          if (baseDir && isAtOrUnder(baseDir, w)) return true
-          return (
-            (baseDir === undefined || isStrictlyUnder(w, baseDir)) &&
-            !exactRe.test(w)
-          )
-        })
+    // Check glob writeAllows and literal writeAllows separately so listing the
+    // same string in both never suppresses move-blocking.
+    const globWriteOverlap = (
+      target: string,
+      isGlobTarget: boolean,
+    ): boolean => {
+      const baseDir = isGlobTarget ? globBaseDir(target) : undefined
+      const exactRe = isGlobTarget ? new RegExp(globToRegex(target)) : undefined
+      const concreteMatches = (w: string): boolean => {
+        if (!isGlobTarget) return isAtOrUnder(target, w)
+        if (baseDir && isAtOrUnder(baseDir, w)) return true
+        return (
+          (baseDir === undefined || isStrictlyUnder(w, baseDir)) &&
+          !exactRe!.test(w)
+        )
       }
-      return normalizedWriteAllows.some(w => {
-        if (containsGlobChars(w)) return true
-        return isAtOrUnder(nd, w)
-      })
-    })
-    const toReblock = [...denyUnderWrite, ...normalizedMasked]
-    if (toReblock.length > 0) {
-      rules.push(...generateMoveBlockingRules(toReblock, logTag))
+      return (
+        normalizedWriteAllows.some(w =>
+          containsGlobChars(w) ? true : concreteMatches(w),
+        ) || normalizedLiteralWriteAllows.some(concreteMatches)
+      )
+    }
+    const denyUnderWrite = normalizedDenies.filter(nd =>
+      globWriteOverlap(nd, containsGlobChars(nd)),
+    )
+    const literalDenyUnderWrite = normalizedLiteralDenies.filter(ld =>
+      globWriteOverlap(ld, false),
+    )
+    if (
+      denyUnderWrite.length > 0 ||
+      literalDenyUnderWrite.length > 0 ||
+      normalizedMasked.length > 0
+    ) {
+      rules.push(
+        ...generateMoveBlockingRules(denyUnderWrite, logTag, [
+          ...literalDenyUnderWrite,
+          ...normalizedMasked,
+        ]),
+      )
     }
   }
 
@@ -459,6 +843,7 @@ function generateWriteRules(
   config: FsWriteRestrictionConfig | undefined,
   logTag: string,
   maskedFilePaths?: string[],
+  allowGitConfig = false,
 ): string[] {
   if (!config) {
     return [`(allow file-write*)`]
@@ -468,10 +853,16 @@ function generateWriteRules(
   const normalizedAllows = (config.allowOnly || []).map(p =>
     normalizePathForSandbox(p),
   )
-  const normalizedDenies = [
-    ...(config.denyWithinAllow || []),
+  const normalizedLiteralAllows = (config.literalAllowOnly || []).map(p =>
+    normalizePathForSandbox(p, { literal: true }),
+  )
+  const normalizedDenies = (config.denyWithinAllow || []).map(p =>
+    normalizePathForSandbox(p),
+  )
+  const normalizedLiteralDenies = [
+    ...(config.literalDenyWithinAllow || []),
     ...(maskedFilePaths ?? []),
-  ].map(p => normalizePathForSandbox(p))
+  ].map(p => normalizePathForSandbox(p, { literal: true }))
 
   // Generate allow rules
   for (const normalizedPath of normalizedAllows) {
@@ -490,6 +881,13 @@ function generateWriteRules(
       )
     }
   }
+  for (const literalPath of normalizedLiteralAllows) {
+    rules.push(
+      `(allow file-write*`,
+      `  (subpath ${escapePath(literalPath)})`,
+      `  (with message "${logTag}"))`,
+    )
+  }
 
   for (const normalizedPath of normalizedDenies) {
     if (containsGlobChars(normalizedPath)) {
@@ -507,9 +905,36 @@ function generateWriteRules(
       )
     }
   }
+  for (const literalPath of normalizedLiteralDenies) {
+    rules.push(
+      `(deny file-write*`,
+      `  (subpath ${escapePath(literalPath)})`,
+      `  (with message "${logTag}"))`,
+    )
+  }
 
   // Block file movement to prevent bypass via mv/rename
-  rules.push(...generateMoveBlockingRules(normalizedDenies, logTag))
+  rules.push(
+    ...generateMoveBlockingRules(
+      normalizedDenies,
+      logTag,
+      normalizedLiteralDenies,
+    ),
+  )
+
+  // Built-in mandatory .git protections (case-insensitive, regex-escaped,
+  // covering cwd, parent monorepos, sibling writable roots, worktrees, and submodules).
+  const concreteAllowRoots = [
+    ...normalizedAllows.filter(p => !containsGlobChars(p)),
+    ...normalizedLiteralAllows,
+  ]
+  rules.push(
+    ...generateGitMandatoryDenyRules(
+      allowGitConfig,
+      logTag,
+      concreteAllowRoots,
+    ),
+  )
 
   return rules
 }
@@ -534,6 +959,7 @@ function generateSandboxProfile({
   allowGpu = false,
   allowBrowserProcess = false,
   allowProcessSignals = false,
+  allowGitConfig = false,
   enableWeakerNetworkIsolation = false,
   allowAppleEvents = false,
   logTag,
@@ -554,6 +980,7 @@ function generateSandboxProfile({
   allowGpu?: boolean
   allowBrowserProcess?: boolean
   allowProcessSignals?: boolean
+  allowGitConfig?: boolean
   enableWeakerNetworkIsolation?: boolean
   allowAppleEvents?: boolean
   logTag: string
@@ -819,15 +1246,24 @@ function generateSandboxProfile({
   // Pass write-allowed paths so that move-blocking deny rules in the read section
   // can be overridden for paths where file deletion should be permitted.
   const writeAllowPaths = writeConfig?.allowOnly
+  const literalWriteAllowPaths = writeConfig?.literalAllowOnly
   profile.push('; File read')
   profile.push(
-    ...generateReadRules(readConfig, logTag, writeAllowPaths, maskedFilePaths),
+    ...generateReadRules(
+      readConfig,
+      logTag,
+      writeAllowPaths,
+      maskedFilePaths,
+      literalWriteAllowPaths,
+    ),
   )
   profile.push('')
 
   // Write rules
   profile.push('; File write')
-  profile.push(...generateWriteRules(writeConfig, logTag, maskedFilePaths))
+  profile.push(
+    ...generateWriteRules(writeConfig, logTag, maskedFilePaths, allowGitConfig),
+  )
 
   // Pseudo-terminal (pty) support
   if (allowPty) {
@@ -951,6 +1387,10 @@ export function wrapCommandWithSandboxMacOS(
     httpProxyPort,
     socksProxyPort,
     proxyAuthToken,
+    proxyUser,
+    commandId,
+    allowGitConfig = false,
+    gitSafeDirectories,
     httpProxyExternal,
     socksProxyExternal,
     allowedDomains,
@@ -976,6 +1416,12 @@ export function wrapCommandWithSandboxMacOS(
     sessionSuffix,
   } = params
 
+  const mergedSetEnvVars = gitSafeDirEnv(
+    gitSafeDirectories,
+    setEnvVars,
+    unsetEnvVars,
+  )
+
   // SBPL cannot redirect a read to different bytes, so whole-file masking
   // degrades to read+write deny on macOS. Keep maskedFilePaths separate so
   // generateReadRules emits their deny AFTER allowWithinDeny (winning even on
@@ -990,17 +1436,21 @@ export function wrapCommandWithSandboxMacOS(
     readConfig = {
       denyOnly: readConfigIn?.denyOnly ?? [],
       allowWithinDeny: readConfigIn?.allowWithinDeny,
+      literalDenyOnly: readConfigIn?.literalDenyOnly,
+      literalAllowWithinDeny: readConfigIn?.literalAllowWithinDeny,
     }
   }
 
   // Determine if we have restrictions to apply
   const hasReadRestrictions =
-    (readConfig !== undefined && readConfig.denyOnly.length > 0) ||
+    (readConfig !== undefined &&
+      (readConfig.denyOnly.length > 0 ||
+        (readConfig.literalDenyOnly?.length ?? 0) > 0)) ||
     maskedFilePaths.length > 0
   const hasWriteRestrictions = writeConfig !== undefined
   const hasEnvRestrictions =
     (unsetEnvVars !== undefined && unsetEnvVars.length > 0) ||
-    (setEnvVars !== undefined && Object.keys(setEnvVars).length > 0)
+    (mergedSetEnvVars !== undefined && Object.keys(mergedSetEnvVars).length > 0)
 
   // No sandboxing needed
   if (
@@ -1012,7 +1462,7 @@ export function wrapCommandWithSandboxMacOS(
     return command
   }
 
-  const logTag = generateLogTag(command, sessionSuffix)
+  const logTag = generateLogTag(commandId ?? command, sessionSuffix)
 
   const profile = generateSandboxProfile({
     readConfig,
@@ -1031,6 +1481,7 @@ export function wrapCommandWithSandboxMacOS(
     allowGpu,
     allowBrowserProcess,
     allowProcessSignals,
+    allowGitConfig,
     enableWeakerNetworkIsolation,
     allowAppleEvents,
     logTag,
@@ -1043,7 +1494,7 @@ export function wrapCommandWithSandboxMacOS(
     caCertPath,
     proxyAuthToken,
     writeConfig === undefined,
-    { httpProxyExternal, socksProxyExternal, allowedDomains },
+    { httpProxyExternal, socksProxyExternal, allowedDomains, proxyUser },
   )
 
   // Seatbelt's (remote ip "localhost:*") filter — used for the
@@ -1089,7 +1540,7 @@ export function wrapCommandWithSandboxMacOS(
   // Masked credentials override the inherited real value with a sentinel.
   // Placed before the proxy plumbing assignments for the same precedence
   // reason as the -u flags.
-  const setEnvArgs = Object.entries(setEnvVars ?? {}).map(
+  const setEnvArgs = Object.entries(mergedSetEnvVars ?? {}).map(
     ([name, value]) => `${name}=${value}`,
   )
 
@@ -1156,6 +1607,7 @@ export function startMacOSSandboxLogMonitor(
   callback: SandboxViolationCallback,
   ignoreViolations?: IgnoreViolationsConfig,
   sessionSuffix = defaultSessionSuffix,
+  resolveCommandText?: (command: string) => string,
 ): () => void {
   const safeSuffix = validateSessionSuffix(sessionSuffix)
   // Pre-compile regex patterns for better performance
@@ -1193,7 +1645,8 @@ export function startMacOSSandboxLogMonitor(
     const encodedCommand = cmdMatch?.[1]
     if (encodedCommand) {
       try {
-        command = decodeSandboxedCommand(encodedCommand)
+        const decoded = decodeSandboxedCommand(encodedCommand)
+        command = resolveCommandText ? resolveCommandText(decoded) : decoded
       } catch {
         // Failed to decode, continue without command
       }

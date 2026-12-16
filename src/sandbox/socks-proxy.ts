@@ -1,7 +1,7 @@
 import type { LookupFunction, Socket } from 'net'
 import { createServer } from '@pondwader/socks5-server'
 import { logForDebugging } from '../utils/debug.js'
-import { verifyProxyToken } from './proxy-auth.js'
+import { decodeProxyUser, verifyProxyToken } from './proxy-auth.js'
 import type { ResolvedParentProxy } from './parent-proxy.js'
 import {
   canonicalizeHost,
@@ -15,7 +15,11 @@ const SOCKS_HANDSHAKE_TIMEOUT_MS = 30_000
 const MAX_EARLY_BUFFER_BYTES = 64 * 1024
 
 export interface SocksProxyServerOptions {
-  filter(port: number, host: string): Promise<boolean> | boolean
+  filter(
+    port: number,
+    host: string,
+    commandId?: string,
+  ): Promise<boolean> | boolean
 
   /**
    * Optional upstream HTTP proxy. When present, SOCKS CONNECT requests are
@@ -84,11 +88,14 @@ export function createSocksProxyServer(
     )
   }
 
+  const connCommandIds = new WeakMap<object, string | undefined>()
+
   if (options.proxyAuthToken) {
     // Same credential shape as the HTTP proxy's checkAuth (proxy-auth.ts).
     const token = options.proxyAuthToken
     socksServer.setAuthHandler((conn, accept, deny) => {
       if (verifyProxyToken(conn.username, conn.password ?? '', token)) {
+        connCommandIds.set(conn, decodeProxyUser(conn.username))
         accept()
       } else {
         logForDebugging('SOCKS auth rejected', { level: 'error' })
@@ -129,7 +136,11 @@ export function createSocksProxyServer(
 
       logForDebugging(`Connection request to ${hostname}:${port}`)
 
-      const allowed = await options.filter(port, hostname)
+      const allowed = await options.filter(
+        port,
+        hostname,
+        connCommandIds.get(conn),
+      )
 
       if (!allowed) {
         logForDebugging(`Connection blocked to ${hostname}:${port}`, {

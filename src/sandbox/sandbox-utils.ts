@@ -22,6 +22,32 @@ export function containsGlobChars(pathPattern: string): boolean {
   )
 }
 
+/** True when a filesystem error indicates the path simply does not exist. */
+export function isAbsenceErrno(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code
+  return code === 'ENOENT' || code === 'ENOTDIR'
+}
+
+/**
+ * Validate and unwrap a `{ path, literal: true }` filesystem entry at runtime.
+ */
+export function markedLiteralPath(entry: unknown): string {
+  if (
+    typeof entry !== 'object' ||
+    entry === null ||
+    !('path' in entry) ||
+    !('literal' in entry) ||
+    typeof (entry as { path: unknown }).path !== 'string' ||
+    (entry as { literal: unknown }).literal !== true ||
+    Object.keys(entry).length !== 2
+  ) {
+    throw new Error(
+      `Invalid literal path entry (expected { path: string, literal: true }): ${JSON.stringify(entry)}`,
+    )
+  }
+  return (entry as { path: string }).path
+}
+
 /**
  * Remove trailing /** glob suffix from a path pattern
  * when no earlier glob metacharacters remain, since dir/** just means
@@ -176,7 +202,10 @@ export function expandTilde(p: string): string {
  *
  * Returns the absolute path with symlinks resolved (or normalized glob pattern)
  */
-export function normalizePathForSandbox(pathPattern: string): string {
+export function normalizePathForSandbox(
+  pathPattern: string,
+  opts?: { literal?: boolean },
+): string {
   const cwd = process.cwd()
   let normalizedPath = expandTilde(pathPattern)
 
@@ -193,8 +222,9 @@ export function normalizePathForSandbox(pathPattern: string): string {
     normalizedPath = normalizedPath.replace(/\/+$/, '')
   }
 
-  // For glob patterns, resolve symlinks for the directory portion only
-  if (containsGlobChars(normalizedPath)) {
+  // For glob patterns (unless explicitly marked literal), resolve symlinks for
+  // the directory portion only.
+  if (!opts?.literal && containsGlobChars(normalizedPath)) {
     const baseDir = globBaseDir(normalizedPath)
     if (baseDir) {
       // Try to resolve symlinks for the base directory
@@ -227,7 +257,7 @@ export function normalizePathForSandbox(pathPattern: string): string {
     // For non-existent paths (e.g. /tmp/claude/locked.txt on macOS where /tmp
     // is a symlink to /private/tmp), resolve the deepest existing ancestor so
     // Seatbelt/bwrap rules match the canonical kernel path upon creation.
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+    if (isAbsenceErrno(err)) {
       const tail: string[] = []
       let cur = normalizedPath
       while (cur && cur !== path.dirname(cur)) {
@@ -240,7 +270,7 @@ export function normalizePathForSandbox(pathPattern: string): string {
           }
           break
         } catch (ancestorErr) {
-          if ((ancestorErr as NodeJS.ErrnoException).code !== 'ENOENT') break
+          if (!isAbsenceErrno(ancestorErr)) break
         }
       }
     }
@@ -376,6 +406,8 @@ export function generateProxyEnvVars(
     socksProxyExternal?: boolean
     /** Allowed domain/IP rules; matching loopback/private NO_PROXY entries are dropped. */
     allowedDomains?: readonly string[]
+    /** Proxy username for local proxy auth (default: "srt"; may carry encoded commandId). */
+    proxyUser?: string
   },
 ): string[] {
   // When a proxy requires auth, embed the credential in the URL so clients
@@ -386,8 +418,9 @@ export function generateProxyEnvVars(
   // a third party.
   const httpLocalAuth = Boolean(proxyAuthToken) && !opts?.httpProxyExternal
   const socksLocalAuth = Boolean(proxyAuthToken) && !opts?.socksProxyExternal
-  const httpAuth = httpLocalAuth ? `srt:${proxyAuthToken}@` : ''
-  const socksAuth = socksLocalAuth ? `srt:${proxyAuthToken}@` : ''
+  const user = opts?.proxyUser ?? 'srt'
+  const httpAuth = httpLocalAuth ? `${user}:${proxyAuthToken}@` : ''
+  const socksAuth = socksLocalAuth ? `${user}:${proxyAuthToken}@` : ''
   const envVars: string[] = [`SANDBOX_RUNTIME=1`]
   // TMPDIR is overridden so temp-file writers land in a path the FS sandbox
   // allows (getDefaultWritePaths). When filesystem policy is disabled
@@ -475,7 +508,9 @@ export function generateProxyEnvVars(
       // Linux: use socat HTTP CONNECT via the HTTP proxy bridge.
       // socat is already a required Linux sandbox dependency, and PROXY: is
       // portable across all socat versions (unlike SOCKS5-CONNECT which needs >= 1.8.0).
-      const socatAuth = httpLocalAuth ? `,proxyauth=srt:${proxyAuthToken}` : ''
+      const socatAuth = httpLocalAuth
+        ? `,proxyauth=${user}:${proxyAuthToken}`
+        : ''
       envVars.push(
         `GIT_SSH_COMMAND=ssh ${sshMuxOverride} -o ProxyCommand='socat - PROXY:localhost:%h:%p,proxyport=${httpProxyPort}${socatAuth}'`,
       )
@@ -521,7 +556,7 @@ export function generateProxyEnvVars(
       envVars.push(`CLOUDSDK_PROXY_ADDRESS=localhost`)
       envVars.push(`CLOUDSDK_PROXY_PORT=${httpProxyPort}`)
       if (httpLocalAuth) {
-        envVars.push(`CLOUDSDK_PROXY_USERNAME=srt`)
+        envVars.push(`CLOUDSDK_PROXY_USERNAME=${user}`)
         envVars.push(`CLOUDSDK_PROXY_PASSWORD=${proxyAuthToken}`)
       }
     }
@@ -545,12 +580,21 @@ export function generateProxyEnvVars(
 }
 
 /**
- * Encode a command for sandbox monitoring
- * Truncates to 100 chars and base64 encodes to avoid parsing issues
+ * Encode a command or commandId for sandbox monitoring.
+ * Truncates to at most 180 UTF-8 bytes without splitting surrogate pairs so
+ * proxy-auth commandIds (capped at 180 UTF-8 bytes) never collide.
  */
 export function encodeSandboxedCommand(command: string): string {
-  const truncatedCommand = command.slice(0, 100)
-  return Buffer.from(truncatedCommand).toString('base64')
+  const MAX_BYTES = 180
+  let bytes = 0
+  let end = 0
+  for (const ch of command) {
+    const chBytes = Buffer.byteLength(ch, 'utf8')
+    if (bytes + chBytes > MAX_BYTES) break
+    bytes += chBytes
+    end += ch.length
+  }
+  return Buffer.from(command.slice(0, end), 'utf8').toString('base64')
 }
 
 /**
@@ -741,4 +785,74 @@ export function expandGlobPattern(globPath: string): string[] {
   }
 
   return results
+}
+
+/**
+ * Build `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`
+ * environment entries marking `safeDirectories` as `safe.directory` for Git,
+ * while preserving any valid contiguous `GIT_CONFIG_*` entries from `baseEnv`.
+ */
+export function buildPosixGitSafeDirEnv(
+  safeDirectories: readonly string[] | undefined,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): Record<string, string> {
+  if (!safeDirectories || safeDirectories.length === 0) return {}
+  // Git aborts if any slot 0..GIT_CONFIG_COUNT-1 lacks GIT_CONFIG_KEY_<i>, and
+  // treats GIT_CONFIG_COUNT=0 as disabled. Only preserve a valid contiguous
+  // prefix of defined GIT_CONFIG_KEY_<i> entries so we never create index gaps
+  // or revive disabled keys.
+  const MAX_GIT_CONFIG_COUNT = 2147483647
+  const rawCount = baseEnv.GIT_CONFIG_COUNT
+  const hasValidCount =
+    rawCount !== undefined &&
+    /^\d+$/.test(rawCount) &&
+    Number(rawCount) <= MAX_GIT_CONFIG_COUNT
+  let startIdx = 0
+  if (hasValidCount) {
+    const count = Number(rawCount)
+    while (
+      startIdx < count &&
+      baseEnv[`GIT_CONFIG_KEY_${startIdx}`] !== undefined
+    ) {
+      startIdx++
+    }
+  } else {
+    while (baseEnv[`GIT_CONFIG_KEY_${startIdx}`] !== undefined) {
+      startIdx++
+    }
+  }
+
+  const env: Record<string, string> = {}
+  let idx = startIdx
+  for (const dir of safeDirectories) {
+    const value =
+      dir === '*' ? '*' : normalizePathForSandbox(dir, { literal: true })
+    env[`GIT_CONFIG_KEY_${idx}`] = 'safe.directory'
+    env[`GIT_CONFIG_VALUE_${idx}`] = value
+    idx++
+  }
+  env.GIT_CONFIG_COUNT = String(idx)
+  return env
+}
+
+/**
+ * Merge the `git.safeDirectories` entries over caller-supplied `setEnvVars`,
+ * numbering past any valid `GIT_CONFIG_*` remaining after `unsetEnvVars`.
+ */
+export function gitSafeDirEnv(
+  safeDirectories: readonly string[] | undefined,
+  setEnvVars: Record<string, string> | undefined,
+  unsetEnvVars?: readonly string[],
+): Record<string, string> | undefined {
+  const effectiveEnv: NodeJS.ProcessEnv = { ...process.env }
+  for (const name of unsetEnvVars ?? []) {
+    delete effectiveEnv[name]
+  }
+  if (setEnvVars) {
+    Object.assign(effectiveEnv, setEnvVars)
+  }
+  const gitSafeEnv = buildPosixGitSafeDirEnv(safeDirectories, effectiveEnv)
+  return Object.keys(gitSafeEnv).length > 0
+    ? { ...(setEnvVars ?? {}), ...gitSafeEnv }
+    : setEnvVars
 }

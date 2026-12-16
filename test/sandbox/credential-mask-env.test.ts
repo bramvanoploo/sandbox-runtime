@@ -643,7 +643,7 @@ describe.if(isLinux)(
   () => {
     const VAR = 'SRT_TEST_E2E_DB_URL'
     const HOST_A = 'localhost'
-    const HOST_B = 'localtest.me'
+    const HOST_B = '127.0.0.1'
 
     let upstream: Server
     let upstreamPort: number

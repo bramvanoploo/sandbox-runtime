@@ -16,6 +16,10 @@
 export interface FsReadRestrictionConfig {
   denyOnly: string[]
   allowWithinDeny?: string[]
+  /** Paths marked `{ path, literal: true }` in `denyRead` (never glob-expanded). */
+  literalDenyOnly?: string[]
+  /** Paths marked `{ path, literal: true }` in `allowRead` (never glob-expanded). */
+  literalAllowWithinDeny?: string[]
 }
 
 /**
@@ -33,6 +37,10 @@ export interface FsReadRestrictionConfig {
 export interface FsWriteRestrictionConfig {
   allowOnly: string[]
   denyWithinAllow: string[]
+  /** Paths marked `{ path, literal: true }` in `allowWrite` (never glob-expanded). */
+  literalAllowOnly?: string[]
+  /** Paths marked `{ path, literal: true }` in `denyWrite` (never glob-expanded). */
+  literalDenyWithinAllow?: string[]
 }
 
 /**
@@ -90,6 +98,8 @@ export type NetworkHostPattern = {
   port: number | undefined
 }
 
+export type SandboxAskDecision = boolean | { allow: false; reason?: string }
+
 export type SandboxAskCallback = (
   params: NetworkHostPattern,
-) => Promise<boolean>
+) => Promise<SandboxAskDecision>

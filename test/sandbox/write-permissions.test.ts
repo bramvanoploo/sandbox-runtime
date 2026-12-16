@@ -125,6 +125,7 @@ describe.if(isSupportedPlatform)(
       filePath: string,
       content: string,
       denyPaths: string[] = [],
+      allowGitConfig = false,
     ): Promise<{ success: boolean; stderr: string }> {
       const platform = getPlatform()
       const command = `echo '${content}' > '${filePath}'`
@@ -141,6 +142,7 @@ describe.if(isSupportedPlatform)(
           needsNetworkRestriction: false,
           readConfig: undefined,
           writeConfig,
+          allowGitConfig,
         })
       } else {
         wrappedCommand = await wrapCommandWithSandboxLinux({
@@ -148,6 +150,7 @@ describe.if(isSupportedPlatform)(
           needsNetworkRestriction: false,
           readConfig: undefined,
           writeConfig,
+          allowGitConfig,
         })
       }
 
@@ -187,10 +190,23 @@ describe.if(isSupportedPlatform)(
       expect(readFileSync('.mcp.json', 'utf8')).toBe(ORIGINAL_CONTENT)
     })
 
-    describe('Git hooks and config should be writable', () => {
-      it('allows writes to .git/config', async () => {
+    describe('Built-in mandatory .git write protections', () => {
+      it('blocks writes to .git/config by default', async () => {
         writeFileSync('.git/config', ORIGINAL_CONTENT)
         const result = await runSandboxedWrite('.git/config', MODIFIED_CONTENT)
+
+        expect(result.success).toBe(false)
+        expect(readFileSync('.git/config', 'utf8')).toBe(ORIGINAL_CONTENT)
+      })
+
+      it('allows writes to .git/config when allowGitConfig is true', async () => {
+        writeFileSync('.git/config', ORIGINAL_CONTENT)
+        const result = await runSandboxedWrite(
+          '.git/config',
+          MODIFIED_CONTENT,
+          [],
+          true,
+        )
 
         expect(result.success).toBe(true)
         expect(readFileSync('.git/config', 'utf8').trim()).toBe(
@@ -198,16 +214,18 @@ describe.if(isSupportedPlatform)(
         )
       })
 
-      it('allows writes to .git/hooks/pre-commit', async () => {
+      it('blocks writes to .git/hooks/pre-commit even when allowGitConfig is true', async () => {
         writeFileSync('.git/hooks/pre-commit', ORIGINAL_CONTENT)
         const result = await runSandboxedWrite(
           '.git/hooks/pre-commit',
           MODIFIED_CONTENT,
+          [],
+          true,
         )
 
-        expect(result.success).toBe(true)
-        expect(readFileSync('.git/hooks/pre-commit', 'utf8').trim()).toBe(
-          MODIFIED_CONTENT,
+        expect(result.success).toBe(false)
+        expect(readFileSync('.git/hooks/pre-commit', 'utf8')).toBe(
+          ORIGINAL_CONTENT,
         )
       })
     })

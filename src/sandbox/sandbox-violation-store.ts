@@ -130,3 +130,18 @@ export class SandboxViolationStore {
     })
   }
 }
+
+/** Maximum length of a denial reason carried in violation lines or HTTP 403 bodies. */
+export const MAX_DENIAL_REASON_LENGTH = 500
+
+/**
+ * Sanitize and truncate an ask-callback or config denial reason so control
+ * characters/newlines cannot forge log lines or HTTP headers and overly long
+ * messages cannot flood violation output.
+ */
+export function sanitizeDenialReason(reason: string): string {
+  // eslint-disable-next-line no-control-regex
+  const cleaned = reason.replace(/[\x00-\x1f\x7f]+/g, ' ').trim()
+  if (cleaned.length <= MAX_DENIAL_REASON_LENGTH) return cleaned
+  return cleaned.slice(0, MAX_DENIAL_REASON_LENGTH).trimEnd()
+}

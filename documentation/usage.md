@@ -108,15 +108,15 @@ await sandbox.reset()
 
 Each instance owns its proxy ports, credentials, permissions, and violation store, so updating or resetting one instance does not affect another. Do not share an instance across independent sessions.
 
-**Dynamic updates:** `updateConfig(newConfig)` hot-swaps `network.allowedDomains`/`deniedDomains`, port rules, `network.parentProxy`, and `credentials` `injectHosts` for already-running sandboxed children — the proxies read config per request, so no rebind is needed. Proxy topology (`network.httpProxyPort`/`socksProxyPort`) and `mitmProxy` (while `tlsTerminate` CA is active) are fixed at `initialize()`: changing them throws — call `reset()` + `initialize()` to apply a new topology.
+**Dynamic updates:** `updateConfig(newConfig)` hot-swaps `network.allowedDomains`/`deniedDomains`, port rules, `network.parentProxy`, `tlsTerminate` request/response hardening (even on open keep-alive tunnels), and `credentials` `injectHosts`/AWS pairs for already-running sandboxed children — the proxies read config per request, so no rebind is needed. Proxy topology (`network.httpProxyPort`/`socksProxyPort`), `network.tlsTerminate` enable/disable or CA paths, `network.allowUnauthenticatedSocksProxy`, and `mitmProxy` (while `tlsTerminate` CA is active) are fixed at `initialize()`: changing them throws — call `reset()` + `initialize()` to apply a new topology.
 
 ### Key Exports
 
-- **Managers & tracking:** `SandboxManager`, `createSandboxManager`, `ISandboxManager`, `SandboxViolationStore` (including `.onViolation()` for live event streaming), `SandboxViolationEvent`, `SandboxViolationKind`, `NetworkDenialReason`
-- **Config types & schemas:** `SandboxRuntimeConfig`, `NetworkConfig`, `FilesystemConfig`, `CapabilitiesConfig`, `CredentialsConfig`, `CredentialFileConfig`, `CredentialEnvVarConfig`, `CredentialMode`, `IgnoreViolationsConfig` (and corresponding `*Schema` Zod validators)
+- **Managers & tracking:** `SandboxManager`, `createSandboxManager`, `SandboxInitializeConflictError`, `ISandboxManager` (including `registerCommandNetworkLists` / `unregisterCommandNetworkLists`, `askCallbackDenyReason: true`, `getAwsPairRegistry`), `WrapWithSandboxOptions`, `SandboxViolationStore` (including `.onViolation()` for live event streaming), `sanitizeDenialReason`, `MAX_DENIAL_REASON_LENGTH`, `SandboxViolationEvent`, `SandboxViolationKind`, `NetworkDenialReason`
+- **Config types & schemas:** `SandboxRuntimeConfig`, `NetworkConfig`, `FilesystemConfig`, `FilesystemPathEntry`, `GitConfig`, `CapabilitiesConfig`, `CredentialsConfig`, `CredentialFileConfig`, `CredentialEnvVarConfig`, `AwsPairConfig`, `Sigv4Config`, `CredentialMode`, `IgnoreViolationsConfig` (and corresponding `*Schema` Zod validators)
 - **Capabilities & host detection:** `detectHostEnvironment`, `resolveCapabilities`, `HostEnvironmentInfo`, `LinuxHostEnvironment`, `ResolvedCapabilities`, `CapabilityResolutionWarning`, `CapabilityWarningCode`, `MacOSDeviceFlags`
-- **Network rule parsing:** `parseNetworkPattern`, `matchesNetworkRule`, `ParsedNetworkPattern`
-- **Restriction, dependency & platform types/helpers:** `SandboxAskCallback`, `FsReadRestrictionConfig`, `FsWriteRestrictionConfig`, `CredentialRestrictionConfig`, `NetworkRestrictionConfig`, `NetworkHostPattern`, `FilterRequestCallback`, `RequestDecision`, `MutateForwardedHeaders`, `SandboxDependencyCheck`, `getDefaultWritePaths`, `getWslVersion`, `Platform`
+- **Network rule parsing & resolved-address guard:** `parseNetworkPattern`, `matchesNetworkRule`, `ParsedNetworkPattern`, `ResolvedAddressDeniedError`, `isResolvedAddressDenied`
+- **Restriction, dependency & platform types/helpers:** `SandboxAskCallback`, `SandboxAskDecision`, `FsReadRestrictionConfig`, `FsWriteRestrictionConfig`, `CredentialRestrictionConfig`, `NetworkRestrictionConfig`, `NetworkHostPattern`, `FilterRequestCallback`, `RequestDecision`, `MutateForwardedHeaders`, `AmbiguousRequestTargetMode`, `SandboxDependencyCheck`, `getDefaultWritePaths`, `writeRootsOf`, `getWslVersion`, `Platform`
 
 See [`src/index.ts`](../src/index.ts) for the full export list.
 

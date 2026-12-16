@@ -7,10 +7,10 @@ Lightweight OS-level sandboxing for enforcing filesystem, device, IPC, credentia
 
 ## Key Capabilities
 
-- **Filesystem & device restrictions:** control which paths processes can read and write, plus explicit `/dev/...` device access (`filesystem.allowDevices` on Linux)
-- **Network restrictions:** allowlist/denylist domains, IPv4/IPv6 literals, `host:port` rules, and global destination-port caps via local HTTP and SOCKS5 proxies, with optional `filterRequest` inspection, `tlsTerminate`, and `parentProxy` chaining
+- **Filesystem, Git & device restrictions:** control which paths processes can read and write (including `{ path, literal: true }` literal entries), built-in mandatory write protection for `.git/hooks` and `.git/config` (opt-out via `filesystem.allowGitConfig`) + `git.safeDirectories` env injection, and explicit `/dev/...` device access (`filesystem.allowDevices` on Linux)
+- **Network restrictions & proxy hardening:** allowlist/denylist domains, IPv4/IPv6 literals, `host:port` rules, global destination-port caps, per-command network allowlists (`registerCommandNetworkLists`), `deniedDomainReasons`, `askCallbackDenyReason`, resolved-address CIDR/SSRF guard (`deniedResolvedAddresses`), `filterRequest` inspection (`setHeaders`/`removeHeaders`/`onResponse`), HTTP/TLS hardening (`refuseOpaqueTunnels`, `requireHostMatch`, `ambiguousRequestTarget`, `allowPlaintextHeaderSet`, `stripResponseHeaders`), bounded `tlsTerminate` (`maxTunnels`, `handshakeTimeoutMs`), and `parentProxy` chaining
 - **Hardware & desktop capabilities:** platform-agnostic `capabilities` toggles (`display`, `gpu`, `audioPlayback`, `audioCapture`, `videoCapture`, `desktopPortals`, `clipboard`, `pty`) resolved into OS-specific socket, device, and Mach IPC rules
-- **Credential protection:** deny or mask declared secret files and env vars with proxy-side sentinel substitution
+- **Credential protection:** deny or mask declared secret files and env vars with proxy-side header & streaming body sentinel substitution, plus AWS SigV4 (`credentials.awsPairs` / `credentials.sigv4`) re-signing
 - **Unix socket restrictions:** block `AF_UNIX` / `AF_VSOCK` / `io_uring_*` via Linux `seccomp` (or Seatbelt on macOS) or selectively allow IPC sockets with the Linux sensitive-socket guardrail
 - **Violation monitoring & sidecar protocol:** real-time blocked-access alerts on macOS and Linux (`SandboxViolationStore`, including live `.onViolation()` streaming) plus CLI sidecar integration (`--control-fd`, `--events-fd`, `--check-env`)
 

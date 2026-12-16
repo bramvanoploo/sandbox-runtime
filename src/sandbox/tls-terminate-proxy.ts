@@ -5,8 +5,9 @@
  * instead of opening an opaque byte tunnel. We terminate the client's TLS
  * with a per-host leaf cert (see mitm-leaf.ts), parse the decrypted stream
  * as HTTP/1.1, and re-issue each request upstream over a real TLS
- * connection. The optional `filterRequest` callback runs on each parsed
- * request before it is forwarded.
+ * connection. The optional `filterRequest`, credential substitution, body
+ * substitution, and AWS SigV4 re-signing hooks run on each parsed request
+ * before it is forwarded.
  */
 
 import {
@@ -21,15 +22,26 @@ import {
   type ServerResponse,
 } from 'node:http'
 import { connect, isIP, type LookupFunction, type Socket } from 'node:net'
-import { connect as tlsConnect } from 'node:tls'
+import { connect as tlsConnect, type TLSSocket } from 'node:tls'
 import { unlink } from 'node:fs'
 import type { Duplex, Readable } from 'node:stream'
 import { logForDebugging } from '../utils/debug.js'
 import type { MitmCA } from './mitm-ca.js'
 import {
+  applyHeaderEdits,
   decideAndRespond,
+  forwardUpstreamResponse,
+  hostHeaderValues,
+  hostMismatch,
+  readRequestTarget,
+  refuseEchoMethod,
+  respondDenied,
+  respondRefusedTarget,
+  respondUpstreamError,
+  type AmbiguousRequestTargetMode,
   type FilterRequestCallback,
   type MutateForwardedHeaders,
+  type RequestDecision,
 } from './request-filter.js'
 import { mintLeafCert, secureContextFor } from './mitm-leaf.js'
 import {
@@ -39,20 +51,15 @@ import {
   type ResolvedParentProxy,
 } from './parent-proxy.js'
 import { createPrivateUnixSocketPath } from './sandbox-temp-dir.js'
+import { sha256Hex, UNSIGNED_PAYLOAD } from './aws-sigv4.js'
+import type { PlanSigv4 } from './credential-aws-pairs.js'
+import {
+  prepareBodySubstitution,
+  type GetBodySubstitutions,
+} from './body-substitution.js'
 
 /**
  * True if `buf` starts with a TLS Handshake record header.
- *
- * Three bytes: content type 0x16 (Handshake) + legacy_record_version
- * 0x03,0x00–0x03. RFC 8446 §5.1 froze the record-layer version (TLS 1.3+
- * negotiate via the supported_versions extension, the wire header stays
- * ≤0x0303), so this holds for current and future TLS. Same predicate as
- * mitmproxy `starts_like_tls_record`; nginx `ssl_preread` routes on byte 0
- * alone and HAProxy `req.ssl_hello_type` reads 9 bytes to also extract the
- * handshake type — 3 is the established middle ground for "is this TLS".
- *
- * Routing heuristic, not a security check: a non-TLS stream that happens to
- * start 16 03 0x is handed to the TLS server, which then rejects it properly.
  */
 export function looksLikeClientHello(buf: Buffer): boolean {
   return (
@@ -61,32 +68,90 @@ export function looksLikeClientHello(buf: Buffer): boolean {
 }
 
 /**
- * Wait for the client's first post-CONNECT bytes and report whether they look
- * like a TLS ClientHello. The caller must already have written the
- * `200 Connection Established` line — clients don't send until they see it.
- *
- * Any bytes consumed here are returned in `.head` so the caller can forward
- * them to whichever downstream (terminate or opaque tunnel) it picks. The
- * socket is left paused so further bytes buffer until the downstream
- * `pipe()` resumes it.
+ * Extract the SNI host_name (RFC 6066 extension 0x0000) directly from a TLS
+ * ClientHello record buffer. Works identically under both Node and Bun
+ * (regardless of whether the runtime invokes `SNICallback`).
  */
-const PEEK_TIMEOUT_MS = 10_000
+export function extractClientHelloSni(buf: Buffer): string | undefined {
+  if (!looksLikeClientHello(buf) || buf.length < 43) return undefined
+  const recordLen = buf.readUInt16BE(3)
+  const recordEnd = Math.min(buf.length, 5 + recordLen)
+  let offset = 5
+  // Handshake type 0x01 = ClientHello, followed by 3-byte length
+  if (offset + 4 > recordEnd || buf[offset] !== 0x01) return undefined
+  offset += 4
+  // client_version (2) + random (32)
+  offset += 34
+  if (offset + 1 > recordEnd) return undefined
+  // session_id
+  const sessionIdLen = buf[offset]!
+  offset += 1 + sessionIdLen
+  if (offset + 2 > recordEnd) return undefined
+  // cipher_suites
+  const cipherSuitesLen = buf.readUInt16BE(offset)
+  offset += 2 + cipherSuitesLen
+  if (offset + 1 > recordEnd) return undefined
+  // compression_methods
+  const compLen = buf[offset]!
+  offset += 1 + compLen
+  if (offset + 2 > recordEnd) return undefined
+  // extensions
+  const extTotalLen = buf.readUInt16BE(offset)
+  offset += 2
+  const extEnd = Math.min(recordEnd, offset + extTotalLen)
+  while (offset + 4 <= extEnd) {
+    const extType = buf.readUInt16BE(offset)
+    const extLen = buf.readUInt16BE(offset + 2)
+    offset += 4
+    if (offset + extLen > extEnd) break
+    if (extType === 0x0000 && extLen >= 5) {
+      let sniOff = offset + 2 // skip server_name_list length
+      const sniEnd = offset + extLen
+      while (sniOff + 3 <= sniEnd) {
+        const nameType = buf[sniOff]!
+        const nameLen = buf.readUInt16BE(sniOff + 1)
+        sniOff += 3
+        if (sniOff + nameLen > sniEnd) break
+        if (nameType === 0x00) {
+          return buf.subarray(sniOff, sniOff + nameLen).toString('ascii')
+        }
+        sniOff += nameLen
+      }
+    }
+    offset += extLen
+  }
+  return undefined
+}
+
+const DEFAULT_PEEK_TIMEOUT_MS = 10_000
+const DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS = 30_000
+export const MAX_SIGV4_RESIGN_BODY_BYTES = 10 * 1024 * 1024 // 10 MiB
+
+/** Upstream TLS sockets that have completed their initial handshake (for keep-alive reuse). */
+const connectedUpstreamSockets = new WeakSet<Socket>()
 
 export function peekForClientHello(
   socket: Duplex,
   head: Buffer,
-): Promise<{ isTLS: boolean; head: Buffer; ended: boolean }> {
+  timeoutMs = DEFAULT_PEEK_TIMEOUT_MS,
+): Promise<{
+  isTLS: boolean
+  head: Buffer
+  ended: boolean
+  timedOut: boolean
+}> {
   if (head.length >= 3) {
     return Promise.resolve({
       isTLS: looksLikeClientHello(head),
       head,
       ended: false,
+      timedOut: false,
     })
   }
   return new Promise(resolve => {
     let buf = head
     let settled = false
-    const done = (ended = false) => {
+    const done = (ended = false, timedOut = false) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
@@ -94,17 +159,15 @@ export function peekForClientHello(
       socket.removeListener('data', onData)
       socket.removeListener('end', onEnd)
       socket.removeListener('close', onEnd)
-      resolve({ isTLS: looksLikeClientHello(buf), head: buf, ended })
+      resolve({ isTLS: looksLikeClientHello(buf), head: buf, ended, timedOut })
     }
-    const onEnd = () => done(true)
-    const timer = setTimeout(() => done(false), PEEK_TIMEOUT_MS)
+    const onEnd = () => done(true, false)
+    const timer = setTimeout(() => done(false, true), timeoutMs)
     timer.unref?.()
     const onData = (chunk: Buffer) => {
-      // Pause synchronously so anything after this chunk buffers for the
-      // downstream pipe() rather than being dropped in flowing mode.
       socket.pause()
       buf = buf.length ? Buffer.concat([buf, chunk]) : chunk
-      if (buf.length >= 3) return done(false)
+      if (buf.length >= 3) return done(false, false)
       socket.resume()
     }
     socket.on('data', onData)
@@ -116,52 +179,50 @@ export function peekForClientHello(
 export type TerminateTarget = {
   hostname: string
   port: number
-  /**
-   * Additional trusted CA(s) for the proxy's outbound TLS leg. Unset → system
-   * roots + NODE_EXTRA_CA_CERTS. Primarily a test seam (NODE_EXTRA_CA_CERTS
-   * is read at process start, so tests can't set it from inside the suite).
-   */
   upstreamCA?: string | Buffer | Array<string | Buffer>
-  /** Optional parent HTTP(S) proxy to tunnel upstream TLS through. */
-  parentProxy?: ResolvedParentProxy
-  /** Optional custom DNS lookup (e.g. resolved-IP denylist enforcement). */
-  lookup?: LookupFunction
+  /** Live getters so `updateConfig()` applies to open keep-alive tunnels. */
+  getFilterRequest?: () => FilterRequestCallback | undefined
+  getMutateHeaders?: () => MutateForwardedHeaders | undefined
+  getParentProxy?: () => ResolvedParentProxy | undefined
+  getLookup?: () => LookupFunction | undefined
+  /** Timeout for client & upstream TLS handshakes (default 30_000ms). */
+  getHandshakeTimeoutMs?: () => number | undefined
+  /** Enforce that HTTP Host header and TLS SNI match the CONNECT target. */
+  getRequireHostMatch?: () => boolean
+  /** Policy for ambiguous request-targets (dot segments, `//`, `\`). */
+  getAmbiguousRequestTarget?: () => AmbiguousRequestTargetMode | undefined
+  /** Response headers to strip (folded name matching) before returning to client. */
+  getStripResponseHeaders?: () => readonly string[] | undefined
+  /** Streaming sentinel→real body substitution provider. */
+  getBodySubstitutions?: () => GetBodySubstitutions | undefined
+  /** AWS SigV4 re-signing planner for masked AWS credentials. */
+  getPlanSigv4?: () => PlanSigv4 | undefined
+  /** Maximum request body bytes buffered for SigV4 payload hashing. */
+  maxSigv4BodyBytes?: number
+  /** Invoked once when the terminated tunnel closes (for active tunnel accounting). */
+  onClose?: () => void
 }
 
-/**
- * Terminate the client's TLS on `socket`, parse the decrypted HTTP/1.1
- * stream, and forward each request to `target` over a fresh upstream TLS
- * connection.
- *
- * Preconditions: the caller has already validated `target` against the
- * domain allowlist; this function does not re-check it.
- *
- * Implementation: we stand up a short-lived https.Server on a unix socket
- * and pipe the client socket through it. The Node-idiomatic alternative —
- * feeding the raw socket to a non-listening server via
- * `emit('connection', socket)` — is not implemented by Bun's https.Server,
- * and SRT runs under both runtimes. A per-connection server lets the
- * request handler close over `target` (which carries the originally-
- * requested host:port) without socket-keyed lookups.
- */
 export function terminateAndForward(
   ca: MitmCA,
-  filterRequest: FilterRequestCallback | undefined,
-  mutateHeaders: MutateForwardedHeaders | undefined,
   socket: Duplex,
   head: Buffer,
   target: TerminateTarget,
 ): void {
-  // ALPN advertises HTTP/1.1 only — terminating HTTP/2 would require a frame
-  // parser; clients negotiate down. Always pin to target.hostname (ignoring
-  // arbitrary client SNI) so a sandboxed process cannot mint certs for
-  // unallowed domains or exhaust host memory via random SNI names.
+  const handshakeTimeoutMs =
+    target.getHandshakeTimeoutMs?.() ?? DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS
+  let clientServerName: string | undefined = extractClientHelloSni(head)
+
   const baseLeaf = mintLeafCert(ca, target.hostname)
   const inner = createHttpsServer({
     ALPNProtocols: ['http/1.1'],
     cert: baseLeaf.certPem,
     key: baseLeaf.keyPem,
-    SNICallback: (_servername, cb) => {
+    handshakeTimeout: handshakeTimeoutMs,
+    SNICallback: (servername, cb) => {
+      if (servername) {
+        clientServerName = servername
+      }
       try {
         cb(null, secureContextFor(ca, target.hostname))
       } catch (err) {
@@ -170,34 +231,62 @@ export function terminateAndForward(
     },
   })
 
-  // Keep-alive agent scoped to this tunnel: sequential requests through one
-  // CONNECT tunnel reuse a single upstream socket instead of paying a fresh
-  // TCP+TLS handshake per request. Destroyed when the client socket closes so
-  // idle sockets never outlive the tunnel. The parent-proxy path keeps fresh
-  // sockets per request (each needs its own CONNECT through the parent).
+  // Enforce client TLS handshake timeout explicitly so stalled handshakes
+  // terminate promptly even on runtimes that ignore https.Server.handshakeTimeout.
+  let handshakeTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(
+    () => {
+      handshakeTimer = undefined
+      logForDebugging(
+        `[tls-terminate] client TLS handshake timed out for ${target.hostname} after ${handshakeTimeoutMs}ms`,
+        { level: 'warn' },
+      )
+      socket.destroy()
+    },
+    handshakeTimeoutMs,
+  )
+  handshakeTimer.unref?.()
+  const clearHandshakeTimer = () => {
+    if (handshakeTimer !== undefined) {
+      clearTimeout(handshakeTimer)
+      handshakeTimer = undefined
+    }
+  }
+  inner.once('secureConnection', (tlsSock: TLSSocket) => {
+    clearHandshakeTimer()
+    if (!clientServerName && tlsSock.servername) {
+      clientServerName = tlsSock.servername
+    }
+  })
+
   const upstreamAgent = new HttpsAgent({ keepAlive: true })
-  socket.once('close', () => upstreamAgent.destroy())
+  let notifiedClose = false
+  const notifyClosed = () => {
+    if (notifiedClose) return
+    notifiedClose = true
+    clearHandshakeTimer()
+    upstreamAgent.destroy()
+    target.onClose?.()
+  }
+  socket.once('close', notifyClosed)
 
   inner.on('request', (req, res) => {
-    void forwardUpstream(
-      filterRequest,
-      mutateHeaders,
-      req,
-      res,
-      target,
-      upstreamAgent,
-    ).catch(err => {
-      logForDebugging(
-        `[tls-terminate] unexpected forward error: ${(err as Error).message}`,
-        { level: 'error' },
-      )
-      if (!res.headersSent) {
-        res.writeHead(500, { 'Content-Type': 'text/plain' })
-        res.end('Internal Server Error')
-      } else {
-        res.destroy()
-      }
-    })
+    clearHandshakeTimer()
+    const effectiveSni =
+      (clientServerName ?? (req.socket as TLSSocket).servername) || undefined
+    void forwardUpstream(req, res, target, upstreamAgent, effectiveSni).catch(
+      err => {
+        logForDebugging(
+          `[tls-terminate] unexpected forward error: ${(err as Error).message}`,
+          { level: 'error' },
+        )
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'text/plain' })
+          res.end('Internal Server Error')
+        } else {
+          res.destroy()
+        }
+      },
+    )
   })
   inner.on('tlsClientError', (err, sock) => {
     logForDebugging(
@@ -207,10 +296,6 @@ export function terminateAndForward(
     sock.destroy()
   })
   inner.on('upgrade', (_req, sock) => {
-    // WebSocket / non-HTTP over TLS — out of scope for now. Answer with a
-    // real HTTP status instead of an opaque reset so the client fails with
-    // a legible reason; excludeDomains is the documented way to tunnel
-    // such hosts opaquely.
     sock.write(
       'HTTP/1.1 426 Upgrade Required\r\n' +
         'Connection: close\r\n' +
@@ -239,10 +324,12 @@ export function terminateAndForward(
     )
     socket.destroy()
     cleanup()
+    notifyClosed()
   })
   inner.listen(sockPath, () => {
     if (socket.destroyed) {
       cleanup()
+      notifyClosed()
       return
     }
     const loop = connect({ path: sockPath })
@@ -252,13 +339,10 @@ export function terminateAndForward(
       })
       socket.destroy()
       cleanup()
+      notifyClosed()
     })
     loop.once('connect', () => {
-      // Single-use listener: close & unlink immediately once the loopback
-      // connection is established; active sockets continue until close.
       cleanup()
-      // The caller wrote `200 Connection Established` before sniffing for the
-      // ClientHello; `head` holds whatever the sniff consumed.
       if (head.length) loop.write(head)
       socket.pipe(loop)
       loop.pipe(socket)
@@ -271,17 +355,12 @@ export function terminateAndForward(
     loop.once('close', () => {
       socket.destroy()
       cleanup()
+      notifyClosed()
     })
   })
   inner.unref()
 }
 
-/**
- * Per-request Agent that hands back a pre-built tunnel socket. `agent: false`
- * would silently disable createConnection (the one-off agent falls back to a
- * plain TCP connect to the default host); a fresh instance per request keeps
- * the no-pooling semantics agent:false was meant to provide.
- */
 class TunnelAgent extends Agent {
   constructor(private readonly tunnel: Socket) {
     super()
@@ -291,22 +370,94 @@ class TunnelAgent extends Agent {
   }
 }
 
-const TLS_HANDSHAKE_TIMEOUT_MS = 30_000
+async function bufferStreamUpTo(
+  stream: Readable,
+  maxBytes: number,
+): Promise<{ ok: true; data: Buffer } | { ok: false }> {
+  const chunks: Buffer[] = []
+  let total = 0
+  for await (const chunk of stream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string)
+    total += buf.length
+    if (total > maxBytes) {
+      stream.destroy()
+      return { ok: false }
+    }
+    chunks.push(buf)
+  }
+  return { ok: true, data: Buffer.concat(chunks, total) }
+}
 
 async function forwardUpstream(
-  filterRequest: FilterRequestCallback | undefined,
-  mutateHeaders: MutateForwardedHeaders | undefined,
   req: IncomingMessage,
   res: ServerResponse,
   target: TerminateTarget,
   upstreamAgent: HttpsAgent,
+  clientServerName: string | undefined,
 ): Promise<void> {
-  const path = originFormPath(req.url)
-  if (path === null) {
-    res.writeHead(400, { 'Content-Type': 'text/plain' })
-    res.end('Bad Request')
+  const filterRequest = target.getFilterRequest?.()
+  const mutateHeaders = target.getMutateHeaders?.()
+  const getBodySubstitutions = target.getBodySubstitutions?.()
+  const planSigv4 = target.getPlanSigv4?.()
+  const requireHostMatch = target.getRequireHostMatch?.() ?? false
+  const ambiguousRequestTarget = target.getAmbiguousRequestTarget?.()
+  const stripResponseHeaders = target.getStripResponseHeaders?.()
+  const parentProxy = target.getParentProxy?.()
+  const lookup = target.getLookup?.()
+  const handshakeTimeoutMs =
+    target.getHandshakeTimeoutMs?.() ?? DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS
+
+  let path: string
+  let absAuthority: string | undefined
+  const rawUrl = req.url ?? '/'
+  if (/^https?:\/\//i.test(rawUrl)) {
+    const m = /^https?:\/\/([^/?#\\]+)/i.exec(rawUrl)
+    absAuthority = m?.[1]
+  }
+
+  if (ambiguousRequestTarget !== undefined) {
+    const parsedTarget = readRequestTarget(
+      rawUrl,
+      req.method,
+      ambiguousRequestTarget,
+    )
+    if (parsedTarget.forwarded === undefined) {
+      respondRefusedTarget(res, parsedTarget.refusal)
+      req.resume()
+      return
+    }
+    path = parsedTarget.forwarded
+  } else {
+    const p = originFormPath(req.url)
+    if (p === null) {
+      res.writeHead(400, { 'Content-Type': 'text/plain' })
+      res.end('Bad Request')
+      return
+    }
+    path = p
+  }
+
+  if (requireHostMatch) {
+    const mismatch = hostMismatch(
+      hostHeaderValues(req.rawHeaders),
+      clientServerName,
+      { hostname: target.hostname, port: target.port, defaultPort: 443 },
+      absAuthority,
+    )
+    if (mismatch !== undefined) {
+      respondDenied(res, mismatch, 'host-mismatch', 403)
+      req.resume()
+      return
+    }
+  }
+
+  if (
+    (filterRequest || mutateHeaders || planSigv4 || getBodySubstitutions) &&
+    refuseEchoMethod(req, res)
+  ) {
     return
   }
+
   const hostBracketed =
     isIP(target.hostname) === 6 ? `[${target.hostname}]` : target.hostname
   const host =
@@ -316,46 +467,114 @@ async function forwardUpstream(
   res.once('close', () => reqAc.abort())
 
   let body: Readable = req
+  let decision: RequestDecision | undefined
   if (filterRequest) {
-    // Always derive the URL from the verified CONNECT target so
-    // filterRequest sees the actual upstream destination.
+    const urlPath = path === '*' ? '/' : path
     const out = await decideAndRespond(
       filterRequest,
       req,
       res,
-      `https://${host}${path}`,
+      `https://${host}${urlPath}`,
       reqAc.signal,
+      { canSetHeaders: true },
     )
     if (out === null) return
-    body = out
+    body = out.body
+    decision = out.decision
   }
   if (res.destroyed || res.closed) {
     if (body !== req) body.destroy()
     return
   }
 
-  // Bun's https.request verifies the upstream cert against headers.host
-  // verbatim (including ":port"), which never matches a SAN. Drop the host
-  // header and let the runtime derive it from {host, port} — same wire value,
-  // correct verification under both Node and Bun.
   const fwdHeaders = stripHopByHop(req.headers)
   delete fwdHeaders.host
-  // Header mutation runs after the allow decision and before the outbound
-  // request. The upstream TLS handshake completes before any HTTP bytes are
-  // written, so mutated headers never reach an unverified server.
-  mutateHeaders?.(fwdHeaders, target.hostname)
+  applyHeaderEdits(fwdHeaders, decision)
 
-  const handleUpRes = (upRes: IncomingMessage) => {
-    upRes.on('error', () => res.destroy())
-    if (res.destroyed || res.headersSent) {
-      upRes.destroy()
-      return
-    }
-    res.writeHead(upRes.statusCode ?? 502, stripHopByHop(upRes.headers))
-    upRes.pipe(res)
+  // Plan BEFORE sentinel substitution: the pair registry is keyed by the
+  // masked access-key-id sentinel, and `mutateHeaders` rewrites it to the real
+  // key, after which detection can no longer find the pair. `apply` still runs
+  // below, after mutation, so the signature covers the real header values.
+  const sigv4Plan = planSigv4?.(
+    req.method ?? 'GET',
+    path,
+    fwdHeaders,
+    target.hostname,
+  )
+  if (sigv4Plan?.action === 'deny') {
+    respondDenied(res, sigv4Plan.reason, 'sigv4-denied', 403)
+    if (body !== req) body.destroy()
+    else req.resume()
+    return
   }
 
-  const parentUrl = resolveParentProxyUrl(target.parentProxy, target.hostname, {
+  const isSigv4Passthrough = sigv4Plan?.action === 'passthrough'
+  if (!isSigv4Passthrough) {
+    mutateHeaders?.(fwdHeaders, target.hostname)
+  }
+
+  const bodyTransform = isSigv4Passthrough
+    ? undefined
+    : prepareBodySubstitution(
+        getBodySubstitutions,
+        req,
+        fwdHeaders,
+        target.hostname,
+        {
+          preserveContentLength:
+            sigv4Plan?.action === 'resign' &&
+            sigv4Plan.payloadHash === UNSIGNED_PAYLOAD,
+        },
+      )
+  let outboundBody: Readable = body
+  const destroyOutboundBody = () => {
+    if (bodyTransform) bodyTransform.destroy()
+    if (body !== req) body.destroy()
+  }
+  if (bodyTransform) {
+    // Guard error events immediately so a client reset during async parent-proxy
+    // or upstream TLS setup cannot emit an unhandled 'error' and crash the host.
+    bodyTransform.on('error', () => {})
+    body.on('error', err => bodyTransform.destroy(err))
+    outboundBody = body.pipe(bodyTransform)
+  }
+
+  let bufferedBody: Buffer | undefined
+  if (sigv4Plan?.action === 'resign') {
+    if (sigv4Plan.payloadHash === UNSIGNED_PAYLOAD) {
+      sigv4Plan.apply(fwdHeaders, host, UNSIGNED_PAYLOAD)
+    } else {
+      const maxBytes = target.maxSigv4BodyBytes ?? MAX_SIGV4_RESIGN_BODY_BYTES
+      const buffered = await bufferStreamUpTo(outboundBody, maxBytes)
+      if (!buffered.ok) {
+        respondDenied(
+          res,
+          `Request body exceeds ${maxBytes} bytes limit for AWS SigV4 re-signing`,
+          'sigv4-body-too-large',
+          413,
+        )
+        destroyOutboundBody()
+        if (body === req) req.resume()
+        return
+      }
+      bufferedBody = buffered.data
+      delete fwdHeaders['transfer-encoding']
+      const shouldSetContentLength =
+        bufferedBody.length > 0 ||
+        req.headers['content-length'] !== undefined ||
+        req.headers['transfer-encoding'] !== undefined ||
+        sigv4Plan.signedHeaders.includes('content-length')
+      if (shouldSetContentLength) {
+        fwdHeaders['content-length'] = String(bufferedBody.length)
+      }
+      sigv4Plan.apply(fwdHeaders, host, sha256Hex(bufferedBody))
+    }
+  }
+
+  const handleUpRes = (upRes: IncomingMessage) =>
+    forwardUpstreamResponse(upRes, res, decision, stripResponseHeaders)
+
+  const parentUrl = resolveParentProxyUrl(parentProxy, target.hostname, {
     isHttps: true,
   })
   let upstream: ReturnType<typeof httpsRequest>
@@ -373,20 +592,15 @@ async function forwardUpstream(
         `[tls-terminate] parent proxy connect to ${target.hostname}:${target.port} failed: ${(err as Error).message}`,
         { level: 'error' },
       )
-      if (!res.destroyed && !res.headersSent) {
-        res.writeHead(502, { 'Content-Type': 'text/plain' })
-        res.end('Bad Gateway')
-      } else {
-        res.destroy()
-      }
+      destroyOutboundBody()
+      respondUpstreamError(res, err)
       return
     }
-    // Attach error listener immediately after resolve to avoid an unhandled
-    // error event if the parent proxy RSTs before tlsConnect attaches.
     const swallowTunnelErr = () => {}
     tunnelSocket.on('error', swallowTunnelErr)
     if (res.destroyed || res.closed) {
       tunnelSocket.destroy()
+      destroyOutboundBody()
       return
     }
     const tlsSocket = await new Promise<ReturnType<typeof tlsConnect>>(
@@ -398,9 +612,6 @@ async function forwardUpstream(
         }
         const ts = tlsConnect({
           socket: tunnelSocket,
-          // Always pass host so checkServerIdentity verifies target.hostname
-          // (not tunnelSocket.remoteAddress, which is the parent proxy IP)
-          // even when servername is omitted for IP literals per RFC 6066.
           host: target.hostname,
           ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
           ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
@@ -435,7 +646,7 @@ async function forwardUpstream(
         }
         const timer = setTimeout(
           () => fail(new Error('upstream TLS handshake timed out')),
-          TLS_HANDSHAKE_TIMEOUT_MS,
+          handshakeTimeoutMs,
         )
         timer.unref?.()
         reqAc.signal.addEventListener('abort', onAbort, { once: true })
@@ -448,18 +659,17 @@ async function forwardUpstream(
         `[tls-terminate] upstream TLS over parent proxy failed: ${(err as Error).message}`,
         { level: 'error' },
       )
-      if (!res.destroyed && !res.headersSent) {
-        res.writeHead(502, { 'Content-Type': 'text/plain' })
-        res.end('Bad Gateway')
-      } else {
-        res.destroy()
-      }
+      respondUpstreamError(res, err)
       return null
     })
-    if (!tlsSocket) return
+    if (!tlsSocket) {
+      destroyOutboundBody()
+      return
+    }
     if (res.destroyed || res.closed) {
       tlsSocket.on('error', () => {})
       tlsSocket.destroy()
+      destroyOutboundBody()
       return
     }
     const tunnel: Socket = tlsSocket
@@ -483,37 +693,67 @@ async function forwardUpstream(
         headers: fwdHeaders,
         ...(isIP(target.hostname) ? {} : { servername: target.hostname }),
         ...(target.upstreamCA ? { ca: target.upstreamCA } : {}),
-        ...(target.lookup ? { lookup: target.lookup } : {}),
+        ...(lookup ? { lookup } : {}),
         agent: upstreamAgent,
       },
       handleUpRes,
     )
+    // Start the handshake timer immediately so runtimes that emit 'socket'
+    // only after TLS connects (or report a default protocol before handshake)
+    // still enforce handshakeTimeoutMs.
+    let hsTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+      hsTimer = undefined
+      upstream.destroy(new Error('upstream TLS handshake timed out'))
+    }, handshakeTimeoutMs)
+    hsTimer.unref?.()
+    const clearHsTimer = () => {
+      if (hsTimer !== undefined) {
+        clearTimeout(hsTimer)
+        hsTimer = undefined
+      }
+    }
+    let assignedSock: Socket | undefined
+    upstream.once('socket', sock => {
+      assignedSock = sock
+      if (connectedUpstreamSockets.has(sock)) {
+        clearHsTimer()
+        return
+      }
+      const tlsSock = sock as TLSSocket
+      tlsSock.once('secureConnect', () => {
+        connectedUpstreamSockets.add(sock)
+        clearHsTimer()
+      })
+      tlsSock.once('error', clearHsTimer)
+      tlsSock.once('close', clearHsTimer)
+    })
+    upstream.once('response', () => {
+      if (assignedSock) connectedUpstreamSockets.add(assignedSock)
+      clearHsTimer()
+    })
+    upstream.once('error', clearHsTimer)
+    upstream.once('close', clearHsTimer)
   }
-
   upstream.on('error', err => {
     logForDebugging(
       `[tls-terminate] upstream ${target.hostname}:${target.port} failed: ${err.message}`,
       { level: 'error' },
     )
-    if (!res.headersSent) {
-      res.writeHead(502, { 'Content-Type': 'text/plain' })
-      res.end('Bad Gateway')
-    } else {
-      res.destroy()
-    }
+    respondUpstreamError(res, err)
   })
 
-  body.on('error', () => upstream.destroy())
   res.on('close', () => {
-    // Parent-proxy sockets are single-use (one CONNECT per request): always
-    // tear down. On the keep-alive path a normally-completed response hands
-    // its socket back to the tunnel's pool — destroy only when the client
-    // went away mid-response.
     if (parentUrl || (!upstream.destroyed && !res.writableEnded)) {
       upstream.destroy()
     }
   })
-  body.pipe(upstream)
+
+  if (bufferedBody !== undefined) {
+    upstream.end(bufferedBody)
+  } else {
+    outboundBody.on('error', () => upstream.destroy())
+    outboundBody.pipe(upstream)
+  }
 }
 
 function originFormPath(reqUrl: string | undefined): string | null {

@@ -1,11 +1,10 @@
 /**
- * Request-level filter hook for the forward proxy.
+ * Request-level filter hook and HTTP proxy request/response hardening helpers.
  *
  * Library consumers supply a `filterRequest` callback via
  * `network.filterRequest`. It receives the parsed HTTP request (web-standard
  * `Request`) and returns a decision. Applies to plain HTTP through the proxy
- * and, when `tlsTerminate` is configured, to terminated HTTPS. The proxy
- * enforces the decision; the library does not bless any matching DSL.
+ * and, when `tlsTerminate` is configured, to terminated HTTPS.
  */
 
 import type {
@@ -13,8 +12,13 @@ import type {
   IncomingMessage,
   ServerResponse,
 } from 'node:http'
+import { isIP } from 'node:net'
 import { Readable } from 'node:stream'
 import { logForDebugging } from '../utils/debug.js'
+import { stripHopByHop } from './parent-proxy.js'
+import { isResolvedAddressDenied } from './resolved-address-guard.js'
+
+export type AmbiguousRequestTargetMode = 'refuse' | 'asSpelled' | 'normalize'
 
 export type RequestDecision = {
   action: 'allow' | 'deny'
@@ -24,6 +28,19 @@ export type RequestDecision = {
    * network failure.
    */
   reason?: string
+  /** Optional HTTP status code for denials (400-599; defaults to 403). */
+  status?: number
+  /** Optional reason code for the denial marker header. */
+  mark?: string
+  /** Headers to set on the forwarded request (allow decisions only). */
+  setHeaders?: Array<[string, string]>
+  /** Header names to remove from the forwarded request (allow decisions only). */
+  removeHeaders?: string[]
+  /** Optional response observer invoked once upstream response headers arrive. */
+  onResponse?: (
+    status: number,
+    headers: IncomingHttpHeaders,
+  ) => void | Promise<void>
 }
 
 /**
@@ -54,7 +71,16 @@ export type MutateForwardedHeaders = (
   destHost: string,
 ) => void
 
-const BODYLESS_METHODS = new Set(['GET', 'HEAD'])
+export const BODYLESS_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+const FETCH_BODYLESS_METHODS = new Set(['GET', 'HEAD'])
+/** Methods whose response echoes the request; never forwarded through filterRequest. */
+const ECHO_METHODS = new Set(['TRACE', 'TRACK'])
+
+export const DEFAULT_DENY_TAG = 'blocked-by-sandbox-runtime'
+const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+const PLAINTEXT_HEADER_SET_REASON =
+  'the allow decision sets headers, and headers are not set on plain-HTTP ' +
+  'requests unless network.allowPlaintextHeaderSet is enabled; nothing was forwarded'
 
 function hasRequestBodyHeaders(req: IncomingMessage): boolean {
   const cl = req.headers['content-length']
@@ -65,18 +91,118 @@ function hasRequestBodyHeaders(req: IncomingMessage): boolean {
   return req.headers['transfer-encoding'] !== undefined
 }
 
+function isValidHeaderValue(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if ((code < 0x20 && code !== 0x09) || code === 0x7f || code > 0xff) {
+      return false
+    }
+  }
+  return true
+}
+
+function malformedDecisionReason(decision: unknown): string | undefined {
+  if (typeof decision !== 'object' || decision === null) return 'not an object'
+  const d = decision as Record<string, unknown>
+  if (d.action !== 'allow' && d.action !== 'deny') return 'unknown action'
+  if (d.reason !== undefined && typeof d.reason !== 'string') {
+    return 'reason is not a string'
+  }
+  if (d.status !== undefined && typeof d.status !== 'number') {
+    return 'status is not a number'
+  }
+  if (
+    d.mark !== undefined &&
+    (typeof d.mark !== 'string' || !HEADER_NAME_RE.test(d.mark))
+  ) {
+    return 'mark is not a reason code'
+  }
+  if (d.action === 'deny') return undefined
+  if (d.onResponse !== undefined && typeof d.onResponse !== 'function') {
+    return 'onResponse is not a function'
+  }
+  const removals = d.removeHeaders
+  if (removals !== undefined) {
+    if (!Array.isArray(removals)) return 'removeHeaders is not an array'
+    for (const name of removals) {
+      if (typeof name !== 'string' || !HEADER_NAME_RE.test(name)) {
+        return 'removeHeaders holds an invalid header name'
+      }
+    }
+  }
+  const sets = d.setHeaders
+  if (sets !== undefined) {
+    if (!Array.isArray(sets)) return 'setHeaders is not an array'
+    for (const entry of sets) {
+      if (!Array.isArray(entry) || entry.length !== 2) {
+        return 'setHeaders holds an entry that is not a [name, value] pair'
+      }
+      const [name, value] = entry as [unknown, unknown]
+      if (typeof name !== 'string' || !HEADER_NAME_RE.test(name)) {
+        return 'setHeaders holds an invalid header name'
+      }
+      if (typeof value !== 'string' || !isValidHeaderValue(value)) {
+        return 'setHeaders holds an invalid header value'
+      }
+    }
+  }
+  return undefined
+}
+
+export interface DecideResult {
+  body: Readable
+  decision: RequestDecision
+}
+
 /**
- * Build a `Request`, run the callback, and if denied write the 403 response
- * and return `null`. On allow, returns the body stream the caller must pipe
- * upstream — this is the original `IncomingMessage` when no tee was needed
- * (GET/HEAD/OPTIONS), or the upstream-side branch of the tee otherwise.
- * Callers must pipe the returned stream (not `req`) to the outbound request.
- *
- * For methods that carry a body, `req` is converted to a web stream and
- * `tee()`'d: one branch goes to the callback's `Request.body`, the other is
- * returned for the caller to forward. If the callback never reads its
- * branch, we cancel it after the decision so the tee does not buffer the
- * entire upload.
+ * Refuse TRACE/TRACK with 405 so upstream servers cannot echo proxy-injected
+ * headers or credentials back to the sandbox. Returns true when refused.
+ */
+export function refuseEchoMethod(
+  req: IncomingMessage,
+  res: ServerResponse,
+): boolean {
+  const method = (req.method ?? 'GET').toUpperCase()
+  if (!ECHO_METHODS.has(method)) return false
+  respondDenied(
+    res,
+    `the ${method} method is not forwarded`,
+    'method_refused',
+    405,
+  )
+  req.resume()
+  return true
+}
+
+/**
+ * Forward an upstream response to the client: strip hop-by-hop and configured
+ * response headers, notify `decision.onResponse`, write head, and pipe body.
+ */
+export function forwardUpstreamResponse(
+  upRes: IncomingMessage,
+  res: ServerResponse,
+  decision: RequestDecision | undefined,
+  stripResponseHeaders: readonly string[] | undefined,
+): void {
+  upRes.on('error', () => res.destroy())
+  if (res.destroyed || res.headersSent) {
+    upRes.destroy()
+    return
+  }
+  const statusCode = upRes.statusCode ?? 502
+  const outHeaders = stripHopByHop(upRes.headers)
+  if (stripResponseHeaders) {
+    removeHeadersFolded(outHeaders, stripResponseHeaders)
+  }
+  notifyResponse(decision, statusCode, outHeaders)
+  res.writeHead(statusCode, outHeaders)
+  upRes.pipe(res)
+}
+
+/**
+ * Build a `Request`, run the callback, and if denied write the denial response
+ * and return `null`. On allow, returns `{ body, decision }` where `body` is the
+ * stream the caller must pipe upstream.
  */
 export async function decideAndRespond(
   filterRequest: FilterRequestCallback,
@@ -84,11 +210,14 @@ export async function decideAndRespond(
   res: ServerResponse,
   url: string,
   signal: AbortSignal,
-): Promise<Readable | null> {
+  options?: { canSetHeaders?: boolean },
+): Promise<DecideResult | null> {
+  if (refuseEchoMethod(req, res)) return null
   const method = (req.method ?? 'GET').toUpperCase()
+
   let forCallback: ReadableStream<Uint8Array> | undefined
   let forUpstream: Readable = req
-  if (BODYLESS_METHODS.has(method)) {
+  if (FETCH_BODYLESS_METHODS.has(method)) {
     // Web Fetch forbids attaching a body to GET/HEAD; reject requests that
     // smuggle a body on these methods rather than forwarding it uninspected.
     if (hasRequestBodyHeaders(req)) {
@@ -144,6 +273,27 @@ export async function decideAndRespond(
     }
   }
 
+  const malformed = malformedDecisionReason(decision)
+  if (malformed !== undefined) {
+    decision = {
+      action: 'deny',
+      reason: `malformed filterRequest decision: ${malformed}`,
+    }
+  }
+
+  const canSetHeaders = options?.canSetHeaders ?? true
+  if (
+    !canSetHeaders &&
+    decision.action === 'allow' &&
+    (decision.setHeaders?.length ?? 0) > 0
+  ) {
+    decision = {
+      action: 'deny',
+      reason: PLAINTEXT_HEADER_SET_REASON,
+      mark: 'plaintext_header_set',
+    }
+  }
+
   // Cancel the callback's tee branch whenever it is not locked — including
   // when the callback only read a prefix and released its reader — so tee()
   // does not buffer an entire large upload in memory.
@@ -151,28 +301,325 @@ export async function decideAndRespond(
     void forCallback.cancel().catch(() => {})
   }
 
-  if (decision?.action === 'allow') {
+  if (decision.action === 'allow') {
     logForDebugging(`[request-filter] allow ${req.method} ${url}`)
-    return forUpstream
+    return { body: forUpstream, decision }
   }
 
-  deny(res, decision ?? { action: 'deny' })
+  deny(res, decision)
   forUpstream.destroy()
   return null
 }
 
 function deny(res: ServerResponse, decision: RequestDecision): void {
   const reason = decision.reason ?? 'denied by filterRequest'
+  const s = decision.status
+  const status =
+    s !== undefined && Number.isInteger(s) && s >= 400 && s <= 599 ? s : 403
+  respondDenied(res, reason, decision.mark ?? DEFAULT_DENY_TAG, status)
+}
+
+/**
+ * Write a standard policy-denial response (default 403) with `X-Proxy-Error`.
+ */
+export function respondDenied(
+  res: ServerResponse,
+  reason: string,
+  tag = DEFAULT_DENY_TAG,
+  status = 403,
+): void {
   logForDebugging(`[request-filter] deny: ${reason}`)
-  if (res.headersSent) {
+  if (res.headersSent || res.destroyed) {
     res.destroy()
     return
   }
-  res.writeHead(403, {
+  res.writeHead(status, {
     'Content-Type': 'text/plain',
-    'X-Proxy-Error': 'blocked-by-sandbox-runtime',
+    'X-Proxy-Error': tag,
   })
   res.end(reason + '\n')
+}
+
+/**
+ * Answer a failed upstream leg: a resolved-address refusal is a policy
+ * denial (403); anything else is a 502, or destroy once headers are sent.
+ */
+export function respondUpstreamError(res: ServerResponse, err: unknown): void {
+  if (isResolvedAddressDenied(err)) {
+    respondDenied(res, err.message, 'address_not_allowed', 403)
+  } else if (!res.headersSent) {
+    res.writeHead(502, { 'Content-Type': 'text/plain' })
+    res.end('Bad Gateway')
+  } else {
+    res.destroy()
+  }
+}
+
+/**
+ * Normalize a request-target into origin form (resolving dot segments, `%2e`,
+ * and leading duplicate slashes). Accepts origin form, absolute http(s) URI,
+ * or `*` for OPTIONS.
+ */
+export function normalizeRequestTarget(
+  raw: string,
+  method?: string,
+): string | undefined {
+  if (raw === '*') return method?.toUpperCase() === 'OPTIONS' ? raw : undefined
+  let url: URL
+  try {
+    url = new URL(raw.startsWith('/') ? `http://origin.invalid${raw}` : raw)
+  } catch {
+    return undefined
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
+  return `${url.pathname.replace(/^\/{2,}/, '/')}${url.search}`
+}
+
+const MALFORMED_TARGET = 'malformed request-target'
+const AMBIGUOUS_TARGET =
+  'ambiguous request-target: as spelled and normalized it names different ' +
+  'paths (a dot segment, leading slashes or "\\"); nothing was forwarded ' +
+  '(network.ambiguousRequestTarget in the sandbox\'s configuration is "refuse")'
+
+const percentEncoded = (text: string): string =>
+  Buffer.from(text).toString('hex').toUpperCase().replace(/../g, '%$&')
+
+export interface ReadRequestTargetResult {
+  spelled?: string
+  normalized?: string
+  ambiguous?: boolean
+  forwarded?: string
+  refusal?: string
+}
+
+/**
+ * Parse and classify a request-target according to `mode`:
+ * - `'refuse'`: refuse targets whose spelled and normalized forms diverge
+ *   (dot segments, leading `//`, backslashes)
+ * - `'asSpelled'`: forward the origin-form spelling verbatim
+ * - `'normalize'`: forward the URL-normalized path
+ */
+export function readRequestTarget(
+  raw: string,
+  method: string | undefined,
+  mode: AmbiguousRequestTargetMode,
+): ReadRequestTargetResult {
+  const target = raw.replace(/#.*/s, '')
+  // eslint-disable-next-line no-control-regex
+  const ascii = target.replace(/[^\0-\x7f]+/g, percentEncoded)
+  const normalized = normalizeRequestTarget(ascii, method)
+  let spelled = ascii.replace(/^https?:\/\/[^/?#\\]+/i, '')
+  if (spelled === '' || spelled.startsWith('?')) spelled = '/' + spelled
+  if (normalized === undefined || !/^(?:\*|\/[!-~]*)$/.test(spelled)) {
+    return { refusal: MALFORMED_TARGET }
+  }
+  if (/[\ufffd\ud800-\udfff]/u.test(target)) {
+    return {
+      spelled,
+      refusal: `${MALFORMED_TARGET}: it holds bytes that are not UTF-8, or U+FFFD`,
+    }
+  }
+  const [a, b] = [spelled, normalized].map(t =>
+    t.replace(/["'<>^`{}]/g, percentEncoded),
+  )
+  const ambiguous = a !== b && a !== b + '?'
+  const forwarded =
+    mode === 'normalize'
+      ? normalized
+      : mode === 'asSpelled' || !ambiguous
+        ? spelled
+        : undefined
+  return {
+    spelled,
+    normalized,
+    ambiguous,
+    forwarded,
+    refusal: forwarded === undefined ? AMBIGUOUS_TARGET : undefined,
+  }
+}
+
+export function respondRefusedTarget(
+  res: ServerResponse,
+  refusal = MALFORMED_TARGET,
+  mark?: string,
+): string {
+  logForDebugging(`[proxy] ${refusal}`, { level: 'warn' })
+  respondDenied(
+    res,
+    refusal,
+    mark ??
+      (refusal === AMBIGUOUS_TARGET
+        ? 'ambiguous-request-target'
+        : DEFAULT_DENY_TAG),
+    400,
+  )
+  return refusal
+}
+
+/**
+ * Fold a header name for comparison: lowercase with `_` and `.` mapped to `-`.
+ */
+export function foldHeaderName(name: string): string {
+  return name.toLowerCase().replace(/[_.]/g, '-')
+}
+
+const UNSETTABLE_HEADERS = new Set([
+  'host',
+  'connection',
+  'keep-alive',
+  'proxy-connection',
+  'transfer-encoding',
+  'te',
+  'trailer',
+  'upgrade',
+  'content-length',
+])
+
+/** Remove every header whose folded name is in `names`, in place. */
+export function removeHeadersFolded(
+  headers: IncomingHttpHeaders,
+  names: readonly string[],
+): void {
+  const drop = new Set<string>()
+  for (const n of names) drop.add(foldHeaderName(n))
+  if (drop.size === 0) return
+  for (const k of Object.keys(headers)) {
+    if (drop.has(foldHeaderName(k))) delete headers[k]
+  }
+}
+
+/**
+ * Apply an allow decision's `removeHeaders` and `setHeaders` in place.
+ * Framing headers are never removed or overwritten.
+ */
+export function applyHeaderEdits(
+  headers: IncomingHttpHeaders,
+  decision: RequestDecision | undefined,
+): void {
+  if (!decision || decision.action !== 'allow') return
+  const sets = new Map<string, { name: string; values: string[] }>()
+  for (const [name, value] of decision.setHeaders ?? []) {
+    const folded = foldHeaderName(name)
+    if (UNSETTABLE_HEADERS.has(folded)) continue
+    const entry = sets.get(folded) ?? { name: name.toLowerCase(), values: [] }
+    if (!/[\r\n\0]/.test(value)) entry.values.push(value)
+    sets.set(folded, entry)
+  }
+  const removals = (decision.removeHeaders ?? []).filter(
+    n => !UNSETTABLE_HEADERS.has(foldHeaderName(n)),
+  )
+  removeHeadersFolded(headers, [...removals, ...sets.keys()])
+  for (const { name, values } of sets.values()) {
+    if (values.length > 0) {
+      headers[name] = values.length === 1 ? values[0] : values
+    }
+  }
+}
+
+function logResponseFailure(err: unknown): void {
+  logForDebugging(
+    `[request-filter] onResponse failed: ${err instanceof Error ? err.message : String(err)}`,
+    { level: 'error' },
+  )
+}
+
+/** Call an allow decision's `onResponse`, containing any errors/rejections. */
+export function notifyResponse(
+  decision: RequestDecision | undefined,
+  status: number,
+  headers: IncomingHttpHeaders,
+): void {
+  if (!decision?.onResponse) return
+  const copy: IncomingHttpHeaders = {}
+  for (const [name, value] of Object.entries(headers)) {
+    copy[name] = Array.isArray(value) ? [...value] : value
+  }
+  try {
+    const returned = decision.onResponse(status, copy)
+    if (
+      typeof returned === 'object' &&
+      returned !== null &&
+      typeof (returned as Promise<unknown>).then === 'function'
+    ) {
+      void (returned as Promise<unknown>).then(undefined, logResponseFailure)
+    }
+  } catch (err) {
+    logResponseFailure(err)
+  }
+}
+
+/** Extract all Host header values from `req.rawHeaders`. */
+export function hostHeaderValues(rawHeaders: readonly string[]): string[] {
+  const out: string[] = []
+  for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+    if (rawHeaders[i]!.toLowerCase() === 'host') {
+      out.push(rawHeaders[i + 1]!)
+    }
+  }
+  return out
+}
+
+function hostAndPort(h: string): { host: string; port: string } | undefined {
+  let host = h
+  let rest = ''
+  if (h.startsWith('[')) {
+    const end = h.indexOf(']')
+    if (end < 0) return undefined
+    host = h.slice(1, end)
+    rest = h.slice(end + 1)
+    if (isIP(host) !== 6) return undefined
+  } else {
+    const i = h.indexOf(':')
+    if (i >= 0) {
+      host = h.slice(0, i)
+      rest = h.slice(i)
+    }
+    if (/[[\]]/.test(host)) return undefined
+  }
+  if (rest === '') return { host, port: '' }
+  const port = rest.slice(1)
+  if (rest[0] !== ':' || port === '' || /[[\]:]/.test(port)) return undefined
+  return { host, port }
+}
+
+function namesTarget(
+  authority: string,
+  want: string,
+  target: { port: number; defaultPort: number },
+): boolean {
+  const parsed = hostAndPort(authority)
+  if (parsed === undefined || parsed.host.toLowerCase() !== want) return false
+  return parsed.port === ''
+    ? target.port === target.defaultPort
+    : parsed.port === String(target.port)
+}
+
+/**
+ * Return a reason string when a request's Host header, TLS SNI, or
+ * absolute-form authority disagrees with the allowed target `(hostname, port)`.
+ */
+export function hostMismatch(
+  hostHeaders: readonly string[],
+  serverName: string | undefined,
+  target: { hostname: string; port: number; defaultPort: number },
+  requestTargetAuthority?: string,
+): string | undefined {
+  const want = target.hostname.toLowerCase()
+  if (serverName !== undefined && serverName.toLowerCase() !== want) {
+    return 'TLS server name does not match the request target'
+  }
+  if (
+    requestTargetAuthority !== undefined &&
+    !namesTarget(requestTargetAuthority, want, target)
+  ) {
+    return 'request-target authority does not match the request target'
+  }
+  if (hostHeaders.length === 0) return undefined
+  if (hostHeaders.length > 1) return 'more than one Host header'
+  if (!namesTarget(hostHeaders[0]!, want, target)) {
+    return 'Host header does not match the request target'
+  }
+  return undefined
 }
 
 function incomingHeaders(req: IncomingMessage): Headers {

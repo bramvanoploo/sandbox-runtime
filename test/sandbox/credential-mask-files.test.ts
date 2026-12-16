@@ -1571,7 +1571,7 @@ describe.if(isLinux)('end-to-end file masking via SandboxManager', () => {
   const SECRET_FILE = join(TEST_DIR, 'token')
   const SECRET_CONTENT = 'ghp_e2e_real_secret_0123456789'
   const HOST_A = 'localhost'
-  const HOST_B = 'localtest.me'
+  const HOST_B = '127.0.0.1'
 
   let upstream: Server
   let upstreamPort: number
@@ -1695,7 +1695,7 @@ describe.if(isLinux)(
   () => {
     const TEST_DIR = join(tmpdir(), 'srt-credmask-extract-e2e-' + Date.now())
     const HOST_A = 'localhost'
-    const HOST_B = 'localtest.me'
+    const HOST_B = '127.0.0.1'
 
     // hosts.yml-style: one credential, structure must survive.
     const YML_FILE = join(TEST_DIR, 'hosts.yml')
@@ -1880,7 +1880,7 @@ describe.if(isLinux)('end-to-end JWT decode masking via SandboxManager', () => {
   const TEST_DIR = join(tmpdir(), 'srt-credmask-jwt-e2e-' + Date.now())
   const JWT_FILE = join(TEST_DIR, 'id-token')
   const HOST_A = 'localhost'
-  const HOST_B = 'localtest.me'
+  const HOST_B = '127.0.0.1'
 
   const b64u = (s: string) => Buffer.from(s, 'utf8').toString('base64url')
   const REAL_JWT =
@@ -2012,7 +2012,7 @@ describe.if(isLinux)('end-to-end maskClaims via SandboxManager', () => {
   const TEST_DIR = join(tmpdir(), 'srt-credmask-claims-e2e-' + Date.now())
   const JWT_FILE = join(TEST_DIR, 'id-token')
   const HOST_A = 'localhost'
-  const HOST_B = 'localtest.me'
+  const HOST_B = '127.0.0.1'
 
   const b64u = (s: string) => Buffer.from(s, 'utf8').toString('base64url')
   const REAL_CLAIM = 'e2e-real-claim-secret-0123456789'

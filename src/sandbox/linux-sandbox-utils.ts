@@ -8,6 +8,7 @@ import type { ChildProcess } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import path, { join } from 'node:path'
 import {
+  gitSafeDirEnv,
   containsGlobChars,
   encodeSandboxedCommand,
   expandGlobPattern,
@@ -15,6 +16,7 @@ import {
   isSymlinkOutsideBoundary,
   normalizePathForSandbox,
 } from './sandbox-utils.js'
+import { readNamesOf, writeNamesOf } from './path-entries.js'
 import type {
   FsReadRestrictionConfig,
   FsWriteRestrictionConfig,
@@ -41,6 +43,16 @@ export interface LinuxSandboxParams {
   socksProxyPort?: number
   /** Per-session proxy auth token; embedded in proxy env URLs. */
   proxyAuthToken?: string
+  /** Proxy username for local proxy auth (default: "srt"; may carry encoded commandId). */
+  proxyUser?: string
+  /** Optional per-invocation correlation key used for violation tagging (defaults to command). */
+  commandId?: string
+  /** Allow writes to `.git/config` (default: false; `.git/hooks` is always protected). */
+  allowGitConfig?: boolean
+  /** Maximum depth below cwd to scan for nested `.git` directories (default: 3). */
+  mandatoryDenySearchDepth?: number
+  /** Paths to mark as `safe.directory` for Git via `GIT_CONFIG_*` env vars. */
+  gitSafeDirectories?: readonly string[]
   /** httpProxyPort points at an external proxy, not the local mux — the
    * auth token must not be embedded in HTTP proxy env URLs. */
   httpProxyExternal?: boolean
@@ -974,9 +986,225 @@ interface FilesystemArgsState {
   usedEmptyReadOnlyDir: boolean
 }
 
+/** Default directory traversal depth when scanning below cwd for `.git` directories. */
+const DEFAULT_MANDATORY_DENY_SEARCH_DEPTH = 3
+
+/** Directories skipped during nested `.git` scans for performance. */
+const GIT_SCAN_SKIP_DIRS = new Set([
+  'node_modules',
+  '.cache',
+  '.venv',
+  'venv',
+  '__pycache__',
+  'target',
+])
+
+const GIT_SKIP_SCAN_ROOTS = new Set(['/', '/tmp', '/var/tmp', '/private/tmp'])
+
+function readGitPointerDir(dotGitFile: string): string | undefined {
+  try {
+    const content = fs.readFileSync(dotGitFile, 'utf8')
+    const m = /^gitdir:\s*(.+)$/m.exec(content)
+    const raw = m?.[1]?.trim()
+    if (!raw) return undefined
+    return path.resolve(path.dirname(dotGitFile), raw)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Built-in Linux mandatory write-deny paths for `.git/hooks`, `.git/config`,
+ * worktree/submodule `.git` pointer files (plus their resolved `gitdir:` and
+ * `commondir` targets), and `.git/modules/**` / `.git/worktrees/**`.
+ *
+ * Scans downward from `cwd` and user `extraRoots` up to `maxDepth`, and also
+ * walks upward from each root to protect enclosing parent (monorepo) `.git`
+ * directories. Leaves absent `.git` directories unmounted so `git init` works.
+ */
+export function linuxGetGitMandatoryDenyPaths(
+  allowGitConfig = false,
+  maxDepth = DEFAULT_MANDATORY_DENY_SEARCH_DEPTH,
+  cwd = process.cwd(),
+  extraRoots: readonly string[] = [],
+): string[] {
+  const denyPaths: string[] = []
+  const seen = new Set<string>()
+  const visitedGitDirs = new Set<string>()
+  const addPath = (p: string): void => {
+    if (!seen.has(p)) {
+      seen.add(p)
+      denyPaths.push(p)
+    }
+  }
+  const addGitDir = (dotGitPath: string): void => {
+    const resolved = path.resolve(dotGitPath)
+    if (visitedGitDirs.has(resolved)) return
+    visitedGitDirs.add(resolved)
+
+    addPath(path.join(resolved, 'hooks'))
+    if (!allowGitConfig) {
+      addPath(path.join(resolved, 'config'))
+      const wtConfig = path.join(resolved, 'config.worktree')
+      if (fs.existsSync(wtConfig)) addPath(wtConfig)
+    }
+
+    // Protect worktree gitdirs under `.git/worktrees/*`
+    const worktreesDir = path.join(resolved, 'worktrees')
+    try {
+      for (const entry of fs.readdirSync(worktreesDir, {
+        withFileTypes: true,
+      })) {
+        if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+        const wtDir = path.join(worktreesDir, entry.name)
+        addPath(path.join(wtDir, 'hooks'))
+        if (!allowGitConfig) {
+          addPath(path.join(wtDir, 'config'))
+          addPath(path.join(wtDir, 'config.worktree'))
+        }
+      }
+    } catch {
+      // No worktrees dir
+    }
+
+    // Protect submodule gitdirs under `.git/modules/**`
+    const modulesDir = path.join(resolved, 'modules')
+    if (fs.existsSync(modulesDir)) {
+      const modStack: Array<{ dir: string; depth: number }> = [
+        { dir: modulesDir, depth: 0 },
+      ]
+      const modMaxDepth = maxDepth + 2
+      while (modStack.length > 0) {
+        const cur = modStack.pop()!
+        if (
+          fs.existsSync(path.join(cur.dir, 'HEAD')) ||
+          fs.existsSync(path.join(cur.dir, 'hooks')) ||
+          fs.existsSync(path.join(cur.dir, 'config'))
+        ) {
+          addPath(path.join(cur.dir, 'hooks'))
+          if (!allowGitConfig) addPath(path.join(cur.dir, 'config'))
+        }
+        if (cur.depth >= modMaxDepth) continue
+        try {
+          for (const entry of fs.readdirSync(cur.dir, {
+            withFileTypes: true,
+          })) {
+            if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+            if (
+              entry.name === 'objects' ||
+              entry.name === 'logs' ||
+              entry.name === 'refs'
+            ) {
+              continue
+            }
+            modStack.push({
+              dir: path.join(cur.dir, entry.name),
+              depth: cur.depth + 1,
+            })
+          }
+        } catch {
+          // Unreadable dir
+        }
+      }
+    }
+  }
+
+  const inspectDotGit = (dir: string): void => {
+    const dotGit = path.join(dir, '.git')
+    let st: fs.Stats
+    try {
+      st = fs.lstatSync(dotGit)
+    } catch {
+      return
+    }
+    if (st.isDirectory()) {
+      addGitDir(dotGit)
+    } else if (st.isFile()) {
+      // Protect the worktree/submodule `.git` pointer file itself read-only so
+      // the sandbox cannot redirect `gitdir:` to an attacker-controlled dir.
+      addPath(dotGit)
+      const gitDir = readGitPointerDir(dotGit)
+      if (gitDir) {
+        addGitDir(gitDir)
+        try {
+          const commonRaw = fs
+            .readFileSync(path.join(gitDir, 'commondir'), 'utf8')
+            .trim()
+          if (commonRaw) {
+            addGitDir(path.resolve(gitDir, commonRaw))
+          }
+        } catch {
+          // No commondir
+        }
+      }
+    }
+  }
+
+  // Walk upward from cwd and each extraRoot to protect enclosing parent repos
+  // (e.g. monorepos where cwd is a subdirectory under an allowed write root).
+  const checkedParents = new Set<string>()
+  for (const startRoot of [cwd, ...extraRoots]) {
+    let cur = path.resolve(startRoot)
+    while (cur && !checkedParents.has(cur)) {
+      checkedParents.add(cur)
+      inspectDotGit(cur)
+      const parent = path.dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+  }
+
+  // Walk downward from cwd and non-system extraRoots up to maxDepth.
+  const scannedDirs = new Set<string>()
+  const stack: Array<{ dir: string; depth: number }> = [
+    { dir: path.resolve(cwd), depth: 0 },
+  ]
+  for (const root of extraRoots) {
+    const resolved = path.resolve(root)
+    if (
+      resolved === path.resolve(cwd) ||
+      GIT_SKIP_SCAN_ROOTS.has(resolved) ||
+      resolved.startsWith('/dev/')
+    ) {
+      continue
+    }
+    try {
+      if (fs.statSync(resolved).isDirectory()) {
+        stack.push({ dir: resolved, depth: 0 })
+      }
+    } catch {
+      // Skip non-existent or non-directory root
+    }
+  }
+
+  while (stack.length > 0) {
+    const { dir, depth } = stack.pop()!
+    if (scannedDirs.has(dir)) continue
+    scannedDirs.add(dir)
+    inspectDotGit(dir)
+    if (depth >= maxDepth) continue
+
+    let entries: fs.Dirent[]
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.isSymbolicLink()) continue
+      if (entry.name === '.git' || GIT_SCAN_SKIP_DIRS.has(entry.name)) continue
+      stack.push({ dir: path.join(dir, entry.name), depth: depth + 1 })
+    }
+  }
+
+  return denyPaths
+}
+
 function collectWriteAndDenyWriteArgs(
   writeConfig: FsWriteRestrictionConfig | undefined,
   state: FilesystemArgsState,
+  allowGitConfig = false,
+  mandatoryDenySearchDepth = DEFAULT_MANDATORY_DENY_SEARCH_DEPTH,
 ): void {
   const { args, allowedWritePaths, denyWriteArgs, denyWriteRawDests } = state
 
@@ -988,7 +1216,9 @@ function collectWriteAndDenyWriteArgs(
   args.push('--ro-bind', '/', '/')
 
   for (const pathPattern of writeConfig.allowOnly || []) {
-    const normalizedPath = normalizePathForSandbox(pathPattern)
+    const normalizedPath = normalizePathForSandbox(pathPattern, {
+      literal: true,
+    })
     logForDebugging(
       `[Sandbox Linux] Processing write path: ${pathPattern} -> ${normalizedPath}`,
     )
@@ -1054,8 +1284,18 @@ function collectWriteAndDenyWriteArgs(
     denyWriteRawDests.set(symlink, rawPath)
   }
 
-  for (const pathPattern of writeConfig.denyWithinAllow || []) {
-    const rawPath = normalizePathForSandbox(pathPattern)
+  const allDenyPaths = [
+    ...(writeConfig.denyWithinAllow || []),
+    ...linuxGetGitMandatoryDenyPaths(
+      allowGitConfig,
+      mandatoryDenySearchDepth,
+      process.cwd(),
+      allowedWritePaths,
+    ),
+  ]
+
+  for (const pathPattern of allDenyPaths) {
+    const rawPath = normalizePathForSandbox(pathPattern, { literal: true })
     if (rawPath.startsWith('/dev/')) continue
 
     // Detect symlinks inside allowedWritePaths BEFORE resolveSymlinkedDenyPath
@@ -1233,7 +1473,7 @@ function applyReadDenyAndMaskArgs(
   // translates to /usr/bin when /usr is masked by tmpfs.
   const rootSymlinks: Array<{ link: string; target: string }> = []
   for (const p of readConfig?.denyOnly || []) {
-    if (normalizePathForSandbox(p) === '/') {
+    if (normalizePathForSandbox(p, { literal: true }) === '/') {
       for (const child of fs.readdirSync('/')) {
         if (rootSkip.has(child)) continue
         const childPath = '/' + child
@@ -1274,7 +1514,9 @@ function applyReadDenyAndMaskArgs(
   }
 
   // Precompute resolveDenyDest once per path instead of O(N log N) inside sort.
-  const normalizedRaw = readDenyPaths.map(p => normalizePathForSandbox(p))
+  const normalizedRaw = readDenyPaths.map(p =>
+    normalizePathForSandbox(p, { literal: true }),
+  )
   const resolvedDestMap = new Map<string, string>()
   const getResolvedDest = (p: string): string => {
     let dest = resolvedDestMap.get(p)
@@ -1439,16 +1681,20 @@ function layerDenyWriteAndRestackArgs(state: FilesystemArgsState): void {
  * Generate filesystem bind mount arguments for bwrap
  */
 function generateFilesystemArgs(
-  readConfig: FsReadRestrictionConfig | undefined,
-  writeConfig: FsWriteRestrictionConfig | undefined,
+  readConfigIn: FsReadRestrictionConfig | undefined,
+  writeConfigIn: FsWriteRestrictionConfig | undefined,
   maskedFileBinds: Array<{ realPath: string; fakePath: string }> | undefined,
   maskedFileStoreDir: string | undefined,
+  allowGitConfig = false,
+  mandatoryDenySearchDepth = DEFAULT_MANDATORY_DENY_SEARCH_DEPTH,
 ): string[] {
+  const readConfig = readNamesOf(readConfigIn)
+  const writeConfig = writeNamesOf(writeConfigIn)
   const state: FilesystemArgsState = {
     args: [],
     allowedWritePaths: [],
     readAllowPaths: (readConfig?.allowWithinDeny || []).map(p =>
-      normalizePathForSandbox(p),
+      normalizePathForSandbox(p, { literal: true }),
     ),
     denyWriteArgs: [],
     denyWriteRawDests: new Map(),
@@ -1458,7 +1704,12 @@ function generateFilesystemArgs(
     usedEmptyReadOnlyDir: false,
   }
 
-  collectWriteAndDenyWriteArgs(writeConfig, state)
+  collectWriteAndDenyWriteArgs(
+    writeConfig,
+    state,
+    allowGitConfig,
+    mandatoryDenySearchDepth,
+  )
   applyReadDenyAndMaskArgs(readConfig, maskedFileBinds, state)
   layerDenyWriteAndRestackArgs(state)
 
@@ -1612,6 +1863,11 @@ export async function wrapCommandWithSandboxLinux(
     httpProxyPort,
     socksProxyPort,
     proxyAuthToken,
+    proxyUser,
+    commandId,
+    allowGitConfig = false,
+    mandatoryDenySearchDepth = DEFAULT_MANDATORY_DENY_SEARCH_DEPTH,
+    gitSafeDirectories,
     httpProxyExternal,
     socksProxyExternal,
     allowedDomains,
@@ -1632,16 +1888,24 @@ export async function wrapCommandWithSandboxLinux(
     observeSocketPath,
   } = params
 
+  const mergedSetEnvVars = gitSafeDirEnv(
+    gitSafeDirectories,
+    setEnvVars,
+    unsetEnvVars,
+  )
+
   // Determine if we have restrictions to apply
   // Read: denyOnly pattern - empty array means no restrictions
   // Write: allowOnly pattern - undefined means no restrictions, any config means restrictions
   const hasReadRestrictions =
-    (readConfig && readConfig.denyOnly.length > 0) ||
+    (readConfig &&
+      (readConfig.denyOnly.length > 0 ||
+        (readConfig.literalDenyOnly?.length ?? 0) > 0)) ||
     (maskedFileBinds !== undefined && maskedFileBinds.length > 0)
   const hasWriteRestrictions = writeConfig !== undefined
   const hasEnvRestrictions =
     (unsetEnvVars !== undefined && unsetEnvVars.length > 0) ||
-    (setEnvVars !== undefined && Object.keys(setEnvVars).length > 0)
+    (mergedSetEnvVars !== undefined && Object.keys(mergedSetEnvVars).length > 0)
 
   // Check if we need any sandboxing
   if (
@@ -1714,7 +1978,7 @@ export async function wrapCommandWithSandboxLinux(
         bwrapArgs.push(
           '--setenv',
           'SRT_ENCODED_CMD',
-          encodeSandboxedCommand(command),
+          encodeSandboxedCommand(commandId ?? command),
         )
       } else {
         logForDebugging(
@@ -1735,7 +1999,7 @@ export async function wrapCommandWithSandboxLinux(
       }
       // Masked credentials override the inherited real value with a
       // sentinel; bwrap --setenv replaces any inherited value of NAME.
-      for (const [name, value] of Object.entries(setEnvVars ?? {})) {
+      for (const [name, value] of Object.entries(mergedSetEnvVars ?? {})) {
         bwrapArgs.push('--setenv', name, value)
       }
     }
@@ -1776,7 +2040,12 @@ export async function wrapCommandWithSandboxLinux(
           writeConfig === undefined,
           // The socat bridges forward to the host endpoint, which may be
           // an external proxy — the token must not ride along to it.
-          { httpProxyExternal, socksProxyExternal, allowedDomains },
+          {
+            httpProxyExternal,
+            socksProxyExternal,
+            allowedDomains,
+            proxyUser,
+          },
         )
         bwrapArgs.push(
           ...proxyEnv.flatMap((env: string) => {
@@ -1813,6 +2082,8 @@ export async function wrapCommandWithSandboxLinux(
       writeConfig,
       maskedFileBinds,
       maskedFileStoreDir,
+      allowGitConfig,
+      mandatoryDenySearchDepth,
     )
     bwrapArgs.push(...fsArgs)
 

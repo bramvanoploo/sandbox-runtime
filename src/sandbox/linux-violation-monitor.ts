@@ -19,6 +19,9 @@ import {
 export interface LinuxViolationMonitorPolicy {
   allowWritePaths: string[]
   denyWritePaths: string[]
+  /** Literal write paths (not glob patterns; trailing `/**` is preserved). */
+  literalAllowWritePaths?: string[]
+  literalDenyWritePaths?: string[]
   ignoreViolations?: IgnoreViolationsConfig
   /** When true, filesystem isolation is disabled so writes are not violations. */
   disabled?: boolean
@@ -35,7 +38,12 @@ export interface LinuxViolationMonitorOptions {
   allowWritePaths: string[]
   /** Paths bwrap re-mounts read-only inside an allowWrite region. */
   denyWritePaths: string[]
+  /** Literal write paths (not glob patterns; trailing `/**` is preserved). */
+  literalAllowWritePaths?: string[]
+  literalDenyWritePaths?: string[]
   ignoreViolations?: IgnoreViolationsConfig
+  /** Map a decoded commandId back to human-readable commandText before ignore/emit. */
+  resolveCommandText?: (command: string) => string
   /**
    * Optional dynamic policy getter (e.g. from SandboxManager so live
    * `updateConfig()` changes take effect immediately). Falls back to the
@@ -108,8 +116,21 @@ export function startLinuxSandboxViolationMonitor(
     )
     return norm || '/'
   }
-  const staticAllow = opts.allowWritePaths.map(normalizePrefix)
-  const staticDeny = opts.denyWritePaths.map(normalizePrefix)
+  const normalizeLiteralPrefix = (p: string): string => {
+    const norm = normalizePathForSandbox(p, { literal: true }).replace(
+      /\/+$/,
+      '',
+    )
+    return norm || '/'
+  }
+  const staticAllow = [
+    ...opts.allowWritePaths.map(normalizePrefix),
+    ...(opts.literalAllowWritePaths ?? []).map(normalizeLiteralPrefix),
+  ]
+  const staticDeny = [
+    ...opts.denyWritePaths.map(normalizePrefix),
+    ...(opts.literalDenyWritePaths ?? []).map(normalizeLiteralPrefix),
+  ]
 
   // sun_path is 108 bytes; mkdtemp under tmpdir() keeps us well under.
   const sockDir = mkdtempSync(join(tmpdir(), 'srt-obs-'))
@@ -129,8 +150,14 @@ export function startLinuxSandboxViolationMonitor(
     }
     const p = opts.getPolicy()
     return {
-      allowWritePaths: p.allowWritePaths.map(normalizePrefix),
-      denyWritePaths: p.denyWritePaths.map(normalizePrefix),
+      allowWritePaths: [
+        ...p.allowWritePaths.map(normalizePrefix),
+        ...(p.literalAllowWritePaths ?? []).map(normalizeLiteralPrefix),
+      ],
+      denyWritePaths: [
+        ...p.denyWritePaths.map(normalizePrefix),
+        ...(p.literalDenyWritePaths ?? []).map(normalizeLiteralPrefix),
+      ],
       ignoreViolations: p.ignoreViolations,
       disabled: Boolean(p.disabled),
     }
@@ -194,7 +221,10 @@ export function startLinuxSandboxViolationMonitor(
     let command: string | undefined
     if (encodedCommand) {
       try {
-        command = decodeSandboxedCommand(encodedCommand)
+        const decoded = decodeSandboxedCommand(encodedCommand)
+        command = opts.resolveCommandText
+          ? opts.resolveCommandText(decoded)
+          : decoded
       } catch {
         /* ignore */
       }

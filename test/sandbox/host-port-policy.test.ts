@@ -398,8 +398,8 @@ describe('Host:Port Network Policy (HTTP, CONNECT, and SOCKS5)', () => {
       expect(await socksConnectViaProxy(mgr, 'localhost', portA)).toBe(0x00)
 
       // localhost on portB passes filterNetworkRequest ('localhost' allowed),
-      // then makeSafeDnsLookup blocks the resolved loopback IP for portB
-      expect((await httpViaProxy(mgr, 'localhost', portB)).status).toBe(502)
+      // then resolved-address-guard blocks the resolved loopback IP for portB with 403
+      expect((await httpViaProxy(mgr, 'localhost', portB)).status).toBe(403)
       expect(await socksConnectViaProxy(mgr, 'localhost', portB)).not.toBe(0x00)
 
       expect(

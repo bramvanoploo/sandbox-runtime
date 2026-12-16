@@ -612,7 +612,7 @@ describe.if(isLinux)('per-credential injectHosts via SandboxManager', () => {
   // proxy distinguishes them by the absolute-URI host on the plain-HTTP
   // path, which is what destHost gating sees.
   const GH_HOST = 'localhost'
-  const NPM_HOST = 'localtest.me'
+  const NPM_HOST = '127.0.0.1'
 
   let ghUp: Server, ghPort: number, ghHeaders: IncomingHttpHeaders | undefined
   let npmUp: Server,
@@ -730,7 +730,7 @@ describe.if(isLinux)(
     const VAR = 'SRT_TEST_DEFAULT_TOKEN'
     const REAL = 'default-real-secret'
     const HOST_A = 'localhost'
-    const HOST_B = 'localtest.me'
+    const HOST_B = '127.0.0.1'
 
     let upA: Server, portA: number, hdrA: IncomingHttpHeaders | undefined
     let upB: Server, portB: number, hdrB: IncomingHttpHeaders | undefined
@@ -973,7 +973,7 @@ describe.if(isLinux)('env decode: "jwt" masking on Linux (bwrap)', () => {
 describe.if(isLinux)('end-to-end env decode masking via SandboxManager', () => {
   const JWT_VAR = 'SRT_TEST_E2E_JWT_TOKEN'
   const HOST_A = 'localhost'
-  const HOST_B = 'localtest.me'
+  const HOST_B = '127.0.0.1'
 
   const b64u = (s: string) => Buffer.from(s, 'utf8').toString('base64url')
   const REAL_JWT =
@@ -1216,7 +1216,7 @@ describe.if(isLinux)('env maskClaims masking on Linux (bwrap)', () => {
 describe.if(isLinux)('end-to-end env maskClaims via SandboxManager', () => {
   const JWT_VAR = 'SRT_TEST_E2E_JWT_CLAIMS'
   const HOST_A = 'localhost'
-  const HOST_B = 'localtest.me'
+  const HOST_B = '127.0.0.1'
 
   const b64u = (s: string) => Buffer.from(s, 'utf8').toString('base64url')
   const REAL_CLAIM = 'e2e-env-claim-secret-0123456789'

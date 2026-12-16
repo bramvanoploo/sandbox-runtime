@@ -6,17 +6,19 @@ Effective sandboxing requires both filesystem and network isolation: without fil
 
 ### Network Isolation
 
-Host-side HTTP and SOCKS5 proxies enforce `allowedDomains` and `deniedDomains` (exact domains, wildcards, IPv4/IPv6 literals, and `host:port` rules, with canonicalization for `inet_aton` shorthands and IPv4-mapped IPv6), perform port-aware DNS-rebinding/SSRF checks at dial time (rejecting resolved IPs matching `deniedDomains` with `EACCES` and recording a `dns-rebinding` violation), and enforce the optional `allowedPorts`/`deniedPorts` destination-port gate (a hard port cap that can only subtract access). Explicitly allowed loopback or private/link-local targets are stripped from `NO_PROXY`/`no_proxy` inside the sandbox so HTTP clients route them through the proxy:
+Host-side HTTP and SOCKS5 proxies enforce `allowedDomains` and `deniedDomains` (exact domains, wildcards, IPv4/IPv6 literals, and `host:port` rules, with canonicalization for `inet_aton` shorthands and IPv4-mapped IPv6), per-command allowlists (`registerCommandNetworkLists` authenticated via `srt.<base64url-commandId>` proxy usernames), and the optional `allowedPorts`/`deniedPorts` destination-port gate (a hard port cap that can only subtract access). At dial time, a port-aware **resolved-address guard** (`resolved-address-guard.ts`) inspects DNS results to block loopback, unspecified, link-local, multicast, broadcast, cloud metadata (IPv4 & IPv6), NAT64/6to4 embedded IPv4, local host interface addresses, `deniedDomains` IP literals, and configured `network.deniedResolvedAddresses` CIDRs — rejecting blocked resolutions with HTTP `403` (`X-Proxy-Error: address_not_allowed`) and recording a `dns-rebinding` violation while preserving explicit `allowedDomains` IP literals and `.localhost` → loopback. Explicitly allowed loopback or private/link-local targets are stripped from `NO_PROXY`/`no_proxy` inside the sandbox so HTTP clients route them through the proxy.
+
+When `network.tlsTerminate` is enabled (bounded by `maxTunnels` and `handshakeTimeoutMs`), `CONNECT` tunnels are terminated in-process to run `filterRequest` inspection (`setHeaders`/`removeHeaders`/`onResponse`, refusing `TRACE`/`TRACK` with `405`), streaming header & body sentinel substitution, and AWS SigV4 re-signing. Additional HTTP/TLS hardening options (`refuseOpaqueTunnels`, `requireHostMatch`, `ambiguousRequestTarget`, `allowPlaintextHeaderSet`, `stripResponseHeaders`) enforce strict request/response hygiene.
 
 - **macOS:** Seatbelt profiles allow outbound localhost communication only to the proxy ports and block all other network access.
 - **Linux:** The bubblewrap container has its network and IPC namespaces removed (`--unshare-net`, `--unshare-ipc`). Traffic is bridged via `socat` over bind-mounted Unix domain sockets (in a `0700` bridge directory) to the host proxies.
 
-HTTP denials carry an `X-Proxy-Error` header — `blocked-by-allowlist` for domain rules, `blocked-by-port` for the port gate — so tools and operators can tell which rule rejected a connection.
+HTTP denials carry an `X-Proxy-Error` header — `blocked-by-allowlist` for domain rules, `blocked-by-port` for the port gate, `address_not_allowed` for resolved-address/DNS-rebinding blocks, `opaque-tunnel-refused` for `refuseOpaqueTunnels`, `host-mismatch` for `requireHostMatch`, `ambiguous-request-target` for `ambiguousRequestTarget: "refuse"`, `tunnel-limit-reached` (`503`) for `maxTunnels`, `sigv4-denied` for unsupported SigV4 shapes, `plaintext_header_set` for cleartext `setHeaders`, and `method_refused` (`405`) for `TRACE`/`TRACK` — so tools and operators can tell which rule rejected a connection.
 
 ### Filesystem Isolation
 
-- **macOS:** `sandbox-exec` with dynamically generated Seatbelt profiles.
-- **Linux:** `bubblewrap` bind mounts marking paths read-only or read-write, with a minimal `--dev /dev` mount plus explicit `--dev-bind` entries for `filesystem.allowDevices`.
+- **macOS:** `sandbox-exec` with dynamically generated Seatbelt profiles, supporting `{ path, literal: true }` literal entries and built-in mandatory write protection for `.git/hooks` and `.git/config` (unless `filesystem.allowGitConfig: true`).
+- **Linux:** `bubblewrap` bind mounts marking paths read-only or read-write (with `{ path, literal: true }` support and built-in mandatory write denies for `.git/hooks` and `.git/config` in `cwd` and nested repos up to `mandatoryDenySearchDepth`), plus a minimal `--dev /dev` mount and explicit `--dev-bind` entries for `filesystem.allowDevices`.
 
 ## Unix Socket Restrictions (Linux)
 

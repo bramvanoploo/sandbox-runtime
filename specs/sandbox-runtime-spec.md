@@ -24,7 +24,9 @@ All schemas use `zod/v3` and `.strict()` validation so typos or unknown keys fai
 - `network`: `NetworkConfigSchema` (required)
 - `filesystem`: `FilesystemConfigSchema` (required)
 - `capabilities`: `CapabilitiesConfigSchema` (optional; all flags default to `false`)
-- `credentials`: `CredentialsConfigSchema` (optional)
+- `git`: `GitConfigSchema` (optional block; `{ safeDirectories: string[] }` defaulting to `[]`, injected via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>`)
+- `mandatoryDenySearchDepth`: `number` (`0–10`, optional; Linux nested `.git` scan depth, default `3`)
+- `credentials`: `CredentialsConfigSchema` (optional; includes `files`, `envVars`, `awsPairs`, `sigv4`, `allowPlaintextInject`)
 - `ignoreViolations`: `IgnoreViolationsConfigSchema` (`Record<string, string[]>`, optional)
 - `enableWeakerNestedSandbox`: `boolean` (optional; Linux unprivileged container fallback)
 - `enableWeakerNetworkIsolation`: `boolean` (optional; macOS `trustd.agent` / `configd` lookup)
@@ -39,25 +41,29 @@ All schemas use `zod/v3` and `.strict()` validation so typos or unknown keys fai
 ### 2.2 `NetworkConfigSchema`
 - `allowedDomains`: `networkAllowedRuleSchema[]` — exact domains, `*.domain` wildcards, `localhost`, IPv4, IPv6 (`::1`, `[::1]`), and paired `:port` (`1–65535`) rules (`api.openai.com:443`, `127.0.0.1:11434`, `[::1]:8080`). Rejects `*`, `*:port`, overly broad wildcards (`*.com`), zone IDs (`%`), protocols, paths, whitespace, control characters, and all-numeric pseudo-domains (`999.999.999.999`). Empty array = block all outbound network.
 - `deniedDomains`: `networkDeniedRuleSchema[]` — same syntax plus `*` and `*:port`.
+- `deniedDomainReasons`: `Record<string, string>` (optional) — custom denial messages per denied rule surfaced in 403 responses and violations.
+- `deniedResolvedAddresses`: `string[]` (optional; every entry must parse as an IP or CIDR) — additional IP/CIDR ranges blocked after DNS resolution via `resolved-address-guard.ts`.
 - `allowedPorts` / `deniedPorts`: `number[]` (`1–65535`, integers). Session-level global port cap evaluated before domain rules.
-- `strictAllowlist`: `boolean` (optional) — skips `SandboxAskCallback` when true.
-- `allowUnixSockets`: `string[]` (optional; macOS path-based allowlist; ignored on Linux).
+- `strictAllowlist`: `boolean` (optional) — skips per-command network allowlists and `SandboxAskCallback` when true.
+- `allowUnixSockets`: `string[]` (optional; macOS path-based allowlist. On Linux it does not filter sockets — seccomp cannot match paths — but listed paths exempt the matching entries from the sensitive-socket guardrail's `filesystem.denyRead` additions).
 - `allowAllUnixSockets`: `boolean` (optional; disables Unix socket blocking on both platforms and also unblocks `AF_VSOCK` on Linux).
 - `allowLocalBinding`: `boolean` (optional; allows binding local ports).
 - `allowMachLookup`: `string[]` (optional; macOS XPC/Mach service names with optional single trailing `*`).
 - `httpProxyPort` / `socksProxyPort`: `number` (optional; external proxy ports).
 - `allowUnauthenticatedSocksProxy`: `boolean` (optional).
 - `mitmProxy`: `{ socketPath, domains }` (optional; `domains` rejects `:port` and `*`, and accepts IP literals such as `127.0.0.1` and `::1`).
-- `tlsTerminate`: `{ caCertPath?, caKeyPath?, excludeDomains?, extraCaCertPaths? }` (optional; `caCertPath` and `caKeyPath` must be paired; `excludeDomains` rejects `:port` and `*`, and accepts IP literals).
+- `tlsTerminate`: `{ caCertPath?, caKeyPath?, excludeDomains?, extraCaCertPaths?, maxTunnels?, handshakeTimeoutMs? }` (optional; `caCertPath` and `caKeyPath` must be paired; `excludeDomains` rejects `:port` and `*`, and accepts IP literals; `maxTunnels` defaults to `256` and `handshakeTimeoutMs` defaults to `30000`).
 - `parentProxy`: `{ http?, https?, noProxy? }` (optional; `http`/`https` URLs only).
-- `filterRequest`: `FilterRequestCallback` (optional, library-only).
+- `filterRequest`: `FilterRequestCallback` (optional, library-only; supports `setHeaders`, `removeHeaders`, `onResponse`, custom `status`/`mark`, and refuses `TRACE`/`TRACK` with `405`).
+- `allowPlaintextHeaderSet` (`boolean`), `stripResponseHeaders` (`string[]`), `refuseOpaqueTunnels` (`boolean`), `requireHostMatch` (`boolean`), `ambiguousRequestTarget` (`'refuse' | 'asSpelled' | 'normalize'`).
 
 ### 2.3 `FilesystemConfigSchema`
-- `disabled`: `boolean` (optional; disables read/write policy enforcement; Linux `allowDevices` still applies).
-- `denyRead`: `string[]`
-- `allowRead`: `string[]` (optional; re-allows paths within `denyRead`)
-- `allowWrite`: `string[]`
-- `denyWrite`: `string[]` (takes precedence over `allowWrite`)
+- `disabled`: `boolean` (optional; disables read/write policy enforcement and built-in `.git` mandatory write denies; Linux `allowDevices` still applies).
+- `denyRead`: `FilesystemPathEntry[]` (`string | { path: string; literal: true }`)
+- `allowRead`: `FilesystemPathEntry[]` (optional; re-allows paths within `denyRead`)
+- `allowWrite`: `FilesystemPathEntry[]`
+- `denyWrite`: `FilesystemPathEntry[]` (takes precedence over `allowWrite`)
+- `allowGitConfig`: `boolean` (optional, default `false`; allows writes to `.git/config` while keeping `.git/hooks` write-protected).
 - `allowDevices`: `devicePathSchema[]` (optional; Linux-only `--dev-bind` paths/single-level globs starting with `/dev/`, rejecting `/dev`, `/dev/`, `/dev/*`, `/dev/?*` / `/dev/??` all-wildcard top-level globs, `/dev/**` and inline `**` globstars (`/dev/d**`), nested or multi-level globs (`/dev/*/*`, `/dev/dri/**`, `/dev/dri/?/?`) across `*`/`?`/`[...]`, redundant separators that normalize back to a catch-all (`/dev//*`, `/dev/./*`), `..`, whitespace, and control chars).
 
 ### 2.4 `CapabilitiesConfigSchema`
@@ -78,7 +84,7 @@ Optional boolean toggles (all default `false`):
 
 ### 3.1 Proxy Topology (`mux-proxy.ts`, `http-proxy.ts`, `socks-proxy.ts`, `proxy-auth.ts`)
 - A single multiplexed local TCP listener (`mux-proxy.ts`) sniffs the first byte (`0x05` → SOCKS5, otherwise HTTP/CONNECT) and routes to the in-process HTTP and SOCKS5 servers.
-- Per-session random bearer auth (`Proxy-Authorization: Basic base64("srt:<token>")` and SOCKS5 RFC 1929 username/password) prevents unauthorized local processes from using the host proxies (unless `allowUnauthenticatedSocksProxy: true` for SOCKS5).
+- Per-session random bearer auth (`Proxy-Authorization: Basic base64("srt:<token>")` or `Basic base64("srt.<base64url-commandId>:<token>")` and matching SOCKS5 RFC 1929 username/password) prevents unauthorized local processes from using the host proxies (unless `allowUnauthenticatedSocksProxy: true` for SOCKS5) and carries per-invocation `commandId` attribution. `commandId` is never truncated: it must be at most 180 UTF-8 bytes so it encodes within the 240-character username budget, and longer ids are rejected at `registerCommandNetworkLists` / `wrapWithSandbox`.
 - On Linux, `bwrap` runs with `--unshare-net` and `--unshare-ipc`; two `socat` listeners inside the sandbox bridge `localhost:3128` (HTTP) and `localhost:1080` (SOCKS5) over bind-mounted Unix domain sockets in a `0700` host bridge directory.
 - On macOS, Seatbelt restricts outbound connections solely to `localhost:<muxPort>` unless `allowLocalBinding` is enabled.
 - `generateProxyEnvVars()` sets `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` and strips any default `NO_PROXY`/`no_proxy` entry (`localhost`, `127.0.0.1`, `::1`, or private/link-local CIDRs `169.254.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`) matched by `allowedDomains`, so sandboxed HTTP clients route explicitly allowed loopback or LAN `host:port` targets through the proxy rather than attempting blocked direct connections.
@@ -88,24 +94,26 @@ Optional boolean toggles (all default `false`):
 2. **Global Port Gate:** `allowedPorts` (if defined) acts as a hard cap; else `deniedPorts` is checked. Denials return `{ allowed: false, reason: 'port' }` (`X-Proxy-Error: blocked-by-port`).
 3. **`deniedDomains` (Deny Wins):** Evaluated via `matchesNetworkRule(canonicalHost, port, rule)`. Denies matching host (and optional `:port`).
 4. **`allowedDomains`:** Evaluated via `matchesNetworkRule(canonicalHost, port, rule)`. Allows matching host (and optional `:port`).
-5. **Fallback:** If `strictAllowlist` is true or no `SandboxAskCallback` is registered, deny (`reason: 'allowlist'`); otherwise consult `sandboxAskCallback({ host, port })`.
-6. **DNS Rebinding / SSRF Prevention (`makeSafeDnsLookup(port)`):** Direct outbound HTTP/HTTPS/TLS-terminate/SOCKS dials pass a port-aware custom DNS `lookup` function that checks every resolved IP against `config.network.deniedDomains` via `matchesNetworkRule(canon, port, rule)`, rejecting blocked resolutions with `EACCES` and recording a `dns-rebinding` violation.
-7. **Request Inspection & TLS Termination (`request-filter.ts`, `tls-terminate-proxy.ts`, `mitm-ca.ts`, `mitm-leaf.ts`):** When `tlsTerminate` is enabled, `CONNECT` tunnels for non-excluded domains are terminated with an ephemeral or configured CA, enabling `filterRequest` inspection and sentinel→real header substitution; `excludeDomains` and `extraCaCertPaths` support mTLS/cert-pinning hosts. `parentProxy` chains non-`NO_PROXY` outbound traffic through an upstream HTTP/HTTPS proxy.
+5. **Per-Command Allowlists & Fallback:** If `strictAllowlist` is true, deny immediately (`reason: 'allowlist'`). Otherwise, check per-command rules registered under `commandId` via `registerCommandNetworkLists(commandId, { allowedDomains })`; if still unmatched and `SandboxAskCallback` is registered, consult `sandboxAskCallback({ host, port })` (supporting `{ allow: false, reason }` via `askCallbackDenyReason: true`).
+6. **Resolved-Address / DNS Rebinding Guard (`resolved-address-guard.ts`, `address.ts`):** Direct outbound HTTP/HTTPS/TLS-terminate/SOCKS dials pass a port-aware guard blocking loopback, unspecified, link-local, multicast, broadcast, cloud metadata (IPv4 & IPv6), NAT64/6to4 embedded IPv4, local host interface addresses, `deniedDomains` IP literals, and `network.deniedResolvedAddresses` CIDRs (while permitting explicit `allowedDomains` IP literals and `.localhost` → loopback). Refusals throw `ResolvedAddressDeniedError`, return HTTP `403` (`X-Proxy-Error: address_not_allowed`), and record a `dns-rebinding` violation. The guard wraps DNS resolution, so a destination that is already an IP literal bypasses it; those are policed by the `deniedDomains` / `allowedDomains` pattern matcher instead.
+7. **Request Inspection, Body Substitution, SigV4 & TLS Termination (`request-filter.ts`, `body-substitution.ts`, `aws-sigv4.ts`, `credential-aws-pairs.ts`, `tls-terminate-proxy.ts`, `mitm-ca.ts`, `mitm-leaf.ts`):** When `tlsTerminate` is enabled, `CONNECT` tunnels (capped by `maxTunnels`, handshake-bounded by `handshakeTimeoutMs`) for non-excluded domains are terminated with an ephemeral or configured CA, enabling `filterRequest` inspection (`setHeaders`/`removeHeaders`/`onResponse`), streaming sentinel→real header and body substitution, and AWS SigV4 re-signing; `refuseOpaqueTunnels`, `requireHostMatch`, `ambiguousRequestTarget`, `allowPlaintextHeaderSet`, and `stripResponseHeaders` enforce request/response hardening across HTTP and terminated HTTPS.
 
 ---
 
 ## 4. Filesystem & Device Isolation
 
-### 4.1 Linux (`src/sandbox/linux-sandbox-utils.ts`, `src/sandbox/sandbox-utils.ts`)
+### 4.1 Linux (`src/sandbox/linux-sandbox-utils.ts`, `src/sandbox/sandbox-utils.ts`, `src/sandbox/path-entries.ts`)
 - Base root is `--ro-bind / /` (or `--bind / /` when `filesystem.disabled: true`).
 - `allowWrite` paths emit `--bind <path> <path>`; `denyWrite` paths re-bind read-only (or mount `/dev/null` for non-existent targets/ancestors, tracked in `bwrapMountPoints` for post-command cleanup).
+- Built-in mandatory write protection (`linuxGetGitMandatoryDenyPaths`) automatically protects `.git/hooks`, (unless `filesystem.allowGitConfig: true`) `.git/config`, worktree/submodule `.git` pointer files (plus resolved `gitdir:`/`commondir` targets), and `.git/modules/**` / `.git/worktrees/**` across `cwd`, enclosing parent (monorepo) repos, and sibling writable roots up to `mandatoryDenySearchDepth` (default `3`), while leaving absent `.git` dirs unmounted (so `git init` works) and skipping entirely when `filesystem.disabled: true`.
 - `denyRead` paths mount `--tmpfs` (for directories) or `--ro-bind /dev/null` (for files/symlinks), with `allowRead` re-binding allowed subtrees and re-applying `denyWrite` / masked-file precedence afterwards.
-- Symlink-boundary checks (`isSymlinkOutsideBoundary`) prevent escaping via symlinks; globs in `denyRead`/`allowRead` expand via `expandGlobPattern()`, while `allowWrite`/`denyWrite` strip trailing `/**` and skip remaining glob patterns (reported via `getLinuxGlobPatternWarnings()`).
+- Symlink-boundary checks (`isSymlinkOutsideBoundary`) prevent escaping via symlinks; globs in `denyRead`/`allowRead` expand via `expandGlobPattern()`, while `allowWrite`/`denyWrite` strip trailing `/**` and skip remaining glob patterns (reported via `getLinuxGlobPatternWarnings()`). Entries marked `{ path, literal: true }` (`FilesystemPathEntry`) are never glob-expanded, never trigger glob warnings, and resolve symlinks as literal paths.
+- `git.safeDirectories` injects `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` (`safe.directory`) via `buildPosixGitSafeDirEnv`, preserving any existing `GIT_CONFIG_*` env vars.
 - Minimal `--dev /dev` is always mounted, followed immediately by `generateDevBindArgs(allowDevices)` (backed by `resolveAllowedDevicePaths(allowDevices)`) emitting `--dev-bind <path> <path>` for explicitly listed `/dev/...` devices or globs (missing/unmatched optional devices are skipped cleanly, and `..` traversal or non-`/dev/...` paths are normalized and rejected defensively even when called directly outside schema validation).
 
 ### 4.2 macOS (`src/sandbox/macos-sandbox-utils.ts`)
 - Generates Seatbelt `(version 1)` `(deny default (with message "<logTag>"))` profiles.
-- Supports read-deny with `allowRead` carve-outs, write-allow with `denyWrite` exceptions, recursive `.gitignore`-style globs (`globToRegex`), symlink-creation blocking, and `file-write-unlink` move-blocking rules to prevent moving denied files into readable locations.
+- Supports read-deny with `allowRead` carve-outs, write-allow with `denyWrite` exceptions, `{ path, literal: true }` literal entries (always emitted as `(subpath ...)` rather than `(regex ...)`), built-in mandatory `.git` write protections (case-insensitive APFS matching, regex-escaped `cwd` glob chars, nested `.git` rename protection, worktree `.git` file + `gitdir:`/`commondir` + `.git/modules/**`/`.git/worktrees/**` protection, parent monorepo & sibling writable roots, while leaving absent `cwd/.git` creatable for `git init`), `git.safeDirectories` env injection, recursive `.gitignore`-style globs (`globToRegex`), symlink-creation blocking, and `file-write-unlink` move-blocking rules to prevent moving denied files into readable locations.
 
 ---
 
@@ -134,7 +142,8 @@ Optional boolean toggles (all default `false`):
 - `credentials.files` and `credentials.envVars` support `mode: 'deny'` (read-deny / `env -u` or `--unsetenv`) and `mode: 'mask'` (per-session `fake_value_<uuid4>` sentinels stored only in memory in `SentinelRegistry`).
 - Both `credentials.files` and `credentials.envVars` support `extract` regexes, `decode: 'jwt'` + `maskClaims`, and `onExtractNoMatch` (`'warn' | 'deny' | 'error'`); `maskDuplicates` applies to `credentials.files` (non-UTF-8 files fail closed with `deny`), while `credentials.envVars` `decode: 'jwt'` / `maskClaims` fail open with a stderr warning when verification fails.
 - On Linux, whole-file masking ro-binds sentinel files over targets from an immutable `MaskedFileStore` directory; on macOS, masked files degrade to read/write deny.
-- Host proxy substitutes sentinel→real in forwarded headers only when the destination host matches that credential's `injectHosts` over TLS-terminated HTTPS (or plaintext when `credentials.allowPlaintextInject: true`).
+- Host proxy substitutes sentinel→real in forwarded headers and uncompressed request bodies (`body-substitution.ts`) only when the destination host matches that credential's `injectHosts` over TLS-terminated HTTPS (or plaintext when `credentials.allowPlaintextInject: true`).
+- Linked AWS credential pairs (`credentials.awsPairs` or auto-detected `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN`) are held in `AwsPairRegistry` and re-signed (`AWS4-HMAC-SHA256`) on the TLS-terminated path (`aws-sigv4.ts`, `credential-aws-pairs.ts`); unsupported shapes (`streaming`, `presigned`, `sigv4a`) follow `credentials.sigv4` (`'deny'` by default, or `'passthrough'`).
 
 ---
 
@@ -164,12 +173,13 @@ Optional boolean toggles (all default `false`):
 ## 9. Library Lifecycle API (`src/index.ts`, `src/sandbox/sandbox-manager.ts`)
 
 - Both singleton `SandboxManager` and isolated multi-session `createSandboxManager()` expose:
-  - `initialize(config, sandboxAskCallback?, enableLogMonitor?)` — validates config, resolves parent proxy / MITM CA, checks dependencies, starts violation monitor and proxies/bridges.
-  - `wrapWithSandbox(command, binShell?, customConfig?, abortSignal?)` — resolves `capabilities` (logging any warnings) and the Linux sensitive-socket guardrail, expands Linux paths/globs, applies credentials, and returns the wrapped shell command. Per-call `customConfig.filesystem` and `customConfig.network` replace the corresponding session config blocks consistently (including `allowUnixSockets` and `allowLocalBinding` on macOS) whether or not `capabilities` are enabled.
-  - `updateConfig(newConfig)` — validates and hot-swaps `network.allowedDomains`/`deniedDomains`, port rules, `parentProxy`, and credential `injectHosts`; throws if `httpProxyPort`/`socksProxyPort` changed or `mitmProxy` conflicts with active `tlsTerminate`.
+  - `initialize(config, sandboxAskCallback?, enableLogMonitor?)` — validates config, resolves parent proxy / MITM CA, checks dependencies, starts violation monitor and proxies/bridges; concurrent in-flight calls with identical arguments dedupe, while conflicting concurrent calls throw `SandboxInitializeConflictError` (`code: 'initialize_conflict'`).
+  - `wrapWithSandbox(command, binShell?, customConfig?, abortSignal?, options?)` — resolves `capabilities` (logging any warnings) and the Linux sensitive-socket guardrail, expands Linux paths/globs (keeping `{ path, literal: true }` entries literal), applies built-in `.git/hooks` / `.git/config` write protection and `git.safeDirectories`, embeds `options.commandId` (≤180 UTF-8 bytes) into proxy auth & violation tags, applies credentials, and returns the wrapped shell command. Per-call `customConfig.filesystem` and `customConfig.network` replace the corresponding session config blocks consistently (including `allowUnixSockets` and `allowLocalBinding` on macOS) whether or not `capabilities` are enabled.
+  - `registerCommandNetworkLists(commandId, { allowedDomains })` / `unregisterCommandNetworkLists(commandId)` — registers/removes per-command allowlists (requiring an unguessable `commandId` of at least 22 non-surrogate characters and at most 180 UTF-8 bytes).
+  - `updateConfig(newConfig)` — validates and hot-swaps `network.allowedDomains`/`deniedDomains`, port rules, `parentProxy`, `tlsTerminate` hardening (including open keep-alive tunnels), and credential `injectHosts`/AWS pairs; throws if `httpProxyPort`/`socksProxyPort`, `tlsTerminate` enable/disable/CA paths, or `allowUnauthenticatedSocksProxy` changed, or if `mitmProxy` conflicts with active `tlsTerminate`.
   - `cleanupAfterCommand()` & `reset()` — tears down bridges, proxies, CA temp files, sentinel registries, and bwrap mount artifacts.
   - `checkDependencies(overrideConfig?)` — checks platform support, `bwrap`, `socat`, `apply-seccomp`, and private `/proc` capability; explicit `bwrapPath`, `socatPath`, and `seccomp.applyPath` overrides fail closed in `errors` when missing or non-executable instead of falling back to defaults.
-- `src/index.ts` also exports `ISandboxManager`, `SandboxViolationStore` / violation types, config schemas & types (`CredentialFileConfig`, `CredentialEnvVarConfig`, `CredentialMode`, etc.), restriction & filter types (`CredentialRestrictionConfig`, `NetworkHostPattern`, `MutateForwardedHeaders`, etc.), `SandboxDependencyCheck`, `detectHostEnvironment`, `resolveCapabilities`, `parseNetworkPattern`, `matchesNetworkRule`, `getDefaultWritePaths`, `getWslVersion`, and `Platform`.
+- `src/index.ts` also exports `SandboxInitializeConflictError`, `WrapWithSandboxOptions`, `ISandboxManager`, `SandboxViolationStore`, `SandboxViolationCallback`, `sanitizeDenialReason`, `MAX_DENIAL_REASON_LENGTH`, violation types, config schemas & types (`FilesystemPathEntry`, `GitConfig`, `CredentialFileConfig`, `CredentialEnvVarConfig`, `AwsPairConfig`, `Sigv4Config`, `CredentialMode`, etc.), restriction & filter types (`SandboxAskDecision`, `CredentialRestrictionConfig`, `NetworkHostPattern`, `MutateForwardedHeaders`, `AmbiguousRequestTargetMode`, etc.), `ResolvedAddressDeniedError`, `isResolvedAddressDenied`, `SandboxDependencyCheck`, `detectHostEnvironment`, `resolveCapabilities`, `parseNetworkPattern`, `matchesNetworkRule`, `getDefaultWritePaths`, `writeRootsOf`, `getWslVersion`, and `Platform`.
 
 ---
 
@@ -189,10 +199,10 @@ Optional boolean toggles (all default `false`):
 | Area | Primary Test Files |
 |---|---|
 | Schema & validation | `test/config-validation.test.ts`, `test/cli-config-loading.test.ts`, `test/utils/platform.test.ts` |
-| Domain, IP & `host:port` rules | `test/sandbox/domain-pattern.test.ts`, `test/sandbox/host-port-policy.test.ts`, `test/sandbox/port-policy.test.ts`, `test/sandbox/proxy-env-vars.test.ts` |
-| Proxies, MITM, TLS & parent proxy | `test/sandbox/http-proxy-*.test.ts`, `test/sandbox/socks-proxy.test.ts`, `test/sandbox/mux-proxy*.test.ts`, `test/sandbox/tls-terminate-*.test.ts`, `test/sandbox/mitm-*.test.ts`, `test/sandbox/parent-proxy*.test.ts`, `test/sandbox/request-filter.test.ts`, `test/configurable-proxy-ports.test.ts`, `test/sandbox/connect-non-tls.test.ts` |
-| Credentials & masking | `test/sandbox/credential-deny.test.ts`, `test/sandbox/credential-mask*.test.ts`, `test/sandbox/credential-decode.test.ts`, `test/sandbox/credential-sentinel.test.ts` |
-| Linux filesystem, `/dev` & seccomp | `test/sandbox/allow-read.test.ts`, `test/sandbox/write-permissions.test.ts`, `test/sandbox/filesystem-disabled.test.ts`, `test/sandbox/glob-expand.test.ts`, `test/sandbox/symlink*.test.ts`, `test/sandbox/dev-bind.test.ts`, `test/sandbox/seccomp-*.test.ts`, `test/sandbox/pid-namespace-isolation.test.ts`, `test/sandbox/hardening-regressions.test.ts`, `test/sandbox/linux-dependency-error.test.ts`, `test/sandbox/linux-bridge-spawn-error.test.ts`, `test/sandbox/sandbox-temp-dir.test.ts`, `test/sandbox/sandbox-env-tmpdir.test.ts` |
+| Domain, IP, CIDR & per-command rules | `test/sandbox/domain-pattern.test.ts`, `test/sandbox/host-port-policy.test.ts`, `test/sandbox/port-policy.test.ts`, `test/sandbox/proxy-env-vars.test.ts`, `test/sandbox/resolved-address-guard.test.ts`, `test/sandbox/command-network-lists.test.ts` |
+| Proxies, MITM, TLS & parent proxy | `test/sandbox/http-proxy-*.test.ts`, `test/sandbox/socks-proxy.test.ts`, `test/sandbox/mux-proxy*.test.ts`, `test/sandbox/tls-terminate-*.test.ts`, `test/sandbox/mitm-*.test.ts`, `test/sandbox/parent-proxy*.test.ts`, `test/sandbox/request-filter.test.ts`, `test/sandbox/proxy-hardening.test.ts`, `test/configurable-proxy-ports.test.ts`, `test/sandbox/connect-non-tls.test.ts` |
+| Credentials, SigV4 & body substitution | `test/sandbox/credential-deny.test.ts`, `test/sandbox/credential-mask*.test.ts`, `test/sandbox/credential-decode.test.ts`, `test/sandbox/credential-sentinel.test.ts`, `test/sandbox/aws-sigv4-and-body-sub.test.ts` |
+| Linux filesystem, `.git`, literal paths, `/dev` & seccomp | `test/sandbox/allow-read.test.ts`, `test/sandbox/write-permissions.test.ts`, `test/sandbox/path-entries-and-git.test.ts`, `test/sandbox/filesystem-disabled.test.ts`, `test/sandbox/glob-expand.test.ts`, `test/sandbox/symlink*.test.ts`, `test/sandbox/dev-bind.test.ts`, `test/sandbox/seccomp-*.test.ts`, `test/sandbox/pid-namespace-isolation.test.ts`, `test/sandbox/hardening-regressions.test.ts`, `test/sandbox/linux-dependency-error.test.ts`, `test/sandbox/linux-bridge-spawn-error.test.ts`, `test/sandbox/sandbox-temp-dir.test.ts`, `test/sandbox/sandbox-env-tmpdir.test.ts` |
 | macOS Seatbelt & directives | `test/sandbox/macos-*.test.ts`, `test/sandbox/resolve-capabilities.test.ts` |
 | Capabilities & host detection | `test/sandbox/resolve-capabilities.test.ts` |
 | Violation store & monitors | `test/sandbox/sandbox-violation-store*.test.ts`, `test/sandbox/linux-violation-monitor.test.ts` |

@@ -44,6 +44,8 @@ interface SentinelEntry {
   realValue: string
   headerSafe: boolean
   injectHosts: readonly string[]
+  /** False for paired secrets (e.g. AWS_SECRET_ACCESS_KEY) used only for signing. */
+  substitutable: boolean
 }
 
 /**
@@ -126,11 +128,25 @@ export class SentinelRegistry {
       realValue,
       headerSafe,
       injectHosts,
+      substitutable: true,
     }
     warnIfHeaderUnsafe(name, headerSafe)
     this.byName.set(name, entry)
     this.bySentinel.set(sentinel, entry)
     return sentinel
+  }
+
+  /**
+   * Toggle whether a registered credential's sentinel may be raw-substituted
+   * into headers and bodies. Paired HMAC secrets (AWS_SECRET_ACCESS_KEY) and
+   * AWS_SESSION_TOKEN are set to false so they can only be used by SigV4
+   * re-signing, not echoed back through arbitrary headers or request bodies.
+   */
+  setSubstitutable(name: string, substitutable: boolean): void {
+    const entry = this.byName.get(name)
+    if (entry !== undefined) {
+      entry.substitutable = substitutable
+    }
   }
 
   /**
@@ -171,6 +187,28 @@ export class SentinelRegistry {
   /** Iterate registered `[sentinel, realValue]` pairs. */
   *entries(): IterableIterator<[string, string]> {
     for (const e of this.bySentinel.values()) yield [e.sentinel, e.realValue]
+  }
+
+  /**
+   * Byte pairs eligible for streaming body substitution at `destHost`.
+   * Unlike header substitution, body values need not satisfy HTTP header
+   * character restrictions — any UTF-8 string is valid in a request body.
+   */
+  bodySubstitutionsFor(
+    destHost: string,
+    matches: HostMatcher,
+  ): Array<{ sentinel: Buffer; realValue: Buffer }> {
+    if (this.bySentinel.size === 0) return []
+    const out: Array<{ sentinel: Buffer; realValue: Buffer }> = []
+    for (const e of this.bySentinel.values()) {
+      if (!e.substitutable) continue
+      if (!e.injectHosts.some(p => matches(destHost, p))) continue
+      out.push({
+        sentinel: Buffer.from(e.sentinel, 'utf8'),
+        realValue: Buffer.from(e.realValue, 'utf8'),
+      })
+    }
+    return out
   }
 
   /** Number of registered sentinels. */
@@ -219,7 +257,7 @@ export class SentinelRegistry {
     const prefixed: SentinelEntry[] = []
     const unprefixed: SentinelEntry[] = []
     for (const e of this.bySentinel.values()) {
-      if (!e.headerSafe) continue
+      if (!e.substitutable || !e.headerSafe) continue
       if (!e.injectHosts.some(p => matches(destHost, p))) continue
       if (e.hasPrefix) prefixed.push(e)
       else unprefixed.push(e)

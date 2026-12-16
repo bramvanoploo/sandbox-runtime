@@ -7,6 +7,7 @@ import type { FilterRequestCallback } from './request-filter.js'
 
 import { isAbsolute, normalize } from 'node:path'
 import { z } from 'zod/v3'
+import { parseAddressRange } from './address.js'
 import {
   isInjectHostCoveredByAllowedDomains,
   parseNetworkPattern,
@@ -54,9 +55,35 @@ const networkDeniedRuleSchema = z
   })
 
 /**
- * Schema for filesystem paths
+ * Schema for filesystem paths: either a string (glob when it contains `*`, `?`,
+ * `[`, `]`) or `{ path, literal: true }` (always treated as a literal path).
  */
 const filesystemPathSchema = z.string().min(1, 'Path cannot be empty')
+
+export const FilesystemPathEntrySchema = z.union([
+  filesystemPathSchema,
+  z
+    .object({
+      path: filesystemPathSchema,
+      literal: z.literal(true),
+    })
+    .strict(),
+])
+
+const addressRangeSchema = z
+  .string()
+  .refine(val => parseAddressRange(val) !== undefined, {
+    message:
+      'Invalid IP address or CIDR range. Must be an IPv4/IPv6 literal or CIDR range (e.g., "10.0.0.0/8", "fc00::/7", "169.254.169.254").',
+  })
+
+const httpHeaderNameSchema = z
+  .string()
+  .min(1, 'Header name cannot be empty')
+  .regex(
+    /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/,
+    'Invalid HTTP header name (must be an RFC 9110 token)',
+  )
 
 /**
  * Schema for explicit Linux `/dev/...` device paths or single-level globs.
@@ -551,6 +578,28 @@ export const CredentialEnvVarConfigSchema = z
  * Only the sources declared here are affected; the section applies no
  * implicit restrictions beyond them.
  */
+/**
+ * Schema for an explicit linked AWS credential env-var group used for SigV4 re-signing.
+ */
+export const AwsPairConfigSchema = z
+  .object({
+    accessKeyIdVar: envVarNameSchema,
+    secretAccessKeyVar: envVarNameSchema,
+    sessionTokenVar: envVarNameSchema.optional(),
+  })
+  .strict()
+
+/**
+ * Policy for AWS SigV4 request shapes the proxy cannot re-sign.
+ */
+export const Sigv4ConfigSchema = z
+  .object({
+    streaming: z.enum(['deny', 'passthrough']).optional(),
+    presigned: z.enum(['deny', 'passthrough']).optional(),
+    sigv4a: z.enum(['deny', 'passthrough']).optional(),
+  })
+  .strict()
+
 export const CredentialsConfigSchema = z
   .object({
     files: z
@@ -561,6 +610,15 @@ export const CredentialsConfigSchema = z
       .array(CredentialEnvVarConfigSchema)
       .optional()
       .describe('Environment variables to protect'),
+    awsPairs: z
+      .array(AwsPairConfigSchema)
+      .optional()
+      .describe(
+        'Explicit AWS credential env-var groups (accessKeyIdVar, secretAccessKeyVar, optional sessionTokenVar) for SigV4 re-signing. Conventional AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN are auto-detected when masked whole-value.',
+      ),
+    sigv4: Sigv4ConfigSchema.optional().describe(
+      'Handling policy ("deny" | "passthrough") for SigV4 shapes that cannot be re-signed (streaming, presigned, sigv4a). Defaults to "deny".',
+    ),
     allowPlaintextInject: z
       .boolean()
       .optional()
@@ -590,6 +648,18 @@ export const NetworkConfigSchema = z
       .describe(
         'List of denied hosts/rules (domains, wildcards, IPs, or host:port). Unlike allowedDomains, "*" and "*:port" are accepted here.',
       ),
+    deniedDomainReasons: z
+      .record(z.string(), z.string())
+      .optional()
+      .describe(
+        'Optional map of denied domain/rule patterns to human-readable denial reasons surfaced in 403 responses and violation logs.',
+      ),
+    deniedResolvedAddresses: z
+      .array(addressRangeSchema)
+      .optional()
+      .describe(
+        'Additional IP addresses or CIDR ranges (e.g., ["10.0.0.0/8", "fc00::/7"]) that allow-listed hostnames may not resolve to. Loopback, link-local, multicast, broadcast, unspecified, cloud metadata, and local interface addresses are always guarded unless explicitly allow-listed as IP literals.',
+      ),
     allowedPorts: z
       .array(z.number().int().min(1).max(65535))
       .optional()
@@ -617,13 +687,13 @@ export const NetworkConfigSchema = z
       .boolean()
       .optional()
       .describe(
-        'If true, hosts not in allowedDomains are denied without consulting the ask callback. Set this when allowedDomains is policy enforcement, not a prompt-suppression hint.',
+        'If true, hosts not in allowedDomains are denied without consulting per-command allowlists or the ask callback. Set this when allowedDomains is policy enforcement, not a prompt-suppression hint.',
       ),
     allowUnixSockets: z
       .array(z.string())
       .optional()
       .describe(
-        'macOS only: Unix socket paths to allow. Ignored on Linux (seccomp cannot filter by path).',
+        'Unix socket paths to allow (macOS path-based allowlist). On Linux seccomp cannot filter by path, so entries only exempt those paths from the sensitive-socket guardrail denyRead additions.',
       ),
     allowAllUnixSockets: z
       .boolean()
@@ -692,6 +762,36 @@ export const NetworkConfigSchema = z
           'when tlsTerminate is configured, to terminated HTTPS. SRT does not ' +
           'provide a policy language; library consumers own matching.',
       ),
+    allowPlaintextHeaderSet: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow filterRequest allow decisions to attach setHeaders on plain-HTTP requests (default: false; refuses with 403 when setHeaders is returned on cleartext HTTP).',
+      ),
+    stripResponseHeaders: z
+      .array(httpHeaderNameSchema)
+      .optional()
+      .describe(
+        'Response header names to strip (using folded `-`/`_`/`.` matching) from forwarded HTTP/HTTPS responses before returning them to the sandboxed client.',
+      ),
+    refuseOpaqueTunnels: z
+      .boolean()
+      .optional()
+      .describe(
+        'Refuse opaque (non-TLS-terminated) CONNECT tunnels and SOCKS5 connections with 403. Ensures every tunneled connection is inspected via tlsTerminate.',
+      ),
+    requireHostMatch: z
+      .boolean()
+      .optional()
+      .describe(
+        'Enforce that each forwarded HTTP/HTTPS request Host header (and TLS SNI on terminated connections) matches the allow-listed CONNECT or request-URI target.',
+      ),
+    ambiguousRequestTarget: z
+      .enum(['refuse', 'asSpelled', 'normalize'])
+      .optional()
+      .describe(
+        'How to handle ambiguous HTTP request-targets containing dot segments, leading duplicate slashes, or backslashes ("refuse", "asSpelled", or "normalize").',
+      ),
     tlsTerminate: z
       .object({
         caCertPath: z
@@ -740,6 +840,22 @@ export const NetworkConfigSchema = z
               'or contain no PEM CERTIFICATE block are skipped (with a debug ' +
               'log), so paths that exist on only some hosts are safe to list.',
           ),
+        maxTunnels: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe(
+            'Maximum concurrent TLS-terminated CONNECT tunnels (default: 256). Excess CONNECTs receive 503.',
+          ),
+        handshakeTimeoutMs: z
+          .number()
+          .int()
+          .min(100)
+          .optional()
+          .describe(
+            'Timeout in milliseconds for client and upstream TLS handshakes (default: 30000).',
+          ),
       })
       .strict()
       .refine(o => !o.caCertPath === !o.caKeyPath, {
@@ -770,32 +886,53 @@ export const FilesystemConfigSchema = z
       .optional()
       .describe(
         'Disable all filesystem policy enforcement. When true, no read or write rules are emitted: ' +
-          'denyRead/allowRead/allowWrite/denyWrite are ignored. Use only when the sandboxed process ' +
-          'is trusted with full host filesystem access. Network and credential-env restrictions ' +
-          'still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
+          'denyRead/allowRead/allowWrite/denyWrite and built-in mandatory .git write protections are ignored. ' +
+          'Use only when the sandboxed process is trusted with full host filesystem access. ' +
+          'Network and credential-env restrictions still apply. On Linux, /dev is still replaced by the bwrap minimal devtmpfs.',
       ),
     denyRead: z
-      .array(filesystemPathSchema)
+      .array(FilesystemPathEntrySchema)
       .describe('Paths denied for reading'),
     allowRead: z
-      .array(filesystemPathSchema)
+      .array(FilesystemPathEntrySchema)
       .optional()
       .describe(
         'Paths to re-allow reading within denied regions (takes precedence over denyRead). ' +
           'Use with denyRead to deny a broad region then allow back specific subdirectories.',
       ),
     allowWrite: z
-      .array(filesystemPathSchema)
+      .array(FilesystemPathEntrySchema)
       .describe('Paths allowed for writing'),
     denyWrite: z
-      .array(filesystemPathSchema)
+      .array(FilesystemPathEntrySchema)
       .describe('Paths denied for writing (takes precedence over allowWrite)'),
+    allowGitConfig: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow writes to .git/config files (default: false). Enables git remote/config updates while keeping .git/hooks write-protected.',
+      ),
     allowDevices: z
       .array(devicePathSchema)
       .optional()
       .describe(
         'Linux only: Explicit /dev device paths or globs to expose via bwrap --dev-bind ' +
           '(e.g., ["/dev/dri", "/dev/video*"]). Ignored on macOS.',
+      ),
+  })
+  .strict()
+
+/**
+ * Git configuration schema (cross-platform). Injected via
+ * `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` env vars.
+ */
+export const GitConfigSchema = z
+  .object({
+    safeDirectories: z
+      .array(z.string().min(1))
+      .default([])
+      .describe(
+        'Directories to mark as Git safe.directory inside the sandbox (use "*" for all).',
       ),
   })
   .strict()
@@ -952,6 +1089,18 @@ export const SandboxRuntimeConfigSchema = z
     capabilities: CapabilitiesConfigSchema.optional().describe(
       'Platform-agnostic capability toggles resolved into OS-specific filesystem, device, socket, and Mach IPC rules.',
     ),
+    git: GitConfigSchema.optional().describe(
+      'Git configuration injected into the sandbox environment (e.g., safeDirectories).',
+    ),
+    mandatoryDenySearchDepth: z
+      .number()
+      .int()
+      .min(0)
+      .max(10)
+      .optional()
+      .describe(
+        'Maximum directory depth below cwd to scan for nested .git directories on Linux (default: 3).',
+      ),
     seccomp: SeccompConfigSchema.optional().describe(
       'Custom seccomp binary paths (Linux only).',
     ),
@@ -1162,13 +1311,17 @@ export const SandboxRuntimeConfigSchema = z
 
 // Export inferred types
 export type ParentProxyConfig = z.infer<typeof ParentProxyConfigSchema>
+export type FilesystemPathEntry = z.infer<typeof FilesystemPathEntrySchema>
 export type NetworkConfig = z.infer<typeof NetworkConfigSchema>
 export type FilesystemConfig = z.infer<typeof FilesystemConfigSchema>
+export type GitConfig = z.infer<typeof GitConfigSchema>
 export type CredentialMode = z.infer<typeof credentialModeSchema>
 export type CredentialFileConfig = z.infer<typeof CredentialFileConfigSchema>
 export type CredentialEnvVarConfig = z.infer<
   typeof CredentialEnvVarConfigSchema
 >
+export type AwsPairConfig = z.infer<typeof AwsPairConfigSchema>
+export type Sigv4Config = z.infer<typeof Sigv4ConfigSchema>
 export type CredentialsConfig = z.infer<typeof CredentialsConfigSchema>
 export type IgnoreViolationsConfig = z.infer<
   typeof IgnoreViolationsConfigSchema

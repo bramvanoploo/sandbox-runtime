@@ -42,6 +42,8 @@ Network access uses an **allow-only** model — all outbound connections are den
 
 - `network.allowedDomains` — Allowed host/domain rules. Supports exact domains (`"github.com"`), subdomain wildcards (`"*.github.com"`), `"localhost"`, IPv4 (`"127.0.0.1"`), IPv6 (`"::1"`, `"[::1]"`), and paired `host:port` rules (`"api.openai.com:443"`, `"*.anthropic.com:443"`, `"127.0.0.1:11434"`, `"[::1]:8080"`). Empty array = no network access. Explicitly allowed loopback or private/link-local targets are automatically stripped from the sandbox's `NO_PROXY`/`no_proxy` environment variables so HTTP clients route them through the proxy.
 - `network.deniedDomains` — Denied host/domain rules (checked first; overrides `allowedDomains`). Supports the same syntax plus `"*"` and `"*:port"`.
+- `network.deniedDomainReasons` — Optional `Record<string, string>` mapping denied domain/rule patterns to human-readable denial reasons surfaced in 403 responses and violation logs.
+- `network.deniedResolvedAddresses` — Additional IP addresses or CIDR ranges (e.g. `["10.0.0.0/8", "fc00::/7"]`) that allow-listed hostnames may not resolve to. Loopback, unspecified, link-local, multicast, broadcast, cloud metadata, and local interface addresses are always guarded against DNS rebinding unless explicitly allow-listed as IP literals (`.localhost` names remain allowed to resolve to loopback).
 - `network.allowedPorts` — Destination ports allowed for outbound connections (integers 1–65535). If unset, all ports are allowed; an empty array blocks all ports. Checked before the domain rules: a connection to a port outside the list is denied even for `allowedDomains` hosts. The gate only runs when network filtering is active — without `allowedDomains`, network access is unrestricted and port lists are never consulted. Port rules are session-level: they come from the settings file or `initialize()`/`updateConfig()` — per-call network overrides in library code do not apply port rules.
 - `network.deniedPorts` — Destination ports to block (e.g. `[25]` to stop SMTP egress). Only applies when `allowedPorts` is unset; ignored when `allowedPorts` is set (every non-listed port is already denied then). Empty array = deny no ports. Port rules only restrict — they never allow a host that `allowedDomains` would block.
 
@@ -49,11 +51,16 @@ Network access uses an **allow-only** model — all outbound connections are den
 - `network.allowLocalBinding` — Allow binding to local ports (boolean, default `false`).
 - `network.allowMachLookup` — *(macOS)* Additional XPC/Mach service names to allow looking up. Supports an optional single trailing `"*"` wildcard (e.g. `"com.example.*"`).
 - `network.allowUnauthenticatedSocksProxy` — Disable SOCKS5 auth (boolean, default `false`). Needed for Git-over-SSH with macOS `nc`. Domain filtering still applies, though any local process that discovers the port can use the proxy while the sandbox is running.
-- `network.strictAllowlist` — Deny hosts not in `allowedDomains` without consulting `SandboxAskCallback` (boolean, default `false`).
+- `network.strictAllowlist` — Deny hosts not in `allowedDomains` without consulting per-command allowlists or `SandboxAskCallback` (boolean, default `false`).
 - `network.mitmProxy` — Optional upstream MITM proxy configuration (`{ socketPath, domains }`), mutually exclusive with `network.tlsTerminate`. Routes matching domains over a Unix socket while SRT enforces allow/deny domain and port filtering.
 - `network.httpProxyPort` / `network.socksProxyPort` — External proxy ports to use instead of starting local HTTP/SOCKS5 proxies.
 - `network.parentProxy` — Upstream HTTP proxy (`{ http?, https?, noProxy? }`) used when SRT runs behind a corporate proxy. Falls back to `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` env vars when unset.
-- `network.filterRequest` — *(Library API only)* Per-request async callback `(req: Request) => Promise<RequestDecision>` for plain HTTP and terminated HTTPS. Throwing/rejecting denies with `403`.
+- `network.filterRequest` — *(Library API only)* Per-request async callback `(req: Request) => Promise<RequestDecision>` for plain HTTP and terminated HTTPS. Supports `setHeaders`, `removeHeaders`, `onResponse`, custom `status`/`mark`, and refuses `TRACE`/`TRACK` with `405`. Throwing/rejecting denies with `403`.
+- `network.allowPlaintextHeaderSet` — Allow `filterRequest` allow decisions to attach `setHeaders` on plain-HTTP requests (boolean, default `false`; refuses with `403` on cleartext HTTP otherwise).
+- `network.stripResponseHeaders` — Response header names to strip (folded `-`/`_`/`.` matching) from forwarded HTTP/HTTPS responses before returning them to the sandboxed client.
+- `network.refuseOpaqueTunnels` — Refuse opaque (non-TLS-terminated) `CONNECT` tunnels and SOCKS5 connections with `403` (boolean, default `false`).
+- `network.requireHostMatch` — Enforce that each forwarded HTTP/HTTPS request `Host` header (and TLS SNI on terminated connections, when the client sends one) matches the allowed destination host and port (boolean, default `false`).
+- `network.ambiguousRequestTarget` — How to handle ambiguous HTTP request-targets containing dot segments, leading duplicate slashes, or backslashes: `"refuse"` (400), `"asSpelled"`, or `"normalize"`.
 
 ### TLS Termination (Experimental)
 
@@ -61,6 +68,8 @@ When `network.tlsTerminate` is configured, HTTPS `CONNECT` requests are terminat
 
 - `network.tlsTerminate.caCertPath` & `caKeyPath` — Optional PEM CA cert + RSA private key (must be provided together; non-certificate blocks are stripped from `caCertPath` before building the trust bundle). Omit both to generate an ephemeral session CA.
 - `network.tlsTerminate.excludeDomains` — Domain patterns to tunnel opaquely without termination (`filterRequest` and credential injection do not apply). Use for **mTLS upstreams** and **certificate-pinning clients**.
+- `network.tlsTerminate.maxTunnels` — Maximum concurrent TLS-terminated `CONNECT` tunnels (integer `>= 1`, default `256`; excess connections receive `503`).
+- `network.tlsTerminate.handshakeTimeoutMs` — Timeout in milliseconds for client and upstream TLS handshakes (integer `>= 100`, default `30000`).
 - WebSocket upgrades are **not supported** under termination — the proxy answers them with `426 Upgrade Required`. Add such domains to `excludeDomains` to tunnel them opaquely.
 - `network.tlsTerminate.extraCaCertPaths` — Paths to PEM CA files appended to the trust bundle (only `CERTIFICATE` blocks are copied; missing or unreadable files are skipped). Needed for site-local roots on excluded hosts because trust env vars (`SSL_CERT_FILE`, `GIT_SSL_CAINFO`, etc.) replace each tool's default trust config.
 
@@ -83,7 +92,7 @@ Unix sockets are **blocked by default** on macOS and Linux:
 
 | Setting | macOS | Linux |
 | --- | --- | --- |
-| `allowUnixSockets: string[]` | Allowlist of socket paths (e.g. `["/var/run/docker.sock"]`) | _Ignored_ (seccomp cannot filter by path) |
+| `allowUnixSockets: string[]` | Allowlist of socket paths (e.g. `["/var/run/docker.sock"]`) | Not used for seccomp filtering (seccomp cannot match paths); on Linux the listed paths exempt the sensitive-socket guardrail's `denyRead` additions |
 | `allowAllUnixSockets: boolean` | Allow all sockets | Disable seccomp socket blocking (also unblocks `AF_VSOCK`) |
 
 On Linux, blocking uses seccomp filters (`x64`/`arm64` only). If seccomp is unavailable, sockets are unrestricted and a warning is logged.
@@ -93,13 +102,14 @@ On Linux, blocking uses seccomp filters (`x64`/`arm64` only). If seccomp is unav
 Read and write rules use intentionally opposite precedence:
 
 - **Reads (deny-then-allow):** All reads are allowed by default. `allowRead` overrides `denyRead`, letting you block broad trees (e.g. `/home`) and re-allow specific paths (e.g. `.`).
-- **Writes (allow-only):** All writes are denied by default. `denyWrite` overrides `allowWrite`, letting you protect sensitive files (e.g. `.env`) inside writable directories. No filenames are automatically write-protected — add sensitive files to `denyWrite` explicitly.
+- **Writes (allow-only):** All writes are denied by default. `denyWrite` overrides `allowWrite`, letting you protect sensitive files (e.g. `.env`) inside writable directories. Built-in mandatory write protections always guard `.git/hooks` (and `.git/config` unless `filesystem.allowGitConfig: true`) in the working directory and nested repositories (up to `mandatoryDenySearchDepth`, default `3` on Linux).
 
-Paths can be absolute, relative to the current working directory, or use `~` for the home directory.
+Paths can be absolute, relative to the current working directory, or use `~` for the home directory. Any entry in `denyRead`, `allowRead`, `allowWrite`, or `denyWrite` may also be marked literal with `{ "path": "/path/with/[brackets]", "literal": true }` so glob metacharacters (`*`, `?`, `[`, `]`) are never expanded.
 
 - **macOS:** Supports `.gitignore`-style globs (`*`, `**`, `?`, `[abc]`), e.g. `"allowWrite": ["src/**/*.ts"]`.
-- **Linux:** Read rules (`denyRead`, `allowRead`) expand globs to matching host paths at wrap time; trailing `/**` works as a directory subpath across read/write rules, while other glob patterns in `allowWrite` and `denyWrite` are skipped (and reported by `getLinuxGlobPatternWarnings()`).
-- `filesystem.disabled` — Disable all filesystem policy enforcement (`denyRead`/`allowRead`/`allowWrite`/`denyWrite` are ignored). Network and credential-env restrictions still apply. `allowDevices` still applies on Linux.
+- **Linux:** Read rules (`denyRead`, `allowRead`) expand globs to matching host paths at wrap time; trailing `/**` works as a directory subpath across read/write rules, while other glob patterns in `allowWrite` and `denyWrite` are skipped (and reported by `getLinuxGlobPatternWarnings()`). Marked `{ path, literal: true }` entries are treated as concrete paths and never trigger glob warnings.
+- `filesystem.disabled` — Disable all filesystem policy enforcement (`denyRead`/`allowRead`/`allowWrite`/`denyWrite` and built-in `.git` mandatory write protections are ignored). Network and credential-env restrictions still apply. `allowDevices` still applies on Linux.
+- `filesystem.allowGitConfig` — Allow writes to `.git/config` files (boolean, default `false`), enabling git remote/config updates while keeping `.git/hooks` protected.
 - `filesystem.allowDevices` — *(Linux only; ignored on macOS)* Explicit `/dev/...` device paths or single-level globs (e.g. `["/dev/dri", "/dev/video*"]`) to expose via `bwrap --dev-bind`. Rejects `/dev`, `/dev/*`, `/dev/**`, nested or multi-level globs (e.g. `/dev/*/*`, `/dev/dri/**`), and `..` traversal; missing devices or unmatched globs are skipped cleanly.
 
 ## Capabilities
@@ -136,11 +146,15 @@ The optional `capabilities` block provides platform-agnostic hardware, display, 
 Declare sensitive files and environment variables under `credentials` (`files` and `envVars`):
 
 - `mode: "deny"` — Block reads (`files`) or unset the variable (`envVars`) inside the sandbox.
-- `mode: "mask"` — Replace the secret inside the sandbox with a per-session sentinel; the host proxy substitutes the real secret on outbound requests matching `injectHosts` (defaults to `network.allowedDomains`; non-Latin-1 env secrets are kept masked and never injected). Masked credentials require `network.tlsTerminate` unless `credentials.allowPlaintextInject: true` is explicitly set (not recommended outside trusted test fixtures).
+- `mode: "mask"` — Replace the secret inside the sandbox with a per-session sentinel; the host proxy substitutes the real secret in both forwarded request headers and streaming request bodies (uncompressed) on outbound requests matching `injectHosts` (defaults to `network.allowedDomains`; non-Latin-1 env secrets are kept masked and never injected into headers). Masked credentials require `network.tlsTerminate` unless `credentials.allowPlaintextInject: true` is explicitly set (not recommended outside trusted test fixtures).
   - Supported on both `credentials.files` (Linux only; degrades to `deny` on macOS) and `credentials.envVars`: `extract` (regex with capture group 1), `decode: "jwt"` + `maskClaims`, and `onExtractNoMatch` (`"warn"` | `"deny"` | `"error"`).
   - `maskDuplicates` applies to `credentials.files` (and non-UTF-8 files fail closed with `deny`); on `credentials.envVars`, `decode: "jwt"` and `maskClaims` fail open with a stderr warning if verification or claim matching finds nothing.
+  - **AWS SigV4 re-signing (`credentials.awsPairs`, `credentials.sigv4`):** Conventional `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` env vars masked whole-value are auto-detected (or grouped explicitly via `credentials.awsPairs`), and the TLS-terminating proxy re-signs `AWS4-HMAC-SHA256` requests using the real secret and session token. Unsupported SigV4 shapes (`streaming`, `presigned`, `sigv4a`) default to `"deny"` and can be set to `"passthrough"` under `credentials.sigv4`. Re-signing and those policies run only on the TLS-terminated path: with `credentials.allowPlaintextInject: true`, plain-HTTP requests get sentinel substitution but no re-signing, so their SigV4 requests fail upstream.
 
 ## Other Options
+
+- `git.safeDirectories` — Directories marked as Git `safe.directory` inside the sandbox via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<n>` / `GIT_CONFIG_VALUE_<n>` (preserving existing `GIT_CONFIG_*` env vars).
+- `mandatoryDenySearchDepth` — *(Linux)* Maximum directory depth below `cwd` to scan for nested `.git` directories (integer `0–10`, default `3`).
 
 - `ignoreViolations` — Map of command patterns to path arrays whose violations should be ignored.
 - `enableWeakerNestedSandbox` — Weaker Linux mode for running inside Docker without privileged namespaces (boolean, default `false`).

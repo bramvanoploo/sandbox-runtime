@@ -4,6 +4,16 @@ import type { SocksProxyWrapper } from './socks-proxy.js'
 import { createMuxProxyServer, type MuxProxyServer } from './mux-proxy.js'
 import { SentinelRegistry } from './credential-sentinel.js'
 import {
+  AWS_ACCESS_KEY_ID_VAR,
+  AWS_SECRET_ACCESS_KEY_VAR,
+  AWS_SESSION_TOKEN_VAR,
+  AwsPairRegistry,
+  createSigv4Planner,
+  registerAwsPairs,
+  type PlanSigv4,
+} from './credential-aws-pairs.js'
+import type { GetBodySubstitutions } from './body-substitution.js'
+import {
   MaskedFileStore,
   buildMaskedFileBinds,
 } from './credential-mask-files.js'
@@ -13,11 +23,11 @@ import { logForDebugging } from '../utils/debug.js'
 import { getPlatform, getWslVersion } from '../utils/platform.js'
 import * as fs from 'fs'
 import { randomBytes } from 'node:crypto'
-import { lookup as dnsLookup } from 'node:dns'
 import type { LookupFunction } from 'node:net'
 import { SandboxRuntimeConfigSchema } from './sandbox-config.js'
 import type {
   CredentialsConfig,
+  FilesystemPathEntry,
   SandboxRuntimeConfig,
   SeccompConfig,
 } from './sandbox-config.js'
@@ -35,13 +45,18 @@ import {
   checkLinuxDependencies,
   type SandboxDependencyCheck,
   cleanupBwrapMountPoints,
+  linuxGetGitMandatoryDenyPaths,
   resolveAllowedDevicePaths,
 } from './linux-sandbox-utils.js'
 import {
   wrapCommandWithSandboxMacOS,
   startMacOSSandboxLogMonitor,
 } from './macos-sandbox-utils.js'
-import type { NetworkDenialReason } from './sandbox-violation-store.js'
+import {
+  SandboxViolationStore,
+  sanitizeDenialReason,
+  type NetworkDenialReason,
+} from './sandbox-violation-store.js'
 import {
   startLinuxSandboxViolationMonitor,
   type LinuxViolationMonitor,
@@ -49,11 +64,24 @@ import {
 import {
   getDefaultWritePaths,
   containsGlobChars,
+  encodeSandboxedCommand,
   removeTrailingGlobSuffix,
   expandGlobPattern,
   normalizePathForSandbox,
 } from './sandbox-utils.js'
-import { SandboxViolationStore } from './sandbox-violation-store.js'
+import {
+  hasNameReading,
+  literalReadLists,
+  literalWriteLists,
+  spelledOf,
+  splitPathEntries,
+} from './path-entries.js'
+import {
+  createResolvedAddressGuard,
+  type ResolvedAddressGuard,
+  type ResolvedAddressGuardOptions,
+} from './resolved-address-guard.js'
+import { assertCommandIdEncodable, encodeProxyUser } from './proxy-auth.js'
 import {
   ensureSandboxTempDirectory,
   resolveSandboxTmpdir,
@@ -65,7 +93,11 @@ import {
   redactUrl,
   resolveParentProxy,
 } from './parent-proxy.js'
-import { matchesDomainPattern, matchesNetworkRule } from './domain-pattern.js'
+import {
+  matchesDomainPattern,
+  matchesNetworkRule,
+  parseNetworkPattern,
+} from './domain-pattern.js'
 import {
   resolveCapabilities,
   type MacOSDeviceFlags,
@@ -152,6 +184,75 @@ function unregisterCleanup(cleanup: () => Promise<void>): void {
   }
 }
 
+/**
+ * Thrown when a concurrent `initialize()` call arrives while an earlier
+ * `initialize()` is still in flight with a different configuration, callback,
+ * or monitor flag.
+ */
+export class SandboxInitializeConflictError extends Error {
+  readonly code = 'initialize_conflict'
+
+  constructor() {
+    super(
+      'SandboxManager.initialize() is already in flight with a different configuration or callbacks.',
+    )
+    this.name = 'SandboxInitializeConflictError'
+  }
+}
+
+/**
+ * Per-invocation metadata options for `wrapWithSandbox`.
+ */
+export interface WrapWithSandboxOptions {
+  /**
+   * Opaque per-invocation correlation key used for violation attribution and
+   * per-command network allowlists (`registerCommandNetworkLists`). Must be
+   * unguessable (at least 22 characters, e.g. 16 random bytes base64url) when
+   * paired with `registerCommandNetworkLists`.
+   */
+  commandId?: string
+  /**
+   * User-facing command text represented by this invocation when different
+   * from the wrapped shell string. Released only by
+   * `unregisterCommandNetworkLists` or `reset()` — pair it with those so a
+   * long session does not retain one entry per invocation.
+   */
+  commandText?: string
+}
+
+const MIN_COMMAND_ID_LEN = 22
+
+function countNonSurrogateChars(s: string): number {
+  let count = 0
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdfff) continue
+    count++
+  }
+  return count
+}
+
+const MAX_COMMAND_TEXT_ENTRIES = 1024
+
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value)
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(v => canonicalJson(v)).join(',')}]`
+  }
+  const obj = value as Record<string, unknown>
+  const keys = Object.keys(obj)
+    .filter(k => obj[k] !== undefined)
+    .sort()
+  return `{${keys.map(k => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`
+}
+
+function stableConfigKey(cfg: SandboxRuntimeConfig): string {
+  const { filterRequest: _fn, ...restNetwork } = cfg.network
+  return canonicalJson({ ...cfg, network: restNetwork })
+}
+
 export interface ISandboxManager {
   initialize(
     runtimeConfig: SandboxRuntimeConfig,
@@ -182,13 +283,21 @@ export interface ISandboxManager {
     binShell?: string,
     customConfig?: Partial<SandboxRuntimeConfig>,
     abortSignal?: AbortSignal,
+    options?: WrapWithSandboxOptions,
   ): Promise<string>
+  registerCommandNetworkLists(
+    commandId: string,
+    lists: { allowedDomains?: string[] },
+  ): void
+  unregisterCommandNetworkLists(commandId: string): void
+  readonly askCallbackDenyReason: true
   getSandboxViolationStore(): SandboxViolationStore
   annotateStderrWithSandboxFailures(command: string, stderr: string): string
   getLinuxGlobPatternWarnings(): string[]
   getConfig(): SandboxRuntimeConfig | undefined
   getMitmCA(): MitmCA | undefined
   getSentinelRegistry(): SentinelRegistry
+  getAwsPairRegistry(): AwsPairRegistry
   getMaskedFileStore(): MaskedFileStore
   updateConfig(newConfig: SandboxRuntimeConfig): void
   cleanupAfterCommand(): void
@@ -207,6 +316,14 @@ export function createSandboxManager(): ISandboxManager {
   let muxProxyServer: MuxProxyServer | undefined
   let managerContext: HostNetworkManagerContext | undefined
   let initializationPromise: Promise<void> | undefined
+  let inFlightInitFingerprint:
+    | {
+        configKey: string
+        filterRequest: unknown
+        sandboxAskCallback: unknown
+        enableLogMonitor: boolean
+      }
+    | undefined
   // True once initialize() has completed successfully. Distinguishes
   // "initializing" (concurrent callers dedupe on initializationPromise)
   // from "initialized with THIS config" (a second initialize() must not
@@ -219,6 +336,9 @@ export function createSandboxManager(): ISandboxManager {
   let monitorAllowDevicePaths: string[] = []
   let parentProxy: ResolvedParentProxy | undefined
   let mitmCA: MitmCA | undefined
+  let resolvedAddressGuard: ResolvedAddressGuard | undefined
+  const commandNetworkLists = new Map<string, string[]>()
+  const commandTextByKey = new Map<string, string>()
   const macosSessionSuffix = `_${randomBytes(6).toString('hex')}_SBX`
   // Per-session proxy auth token. Generated at proxy start, exported only into
   // the sandbox child env, checked on every CONNECT/request — so a host process
@@ -228,6 +348,7 @@ export function createSandboxManager(): ISandboxManager {
   // Per-session sentinel↔real-value map for masked credentials. Lives only in
   // process memory; never written to disk or logged. Cleared on reset().
   const sentinelRegistry = new SentinelRegistry()
+  const awsPairRegistry = new AwsPairRegistry()
   // Temp dir holding the sentinel-content fake files for masked credential
   // files. Created lazily on first masked file; removed on reset().
   const maskedFileStore = new MaskedFileStore()
@@ -241,9 +362,18 @@ export function createSandboxManager(): ISandboxManager {
     port: number,
     reason: NetworkDenialReason,
     detail?: string,
+    commandId?: string,
   ): void {
+    const command =
+      commandId !== undefined
+        ? (commandTextByKey.get(commandId) ?? commandId)
+        : undefined
     sandboxViolationStore.addViolation({
       line: detail ?? `deny network ${host}:${port} (${reason})`,
+      ...(command !== undefined ? { command } : {}),
+      ...(commandId !== undefined
+        ? { encodedCommand: encodeSandboxedCommand(commandId) }
+        : {}),
       timestamp: new Date(),
       kind: 'network',
       host,
@@ -252,22 +382,47 @@ export function createSandboxManager(): ISandboxManager {
     })
   }
 
+  function resolvedAddressGuardOptions(): ResolvedAddressGuardOptions {
+    return {
+      allowedDomains: config?.network.allowedDomains,
+      deniedDomains: config?.network.deniedDomains,
+      deniedResolvedAddresses: config?.network.deniedResolvedAddresses,
+      onDenied: (hostname, port, reason) => {
+        recordNetworkViolation(
+          hostname,
+          port,
+          'dns-rebinding',
+          `Resolved IP(s) for ${hostname}:${port} blocked: ${reason}`,
+        )
+      },
+    }
+  }
+
+  function rebuildResolvedAddressGuard(): void {
+    if (!config) {
+      resolvedAddressGuard = undefined
+      return
+    }
+    resolvedAddressGuard = createResolvedAddressGuard(
+      resolvedAddressGuardOptions(),
+    )
+  }
+
   async function filterNetworkRequest(
     port: number,
     host: string,
     sandboxAskCallback?: SandboxAskCallback,
-  ): Promise<{ allowed: boolean; reason?: 'port' }> {
+    commandId?: string,
+  ): Promise<{
+    allowed: boolean
+    reason?: 'port' | 'denied' | 'allowlist'
+    message?: string
+  }> {
     if (!config) {
       logForDebugging('No config available, denying network request')
       return { allowed: false }
     }
 
-    // Reject hosts containing control characters before pattern matching.
-    // `matchesDomainPattern` uses string suffix matching which is trivially
-    // fooled by e.g. `evil.com\x00.allowed.com` — the null byte passes
-    // `.endsWith()` but truncates at the libc DNS layer. The SOCKS path is the
-    // main exposure (DOMAINNAME is unvalidated bytes); HTTP is protected by
-    // llhttp/URL parsing, but we check here for defence in depth.
     if (!isValidHost(host)) {
       logForDebugging(
         `Denying malformed host: ${JSON.stringify(host)}:${port}`,
@@ -275,43 +430,47 @@ export function createSandboxManager(): ISandboxManager {
           level: 'error',
         },
       )
-      recordNetworkViolation(host, port, 'malformed')
+      recordNetworkViolation(host, port, 'malformed', undefined, commandId)
       return { allowed: false }
     }
 
-    // Canonicalize so string comparisons match what getaddrinfo() will dial.
-    // Without this, inet_aton shorthand like `2852039166` (= 169.254.169.254)
-    // or `127.1` slips past a denylist entry for the dotted-decimal form.
     const canonicalHost = canonicalizeHost(host) ?? host
 
-    // Port gate: checked before the domain rules and the ask callback, so
-    // a port rule can only subtract access — it never opens a host the
-    // domain rules would block. `allowedPorts` (when set) is a hard cap
-    // and `deniedPorts` is ignored; an empty allowedPorts blocks all ports
-    // (same convention as an empty allowedDomains). Session-level config
-    // only: per-call customConfig.network does not reach this gate.
-    // `reason: 'port'` lets the HTTP leg's 403 point at the port policy
-    // instead of the domain allowlist.
     const allowedPorts = config.network.allowedPorts
     const portDenied = allowedPorts
       ? !allowedPorts.includes(port)
       : (config.network.deniedPorts ?? []).includes(port)
     if (portDenied) {
       logForDebugging(`Denied by port rule: ${host}:${port}`)
-      recordNetworkViolation(canonicalHost, port, 'port')
+      recordNetworkViolation(canonicalHost, port, 'port', undefined, commandId)
       return { allowed: false, reason: 'port' }
     }
 
     // Check denied domains first
     for (const deniedDomain of config.network.deniedDomains) {
       if (matchesNetworkRule(canonicalHost, port, deniedDomain)) {
+        const rawReason = config.network.deniedDomainReasons?.[deniedDomain]
+        const customReason =
+          rawReason !== undefined ? sanitizeDenialReason(rawReason) : undefined
         logForDebugging(`Denied by config rule: ${host}:${port}`)
-        recordNetworkViolation(canonicalHost, port, 'denied')
-        return { allowed: false }
+        recordNetworkViolation(
+          canonicalHost,
+          port,
+          'denied',
+          customReason
+            ? `deny network ${canonicalHost}:${port} (${customReason})`
+            : undefined,
+          commandId,
+        )
+        return {
+          allowed: false,
+          reason: 'denied',
+          ...(customReason ? { message: customReason } : {}),
+        }
       }
     }
 
-    // Check allowed domains
+    // Check configured allowed domains
     for (const allowedDomain of config.network.allowedDomains) {
       if (matchesNetworkRule(canonicalHost, port, allowedDomain)) {
         logForDebugging(`Allowed by config rule: ${host}:${port}`)
@@ -319,37 +478,98 @@ export function createSandboxManager(): ISandboxManager {
       }
     }
 
-    // No matching rules - ask user or deny. strictAllowlist makes the
-    // allowlist deterministic enforcement: never fall through to the callback.
-    if (!sandboxAskCallback || config.network.strictAllowlist) {
+    // strictAllowlist denies immediately without checking per-command lists or ask callback
+    if (config.network.strictAllowlist) {
+      logForDebugging(
+        `No matching config rule, denying (strictAllowlist): ${host}:${port}`,
+      )
+      recordNetworkViolation(
+        canonicalHost,
+        port,
+        'allowlist',
+        undefined,
+        commandId,
+      )
+      return { allowed: false, reason: 'allowlist' }
+    }
+
+    // Check per-command network allowlists registered under commandId
+    if (commandId !== undefined) {
+      const cmdList = commandNetworkLists.get(commandId)
+      if (cmdList) {
+        for (const allowedDomain of cmdList) {
+          if (matchesNetworkRule(canonicalHost, port, allowedDomain)) {
+            logForDebugging(
+              `Allowed by per-command rule (${allowedDomain}): ${host}:${port}`,
+            )
+            return { allowed: true }
+          }
+        }
+      }
+    }
+
+    if (!sandboxAskCallback) {
       logForDebugging(`No matching config rule, denying: ${host}:${port}`)
-      recordNetworkViolation(canonicalHost, port, 'allowlist')
-      return { allowed: false }
+      recordNetworkViolation(
+        canonicalHost,
+        port,
+        'allowlist',
+        undefined,
+        commandId,
+      )
+      return { allowed: false, reason: 'allowlist' }
     }
 
     logForDebugging(
       `No matching config rule, asking user: ${canonicalHost}:${port}`,
     )
     try {
-      const userAllowed = await sandboxAskCallback({
+      const decision = await sandboxAskCallback({
         host: canonicalHost,
         port,
       })
+      const userAllowed = decision === true
+      const rawDenyReason =
+        typeof decision === 'object' && decision !== null && !decision.allow
+          ? decision.reason
+          : undefined
+      const customReason =
+        rawDenyReason !== undefined
+          ? sanitizeDenialReason(rawDenyReason)
+          : undefined
       logForDebugging(
         userAllowed
           ? `User allowed: ${host}:${port}`
-          : `User denied: ${host}:${port}`,
+          : `User denied: ${host}:${port}${customReason ? ` (${customReason})` : ''}`,
       )
       if (!userAllowed) {
-        recordNetworkViolation(canonicalHost, port, 'allowlist')
+        recordNetworkViolation(
+          canonicalHost,
+          port,
+          'allowlist',
+          customReason
+            ? `deny network ${canonicalHost}:${port} (${customReason})`
+            : undefined,
+          commandId,
+        )
       }
-      return { allowed: userAllowed }
+      return {
+        allowed: userAllowed,
+        ...(userAllowed ? {} : { reason: 'allowlist' as const }),
+        ...(customReason ? { message: customReason } : {}),
+      }
     } catch (error) {
       logForDebugging(`Error in permission callback: ${error}`, {
         level: 'error',
       })
-      recordNetworkViolation(canonicalHost, port, 'allowlist')
-      return { allowed: false }
+      recordNetworkViolation(
+        canonicalHost,
+        port,
+        'allowlist',
+        undefined,
+        commandId,
+      )
+      return { allowed: false, reason: 'allowlist' }
     }
   }
 
@@ -384,80 +604,15 @@ export function createSandboxManager(): ISandboxManager {
    * copy of the real value.
    */
   /**
-   * Custom DNS lookup for direct proxy dials that checks every resolved IP
-   * against `config.network.deniedDomains`, blocking DNS rebinding / SSRF to
-   * denylisted IPs (e.g. 169.254.169.254, 127.0.0.1).
+   * Custom DNS lookup for direct proxy dials using the resolved-address guard
+   * (blocking loopback, link-local, cloud metadata, local host interfaces,
+   * `deniedDomains` IP literals, and `deniedResolvedAddresses` CIDRs).
    */
-  const makeSafeDnsLookup = (port: number): LookupFunction => {
-    return (hostname, options, callback) => {
-      const denied = config?.network.deniedDomains
-      if (!denied || denied.length === 0) {
-        dnsLookup(hostname, options, callback as never)
-        return
-      }
-      const isIpDenied = (addr: string): boolean => {
-        const canon = canonicalizeHost(addr) ?? addr
-        return denied.some(p => matchesNetworkRule(canon, port, p))
-      }
-      dnsLookup(hostname, options, ((
-        err: NodeJS.ErrnoException | null,
-        address: string | Array<{ address: string; family: number }>,
-        family?: number,
-      ) => {
-        if (err) {
-          ;(callback as (e: NodeJS.ErrnoException | null) => void)(err)
-          return
-        }
-        if (Array.isArray(address)) {
-          const filtered = address.filter(entry => !isIpDenied(entry.address))
-          if (filtered.length === 0) {
-            recordNetworkViolation(
-              hostname,
-              port,
-              'dns-rebinding',
-              `Resolved IP(s) for ${hostname}:${port} blocked by deniedDomains`,
-            )
-            const blocked = Object.assign(
-              new Error(
-                `Resolved IP(s) for ${hostname} blocked by deniedDomains`,
-              ),
-              { code: 'EACCES' },
-            )
-            ;(callback as (e: NodeJS.ErrnoException | null) => void)(blocked)
-            return
-          }
-          ;(
-            callback as (
-              e: null,
-              addrs: Array<{ address: string; family: number }>,
-            ) => void
-          )(null, filtered)
-          return
-        }
-        if (isIpDenied(address)) {
-          recordNetworkViolation(
-            hostname,
-            port,
-            'dns-rebinding',
-            `Resolved IP ${address} for ${hostname}:${port} blocked by deniedDomains`,
-          )
-          const blocked = Object.assign(
-            new Error(
-              `Resolved IP ${address} for ${hostname} blocked by deniedDomains`,
-            ),
-            { code: 'EACCES' },
-          )
-          ;(callback as (e: NodeJS.ErrnoException | null) => void)(blocked)
-          return
-        }
-        ;(callback as (e: null, addr: string, fam: number) => void)(
-          null,
-          address,
-          family ?? 4,
-        )
-      }) as never)
-    }
-  }
+  const makeSafeDnsLookup = (port: number): LookupFunction =>
+    (
+      resolvedAddressGuard ??
+      createResolvedAddressGuard(resolvedAddressGuardOptions())
+    ).lookupFor(port)
 
   function buildCredentialInjector(): MutateForwardedHeaders | undefined {
     if (!config?.credentials && sentinelRegistry.size === 0) return undefined
@@ -469,6 +624,26 @@ export function createSandboxManager(): ISandboxManager {
         matchesDomainPattern,
       )
     }
+  }
+
+  function buildBodySubstitutions(): GetBodySubstitutions | undefined {
+    if (!config?.credentials && sentinelRegistry.size === 0) return undefined
+    return destHost => {
+      const canonical = canonicalizeHost(destHost) ?? destHost
+      return sentinelRegistry.bodySubstitutionsFor(
+        canonical,
+        matchesDomainPattern,
+      )
+    }
+  }
+
+  function buildSigv4Planner(): PlanSigv4 | undefined {
+    if (awsPairRegistry.size === 0) return undefined
+    return createSigv4Planner(
+      awsPairRegistry,
+      config?.credentials?.sigv4,
+      matchesDomainPattern,
+    )
   }
 
   function getMitmSocketPath(host: string): string | undefined {
@@ -536,8 +711,8 @@ export function createSandboxManager(): ISandboxManager {
     sandboxAskCallback: SandboxAskCallback | undefined,
   ): Promise<number> {
     httpProxyServer = createHttpProxyServer({
-      filter: (port: number, host: string) =>
-        filterNetworkRequest(port, host, sandboxAskCallback),
+      filter: (port: number, host: string, _socket, commandId?: string) =>
+        filterNetworkRequest(port, host, sandboxAskCallback, commandId),
       getMitmSocketPath,
       mitmCA,
       shouldTerminateTLS: shouldTerminateTLSForHost,
@@ -550,6 +725,20 @@ export function createSandboxManager(): ISandboxManager {
         config?.credentials?.allowPlaintextInject
           ? buildCredentialInjector()
           : undefined,
+      getBodySubstitutions: () => buildBodySubstitutions(),
+      getBodySubstitutionsPlaintext: () =>
+        config?.credentials?.allowPlaintextInject
+          ? buildBodySubstitutions()
+          : undefined,
+      getPlanSigv4: () => buildSigv4Planner(),
+      getMaxTerminatedTunnels: () => config?.network.tlsTerminate?.maxTunnels,
+      getHandshakeTimeoutMs: () =>
+        config?.network.tlsTerminate?.handshakeTimeoutMs,
+      getRefuseOpaqueTunnels: () => config?.network.refuseOpaqueTunnels,
+      getRequireHostMatch: () => config?.network.requireHostMatch,
+      getAmbiguousRequestTarget: () => config?.network.ambiguousRequestTarget,
+      getAllowPlaintextHeaderSet: () => config?.network.allowPlaintextHeaderSet,
+      getStripResponseHeaders: () => config?.network.stripResponseHeaders,
       getParentProxy: () => parentProxy,
       proxyAuthToken,
       lookupForPort: makeSafeDnsLookup,
@@ -558,13 +747,16 @@ export function createSandboxManager(): ISandboxManager {
     socksProxyServer = createSocksProxyServer({
       // SOCKS denials are protocol-level (reply code), so the reason is
       // not surfaced per-leg — just the boolean verdict.
-      filter: async (port: number, host: string) =>
-        (await filterNetworkRequest(port, host, sandboxAskCallback)).allowed,
+      filter: async (port: number, host: string, commandId?: string) =>
+        (await filterNetworkRequest(port, host, sandboxAskCallback, commandId))
+          .allowed,
       getParentProxy: () => parentProxy,
       proxyAuthToken: config?.network.allowUnauthenticatedSocksProxy
         ? undefined
         : proxyAuthToken,
-      isBlocked: () => Boolean(config?.network.filterRequest),
+      isBlocked: () =>
+        Boolean(config?.network.filterRequest) ||
+        Boolean(config?.network.refuseOpaqueTunnels),
       lookupForPort: makeSafeDnsLookup,
     })
 
@@ -610,21 +802,44 @@ export function createSandboxManager(): ISandboxManager {
       )
     }
 
-    // Return if already initializing
+    // Validate at the trust boundary before reading nested config fields so
+    // malformed inputs throw ZodError (never TypeError).
+    const parsed = SandboxRuntimeConfigSchema.parse(runtimeConfig)
+    const callerFingerprint = {
+      configKey: stableConfigKey(parsed),
+      filterRequest: parsed.network.filterRequest,
+      sandboxAskCallback,
+      enableLogMonitor,
+    }
+
+    // Dedupe identical concurrent initialize() calls, but reject conflicting ones.
     if (initializationPromise) {
+      if (
+        inFlightInitFingerprint &&
+        (inFlightInitFingerprint.configKey !== callerFingerprint.configKey ||
+          inFlightInitFingerprint.filterRequest !==
+            callerFingerprint.filterRequest ||
+          inFlightInitFingerprint.sandboxAskCallback !==
+            callerFingerprint.sandboxAskCallback ||
+          inFlightInitFingerprint.enableLogMonitor !==
+            callerFingerprint.enableLogMonitor)
+      ) {
+        throw new SandboxInitializeConflictError()
+      }
       await initializationPromise
       return
     }
 
+    inFlightInitFingerprint = callerFingerprint
     initializationPromise = (async () => {
       try {
-        // Validate the entire config at the trust boundary and deep-clone it
-        // (pulling out filterRequest because structuredClone cannot clone
-        // functions) so caller mutations cannot alter live sandbox state.
-        const parsed = SandboxRuntimeConfigSchema.parse(runtimeConfig)
+        // Deep-clone validated config (pulling out filterRequest because
+        // structuredClone cannot clone functions) so caller mutations cannot
+        // alter live sandbox state.
         const { filterRequest, ...restNetwork } = parsed.network
         config = structuredClone({ ...parsed, network: restNetwork })
         config.network.filterRequest = filterRequest
+        rebuildResolvedAddressGuard()
 
         parentProxy = resolveParentProxy(config.network.parentProxy)
         if (parentProxy) {
@@ -650,38 +865,55 @@ export function createSandboxManager(): ISandboxManager {
           )
         }
 
+        const resolveCommandText = (cmd: string): string =>
+          commandTextByKey.get(cmd) ?? cmd
+
         if (enableLogMonitor && getPlatform() === 'macos') {
           logMonitorShutdown = startMacOSSandboxLogMonitor(
             sandboxViolationStore.addViolation.bind(sandboxViolationStore),
             config.ignoreViolations,
             macosSessionSuffix,
+            resolveCommandText,
           )
           logForDebugging('Started macOS sandbox log monitor')
         }
         if (enableLogMonitor && getPlatform() === 'linux') {
           monitorAllowDevicePaths = computeLinuxMonitorDevicePaths(config)
+          const buildLinuxMonitorPolicy = (
+            cfg: SandboxRuntimeConfig | undefined,
+          ) => {
+            const allowSplit = splitPathEntries(cfg?.filesystem.allowWrite)
+            const denySplit = splitPathEntries(cfg?.filesystem.denyWrite)
+            const spelledAllow = [
+              ...getDefaultWritePaths(),
+              ...stripLinuxWriteGlobs(allowSplit.spelled, 'allow'),
+              ...monitorAllowDevicePaths,
+            ]
+            const spelledDeny = stripLinuxWriteGlobs(denySplit.spelled, 'deny')
+            const gitMandatories = cfg?.filesystem.disabled
+              ? []
+              : linuxGetGitMandatoryDenyPaths(
+                  Boolean(cfg?.filesystem.allowGitConfig),
+                  cfg?.mandatoryDenySearchDepth,
+                  process.cwd(),
+                  [...spelledAllow, ...allowSplit.marked],
+                )
+            return {
+              allowWritePaths: spelledAllow,
+              denyWritePaths: spelledDeny,
+              literalAllowWritePaths: allowSplit.marked,
+              literalDenyWritePaths: [...denySplit.marked, ...gitMandatories],
+              ignoreViolations: cfg?.ignoreViolations,
+              disabled: cfg?.filesystem.disabled,
+            }
+          }
+          const initialPolicy = buildLinuxMonitorPolicy(config)
           linuxMonitor = startLinuxSandboxViolationMonitor(
             sandboxViolationStore.addViolation.bind(sandboxViolationStore),
             {
-              allowWritePaths: [
-                ...getDefaultWritePaths(),
-                ...stripLinuxWriteGlobs(config.filesystem.allowWrite),
-                ...monitorAllowDevicePaths,
-              ],
-              denyWritePaths: stripLinuxWriteGlobs(config.filesystem.denyWrite),
-              ignoreViolations: config.ignoreViolations,
-              getPolicy: () => ({
-                allowWritePaths: [
-                  ...getDefaultWritePaths(),
-                  ...stripLinuxWriteGlobs(config?.filesystem.allowWrite ?? []),
-                  ...monitorAllowDevicePaths,
-                ],
-                denyWritePaths: stripLinuxWriteGlobs(
-                  config?.filesystem.denyWrite ?? [],
-                ),
-                ignoreViolations: config?.ignoreViolations,
-                disabled: config?.filesystem.disabled,
-              }),
+              ...initialPolicy,
+              resolveCommandText,
+              getPolicy: () => buildLinuxMonitorPolicy(config),
             },
           )
           await linuxMonitor.ready
@@ -732,6 +964,7 @@ export function createSandboxManager(): ISandboxManager {
           linuxBridge,
         }
         initialized = true
+        inFlightInitFingerprint = undefined
         logForDebugging('Network infrastructure initialized')
       } catch (error) {
         // Await full teardown BEFORE clearing initializationPromise so a
@@ -742,6 +975,7 @@ export function createSandboxManager(): ISandboxManager {
           })
         })
         initializationPromise = undefined
+        inFlightInitFingerprint = undefined
         throw error
       }
     })()
@@ -832,6 +1066,16 @@ export function createSandboxManager(): ISandboxManager {
     )
     unsetEnvVars.push(...degradeToUnsetNames)
 
+    registerAwsPairs(
+      credentials.envVars ?? [],
+      credentials.awsPairs,
+      allowedDomains ?? [],
+      setEnvVars,
+      awsPairRegistry,
+      process.env,
+      sentinelRegistry,
+    )
+
     const files = credentials.files ?? []
     const { binds: maskedFileBinds, degradeToDenyPaths } = buildMaskedFileBinds(
       files,
@@ -870,12 +1114,20 @@ export function createSandboxManager(): ISandboxManager {
     return [...new Set([...denyRead, ...credentialDenyReadPaths])]
   }
 
-  function expandLinuxReadPaths(paths: readonly string[]): string[] {
+  function expandLinuxReadPaths(
+    paths: readonly string[],
+    kind: 'allow' | 'deny' = 'deny',
+  ): string[] {
     const out: string[] = []
     for (const p of paths) {
       const stripped = removeTrailingGlobSuffix(p)
       if (getPlatform() === 'linux' && containsGlobChars(stripped)) {
-        out.push(...expandGlobPattern(p))
+        if (hasNameReading(stripped, kind)) {
+          out.push(stripped)
+        }
+        for (const expanded of expandGlobPattern(p)) {
+          if (!out.includes(expanded)) out.push(expanded)
+        }
       } else {
         out.push(stripped)
       }
@@ -883,11 +1135,15 @@ export function createSandboxManager(): ISandboxManager {
     return out
   }
 
-  function stripLinuxWriteGlobs(paths: readonly string[]): string[] {
+  function stripLinuxWriteGlobs(
+    paths: readonly string[],
+    kind: 'allow' | 'deny' = 'allow',
+  ): string[] {
     return paths
       .map(p => removeTrailingGlobSuffix(p))
       .filter(p => {
         if (getPlatform() === 'linux' && containsGlobChars(p)) {
+          if (hasNameReading(p, kind)) return true
           logForDebugging(`Skipping glob pattern on Linux/WSL: ${p}`)
           return false
         }
@@ -901,13 +1157,20 @@ export function createSandboxManager(): ISandboxManager {
     }
 
     const rawDenyRead = unionDenyReadPaths(
-      config.filesystem.denyRead,
+      spelledOf(config.filesystem.denyRead),
       getCredentialDenyReadPaths(config.credentials),
     )
 
     return {
-      denyOnly: expandLinuxReadPaths(rawDenyRead),
-      allowWithinDeny: expandLinuxReadPaths(config.filesystem.allowRead ?? []),
+      denyOnly: expandLinuxReadPaths(rawDenyRead, 'deny'),
+      allowWithinDeny: expandLinuxReadPaths(
+        spelledOf(config.filesystem.allowRead),
+        'allow',
+      ),
+      ...literalReadLists(
+        config.filesystem.denyRead,
+        config.filesystem.allowRead,
+      ),
     }
   }
 
@@ -923,9 +1186,19 @@ export function createSandboxManager(): ISandboxManager {
     return {
       allowOnly: [
         ...getDefaultWritePaths(),
-        ...stripLinuxWriteGlobs(config.filesystem.allowWrite),
+        ...stripLinuxWriteGlobs(
+          spelledOf(config.filesystem.allowWrite),
+          'allow',
+        ),
       ],
-      denyWithinAllow: stripLinuxWriteGlobs(config.filesystem.denyWrite),
+      denyWithinAllow: stripLinuxWriteGlobs(
+        spelledOf(config.filesystem.denyWrite),
+        'deny',
+      ),
+      ...literalWriteLists(
+        config.filesystem.allowWrite,
+        config.filesystem.denyWrite,
+      ),
     }
   }
 
@@ -1024,11 +1297,39 @@ export function createSandboxManager(): ISandboxManager {
     return managerContext !== undefined
   }
 
+  function registerCommandNetworkLists(
+    commandId: string,
+    lists: { allowedDomains?: string[] },
+  ): void {
+    if (countNonSurrogateChars(commandId) < MIN_COMMAND_ID_LEN) {
+      throw new Error(
+        `registerCommandNetworkLists: commandId must be at least ${MIN_COMMAND_ID_LEN} characters of unguessable randomness`,
+      )
+    }
+    const allowed = lists.allowedDomains ?? []
+    for (const rule of allowed) {
+      const parsed = parseNetworkPattern(rule)
+      if (!parsed || parsed.host === '*') {
+        throw new Error(
+          `registerCommandNetworkLists: invalid allowedDomains rule ${JSON.stringify(rule)}`,
+        )
+      }
+    }
+    assertCommandIdEncodable(commandId)
+    commandNetworkLists.set(commandId, [...allowed])
+  }
+
+  function unregisterCommandNetworkLists(commandId: string): void {
+    commandNetworkLists.delete(commandId)
+    commandTextByKey.delete(commandId)
+  }
+
   async function wrapWithSandbox(
     command: string,
     binShell?: string,
     customConfig?: Partial<SandboxRuntimeConfig>,
     abortSignal?: AbortSignal,
+    options?: WrapWithSandboxOptions,
   ): Promise<string> {
     abortSignal?.throwIfAborted()
     if (!initialized && !initializationPromise && !customConfig) {
@@ -1037,6 +1338,21 @@ export function createSandboxManager(): ISandboxManager {
       )
     }
     const platform = getPlatform()
+
+    if (options?.commandId) assertCommandIdEncodable(options.commandId)
+    if (options?.commandId && options.commandText) {
+      if (
+        !commandTextByKey.has(options.commandId) &&
+        commandTextByKey.size >= MAX_COMMAND_TEXT_ENTRIES
+      ) {
+        const oldest = commandTextByKey.keys().next().value
+        if (oldest !== undefined) commandTextByKey.delete(oldest)
+      }
+      commandTextByKey.set(options.commandId, options.commandText)
+    }
+    const proxyUser = options?.commandId
+      ? encodeProxyUser(options.commandId)
+      : undefined
 
     // filesystem.disabled bypasses ALL filesystem rule generation. Both
     // platform wrappers treat readConfig/writeConfig === undefined as "no
@@ -1134,19 +1450,27 @@ export function createSandboxManager(): ISandboxManager {
     let writeConfig: FsWriteRestrictionConfig | undefined
     let readConfig: FsReadRestrictionConfig | undefined
     if (!fsDisabled) {
-      const userAllowWrite = stripLinuxWriteGlobs(effectiveFs?.allowWrite ?? [])
+      const userAllowWrite = stripLinuxWriteGlobs(
+        spelledOf(effectiveFs?.allowWrite),
+        'allow',
+      )
       writeConfig = {
         allowOnly: [...getDefaultWritePaths(), ...userAllowWrite],
-        denyWithinAllow: stripLinuxWriteGlobs(effectiveFs?.denyWrite ?? []),
+        denyWithinAllow: stripLinuxWriteGlobs(
+          spelledOf(effectiveFs?.denyWrite),
+          'deny',
+        ),
+        ...literalWriteLists(effectiveFs?.allowWrite, effectiveFs?.denyWrite),
       }
 
       const rawDenyRead = unionDenyReadPaths(
-        effectiveFs?.denyRead ?? [],
+        spelledOf(effectiveFs?.denyRead),
         credentialRestrictions.denyReadPaths,
       )
-      const expandedDenyRead = expandLinuxReadPaths(rawDenyRead)
+      const expandedDenyRead = expandLinuxReadPaths(rawDenyRead, 'deny')
       const expandedAllowRead = expandLinuxReadPaths(
-        effectiveFs?.allowRead ?? [],
+        spelledOf(effectiveFs?.allowRead),
+        'allow',
       )
       // Keep the MITM CA private key unreadable from inside the sandbox even
       // when its parent temp dir or user-supplied location is otherwise readable.
@@ -1160,6 +1484,7 @@ export function createSandboxManager(): ISandboxManager {
       readConfig = {
         denyOnly: expandedDenyRead,
         allowWithinDeny: expandedAllowRead,
+        ...literalReadLists(effectiveFs?.denyRead, effectiveFs?.allowRead),
       }
     }
 
@@ -1172,10 +1497,18 @@ export function createSandboxManager(): ISandboxManager {
       customConfig?.network?.allowedDomains !== undefined ||
       config?.network?.allowedDomains !== undefined
 
-    const effectiveAllowedDomains =
+    const baseAllowedDomains =
       customConfig?.network !== undefined
         ? customConfig.network.allowedDomains
         : config?.network?.allowedDomains
+    const cmdAllowedDomains =
+      options?.commandId && !config?.network.strictAllowlist
+        ? commandNetworkLists.get(options.commandId)
+        : undefined
+    const effectiveAllowedDomains =
+      cmdAllowedDomains && cmdAllowedDomains.length > 0
+        ? [...new Set([...(baseAllowedDomains ?? []), ...cmdAllowedDomains])]
+        : baseAllowedDomains
 
     // Which proxy legs are external (not the local mux): the auth token must
     // not be embedded in env URLs aimed at an external endpoint.
@@ -1213,6 +1546,12 @@ export function createSandboxManager(): ISandboxManager {
         ? customConfig.network.allowLocalBinding
         : getAllowLocalBinding()
 
+    const effectiveAllowGitConfig = effectiveFs?.allowGitConfig ?? false
+    const effectiveMandatoryDenySearchDepth =
+      customConfig?.mandatoryDenySearchDepth ?? config?.mandatoryDenySearchDepth
+    const effectiveGitSafeDirectories = (customConfig?.git ?? config?.git)
+      ?.safeDirectories
+
     switch (platform) {
       case 'macos':
         // macOS sandbox profiles support glob patterns directly.
@@ -1223,6 +1562,10 @@ export function createSandboxManager(): ISandboxManager {
           httpProxyPort: needsNetworkProxy ? getProxyPort() : undefined,
           socksProxyPort: needsNetworkProxy ? getSocksProxyPort() : undefined,
           proxyAuthToken: needsNetworkProxy ? proxyAuthToken : undefined,
+          proxyUser: needsNetworkProxy ? proxyUser : undefined,
+          commandId: options?.commandId,
+          allowGitConfig: effectiveAllowGitConfig,
+          gitSafeDirectories: effectiveGitSafeDirectories,
           httpProxyExternal,
           socksProxyExternal,
           allowedDomains: effectiveAllowedDomains,
@@ -1268,6 +1611,11 @@ export function createSandboxManager(): ISandboxManager {
             ? managerContext?.socksProxyPort
             : undefined,
           proxyAuthToken: needsNetworkProxy ? proxyAuthToken : undefined,
+          proxyUser: needsNetworkProxy ? proxyUser : undefined,
+          commandId: options?.commandId,
+          allowGitConfig: effectiveAllowGitConfig,
+          mandatoryDenySearchDepth: effectiveMandatoryDenySearchDepth,
+          gitSafeDirectories: effectiveGitSafeDirectories,
           httpProxyExternal,
           socksProxyExternal,
           allowedDomains: effectiveAllowedDomains,
@@ -1326,10 +1674,13 @@ export function createSandboxManager(): ISandboxManager {
    * @param newConfig - The new configuration to use
    */
   function updateConfig(newConfig: SandboxRuntimeConfig): void {
+    // Validate the full config at the trust boundary before inspecting nested
+    // fields so malformed inputs throw ZodError instead of TypeError.
+    const parsed = SandboxRuntimeConfigSchema.parse(newConfig)
     if (
       config &&
-      (newConfig.network.httpProxyPort !== config.network.httpProxyPort ||
-        newConfig.network.socksProxyPort !== config.network.socksProxyPort)
+      (parsed.network.httpProxyPort !== config.network.httpProxyPort ||
+        parsed.network.socksProxyPort !== config.network.socksProxyPort)
     ) {
       // Proxy topology is fixed at initialize(): env URLs and the
       // external-leg flags come from the initialize-time managerContext,
@@ -1342,30 +1693,57 @@ export function createSandboxManager(): ISandboxManager {
           'new proxy topology.',
       )
     }
-    if (mitmCA && newConfig.network.mitmProxy) {
+    if (config) {
+      const prevTls = config.network.tlsTerminate
+      const nextTls = parsed.network.tlsTerminate
+      if (
+        Boolean(prevTls) !== Boolean(nextTls) ||
+        prevTls?.caCertPath !== nextTls?.caCertPath ||
+        prevTls?.caKeyPath !== nextTls?.caKeyPath
+      ) {
+        throw new Error(
+          'updateConfig: network.tlsTerminate enable/disable or CA paths ' +
+            'cannot change after initialize() — call reset() then ' +
+            'initialize() to apply.',
+        )
+      }
+      if (
+        Boolean(config.network.allowUnauthenticatedSocksProxy) !==
+        Boolean(parsed.network.allowUnauthenticatedSocksProxy)
+      ) {
+        throw new Error(
+          'updateConfig: network.allowUnauthenticatedSocksProxy cannot ' +
+            'change after initialize() — call reset() then initialize() to ' +
+            'apply.',
+        )
+      }
+    }
+    if (mitmCA && parsed.network.mitmProxy) {
       throw new Error(
         'updateConfig: network.mitmProxy cannot be enabled while tlsTerminate is active',
       )
     }
-    // Validate the full config at the trust boundary and deep-clone it.
-    // structuredClone cannot clone functions, so pull filterRequest out after
-    // parsing, clone the rest, and put it back.
-    const parsed = SandboxRuntimeConfigSchema.parse(newConfig)
+    // Deep-clone validated config (structuredClone cannot clone functions, so
+    // pull filterRequest out after parsing, clone the rest, and put it back).
     const { filterRequest, ...restNetwork } = parsed.network
     config = structuredClone({ ...parsed, network: restNetwork })
     config.network.filterRequest = filterRequest
+    rebuildResolvedAddressGuard()
     // Prune removed/downgraded credentials and update injectHosts on surviving
     // entries so narrowing injectHosts takes effect immediately on live proxies.
     if (!config.credentials) {
       sentinelRegistry.clear()
+      awsPairRegistry.clear()
     } else {
       const envInjectByName = new Map<string, readonly string[]>()
+      const wholeValueEnvInjectByName = new Map<string, readonly string[]>()
       for (const v of config.credentials.envVars ?? []) {
         if (v.mode === 'mask') {
-          envInjectByName.set(
-            v.name,
-            v.injectHosts ?? config.network.allowedDomains,
-          )
+          const hosts = v.injectHosts ?? config.network.allowedDomains
+          envInjectByName.set(v.name, hosts)
+          if (v.extract === undefined && v.decode === undefined) {
+            wholeValueEnvInjectByName.set(v.name, hosts)
+          }
         }
       }
       const fileInjectByPath = new Map<string, readonly string[]>()
@@ -1398,6 +1776,49 @@ export function createSandboxManager(): ISandboxManager {
         entryName => resolveInjectHosts(entryName) !== undefined,
       )
       sentinelRegistry.updateInjectHosts(resolveInjectHosts)
+
+      const explicitPairs = config.credentials.awsPairs ?? []
+      const explicitNames = new Set(
+        explicitPairs.flatMap(p => [
+          p.accessKeyIdVar,
+          p.secretAccessKeyVar,
+          ...(p.sessionTokenVar ? [p.sessionTokenVar] : []),
+        ]),
+      )
+      const conventionalAllowed = ![
+        AWS_ACCESS_KEY_ID_VAR,
+        AWS_SECRET_ACCESS_KEY_VAR,
+        AWS_SESSION_TOKEN_VAR,
+      ].some(n => explicitNames.has(n))
+      awsPairRegistry.sync(entry => {
+        const specActive = entry.explicit
+          ? explicitPairs.some(
+              p =>
+                p.accessKeyIdVar === entry.name &&
+                p.secretAccessKeyVar === entry.secretAccessKeyVar &&
+                p.sessionTokenVar === entry.sessionTokenVar,
+            )
+          : conventionalAllowed &&
+            entry.name === AWS_ACCESS_KEY_ID_VAR &&
+            entry.secretAccessKeyVar === AWS_SECRET_ACCESS_KEY_VAR
+        if (!specActive) return undefined
+        const akidHosts = wholeValueEnvInjectByName.get(entry.name)
+        const secretHosts = wholeValueEnvInjectByName.get(
+          entry.secretAccessKeyVar,
+        )
+        if (!akidHosts || !secretHosts) return undefined
+        const sessionHosts = entry.sessionTokenVar
+          ? wholeValueEnvInjectByName.get(entry.sessionTokenVar)
+          : undefined
+        const keepSessionToken =
+          entry.realSessionToken !== undefined && sessionHosts !== undefined
+        return {
+          injectHostGroups: keepSessionToken
+            ? [akidHosts, secretHosts, sessionHosts!]
+            : [akidHosts, secretHosts],
+          keepSessionToken,
+        }
+      })
     }
     // Recompute monitor device allowlist and re-resolve parent proxy so
     // hot-reload picks up changes. The proxy servers read `parentProxy` per
@@ -1555,6 +1976,11 @@ export function createSandboxManager(): ISandboxManager {
     // Stop log monitors and dispose ephemeral temp stores synchronously before
     // any awaits so process exit handlers still clean up secrets on disk.
     sentinelRegistry.clear()
+    awsPairRegistry.clear()
+    commandNetworkLists.clear()
+    commandTextByKey.clear()
+    resolvedAddressGuard = undefined
+    inFlightInitFingerprint = undefined
     maskedFileStore.dispose()
     if (mitmCA) {
       disposeMitmCASync(mitmCA)
@@ -1703,20 +2129,22 @@ export function createSandboxManager(): ISandboxManager {
 
     const globPatterns: string[] = []
 
-    // Check filesystem paths for glob patterns
+    // Check filesystem paths for glob patterns (explicitly marked literal
+    // entries are never globs and do not trigger warnings).
     // Note: denyRead is excluded because globs are now expanded to concrete paths on Linux
-    const allPaths = [
+    const allPaths: FilesystemPathEntry[] = [
       ...config.filesystem.allowWrite,
       ...config.filesystem.denyWrite,
     ]
 
-    for (const path of allPaths) {
+    for (const entry of allPaths) {
+      if (typeof entry !== 'string') continue
       // Strip trailing /** since that's just a subpath (directory and everything under it)
-      const pathWithoutTrailingStar = removeTrailingGlobSuffix(path)
+      const pathWithoutTrailingStar = removeTrailingGlobSuffix(entry)
 
       // Only warn if there are still glob characters after removing trailing /**
       if (containsGlobChars(pathWithoutTrailingStar)) {
-        globPatterns.push(path)
+        globPatterns.push(entry)
       }
     }
 
@@ -1743,10 +2171,14 @@ export function createSandboxManager(): ISandboxManager {
     getLinuxSocksSocketPath,
     waitForNetworkInitialization,
     wrapWithSandbox,
+    registerCommandNetworkLists,
+    unregisterCommandNetworkLists,
+    askCallbackDenyReason: true as const,
     cleanupAfterCommand,
     reset,
     getMitmCA: () => mitmCA,
     getSentinelRegistry: () => sentinelRegistry,
+    getAwsPairRegistry: () => awsPairRegistry,
     getMaskedFileStore: () => maskedFileStore,
     getSandboxViolationStore,
     annotateStderrWithSandboxFailures,
