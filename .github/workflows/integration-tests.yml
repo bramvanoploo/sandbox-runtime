@@ -26,9 +26,9 @@ jobs:
             os: macos
             label: macos-15
           - arch: arm64
-            runner: macos-26
+            runner: macos-latest
             os: macos
-            label: macos-26
+            label: macos-latest
 
     steps:
       - name: Checkout code
