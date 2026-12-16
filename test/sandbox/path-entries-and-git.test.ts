@@ -34,6 +34,9 @@ import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import { resolveCapabilities } from '../../src/sandbox/resolve-capabilities.js'
 import { isLinux } from '../helpers/platform.js'
 
+// Seatbelt rules carry canonical (realpath) paths; /tmp is a symlink on macOS.
+const TMP_REAL = fs.realpathSync('/tmp')
+
 const scratchDirs: string[] = []
 function makeScratch(prefix = 'srt-path-git-'): string {
   const dir = mkdtempSync(join(tmpdir(), prefix))
@@ -159,10 +162,12 @@ describe('FilesystemPathEntry ({ path, literal: true })', () => {
         literalDenyWithinAllow: ['/tmp/[WIP]/*.key'],
       },
     })
-    expect(wrappedDefault).toContain('(subpath "/tmp/[WIP]")')
-    expect(wrappedDefault).toContain('(subpath "/tmp/[WIP]/*.key")')
-    expect(wrappedDefault).toContain('(subpath "/tmp/[secret]/file*")')
-    expect(wrappedDefault).toContain('(subpath "/tmp/[secret]/file*/ok")')
+    expect(wrappedDefault).toContain(`(subpath "${TMP_REAL}/[WIP]")`)
+    expect(wrappedDefault).toContain(`(subpath "${TMP_REAL}/[WIP]/*.key")`)
+    expect(wrappedDefault).toContain(`(subpath "${TMP_REAL}/[secret]/file*")`)
+    expect(wrappedDefault).toContain(
+      `(subpath "${TMP_REAL}/[secret]/file*/ok")`,
+    )
     expect(wrappedDefault).toContain('[gG][iI][tT]/[hH][oO][oO][kK][sS]')
     expect(wrappedDefault).toContain('[gG][iI][tT]/[cC][oO][nN][fF][iI][gG]')
 
@@ -334,7 +339,7 @@ describe('Built-in .git protections & git.safeDirectories', () => {
       // Worktree .git file gets full file-write* deny
       expect(cmd).toContain('/wt/\\\\.[gG][iI][tT]$')
       // Overlapping glob + literal allowWrite still re-emits move-blocking for denyRead /tmp/secret
-      expect(cmd).toContain('(subpath "/tmp/secret")')
+      expect(cmd).toContain(`(subpath "${TMP_REAL}/secret")`)
     } finally {
       process.chdir(origCwd)
     }
