@@ -25,10 +25,13 @@ jobs:
             runner: macos-15-intel
             os: macos
             label: macos-15
-          - arch: arm64
-            runner: macos-26
-            os: macos
-            label: macos-26
+          # macos-26 dropped: hosted runners frequently fail acquisition; the
+          # queue-timeout cancellation cancels the whole run, which the release
+          # gate refuses. Re-add (and un-comment) once runner capacity is stable.
+          # - arch: arm64
+          #   runner: macos-26
+          #   os: macos
+          #   label: macos-26
 
     steps:
       - name: Checkout code
