@@ -25,9 +25,10 @@ jobs:
             runner: macos-15-intel
             os: macos
             label: macos-15
-          # arm64 macOS job removed: hosted macOS arm64 runners fail
-          # acquisition platform-wide (queued ~15m, cancelled, runner_id 0 —
-          # actions/runner-images discussions). Restore an arm64 entry once fixed.
+          - arch: arm64
+            runner: macos-26
+            os: macos
+            label: macos-26
 
     steps:
       - name: Checkout code
