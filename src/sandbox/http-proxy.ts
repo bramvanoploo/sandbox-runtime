@@ -228,14 +228,12 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         logForDebugging(`Connection blocked to ${hostname}:${port}`, {
           level: 'error',
         })
-        const denial = denialResponse(verdict)
-        socket.end(
-          'HTTP/1.1 403 Forbidden\r\n' +
-            'Content-Type: text/plain\r\n' +
-            `X-Proxy-Error: ${denial.error}\r\n` +
-            '\r\n' +
-            denial.message,
-        )
+        // Refuse silently: browsers map a refused CONNECT status to a
+        // misleading ERR_TUNNEL_CONNECTION_FAILED interstitial ("this site
+        // doesn't support a secure connection"); a closed tunnel reads as
+        // ERR_PROXY_CONNECTION_FAILED ("This site can't be reached"). The
+        // denial stays observable via the event stream and debug log.
+        socket.destroy()
         return
       }
 

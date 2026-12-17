@@ -156,7 +156,8 @@ describe('CONNECT carrying non-TLS bytes with mitmCA configured', () => {
       await once(sock, 'close')
       proxy.close()
       expect(filterCalled).toBe(true)
-      expect(buf).toContain('403 Forbidden')
+      // Denied before the sniff: the tunnel closes without any response.
+      expect(buf).toBe('')
     } finally {
       disposeMitmCASync(ca)
     }

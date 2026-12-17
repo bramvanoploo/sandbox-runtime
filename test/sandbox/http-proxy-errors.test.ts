@@ -8,7 +8,7 @@ import { describe, expect, test, beforeAll, afterAll } from 'bun:test'
 import { createServer } from 'node:net'
 import type { Server } from 'node:net'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
-import { rawResponse } from '../helpers/raw-http.js'
+import { rawResponse, rawResponseOrEnd } from '../helpers/raw-http.js'
 
 const TOKEN = 'errors-test-token'
 
@@ -107,23 +107,20 @@ describe('http proxy rejection contracts', () => {
     expect(res).toContain('400')
   })
 
-  test('port-gate denial is reported as blocked-by-port, not allowlist', async () => {
-    const res = await rawResponse(
+  test('CONNECT port-gate denial closes without an HTTP response', async () => {
+    const res = await rawResponseOrEnd(
       port(portDenyProxy),
       'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n',
     )
-    expect(res).toContain('403')
-    expect(res).toContain('blocked-by-port')
-    expect(res).not.toContain('blocked-by-allowlist')
+    expect(res).toBe('')
   })
 
-  test('plain-boolean denial still reports blocked-by-allowlist', async () => {
-    const res = await rawResponse(
+  test('CONNECT allowlist denial closes without an HTTP response', async () => {
+    const res = await rawResponseOrEnd(
       port(boolDenyProxy),
       'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n',
     )
-    expect(res).toContain('403')
-    expect(res).toContain('blocked-by-allowlist')
+    expect(res).toBe('')
   })
 
   test('blocked plain-HTTP request from an HTML client gets a 403 HTML page', async () => {

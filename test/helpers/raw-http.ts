@@ -30,3 +30,30 @@ export function rawResponse(
     sock.once('error', reject)
   })
 }
+
+/**
+ * Send raw bytes and resolve with whatever arrived once the socket ends.
+ * For servers that refuse silently without an HTTP response; both a clean
+ * close and a reset count as "no response".
+ */
+export function rawResponseOrEnd(
+  proxyPort: number,
+  request: string,
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const sock = connect(proxyPort, '127.0.0.1', () => sock.write(request))
+    let buf = ''
+    const done = (): void => {
+      clearTimeout(timer)
+      sock.destroy()
+      resolve(buf)
+    }
+    // A hang is a broken proxy, not a silent refusal: fail loudly.
+    const timer = setTimeout(() => reject(new Error('no response')), 5_000)
+    sock.on('data', (c: Buffer) => {
+      buf += c.toString()
+    })
+    sock.once('close', done)
+    sock.once('error', done)
+  })
+}

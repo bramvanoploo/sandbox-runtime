@@ -13,7 +13,7 @@ function proxyRequest(
   targetHost: string,
   withAuth = true,
 ): Promise<{ allowed: boolean; statusCode?: number; response?: string }> {
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     const token = withAuth ? SandboxManager.getProxyAuthToken() : undefined
     const auth = token
       ? `Proxy-Authorization: Basic ${Buffer.from(`srt:${token}`).toString('base64')}\r\n`
@@ -25,14 +25,25 @@ function proxyRequest(
     })
 
     let data = ''
+    let settled = false
+    const settle = (result: {
+      allowed: boolean
+      statusCode?: number
+      response?: string
+    }): void => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      resolve(result)
+    }
+
     socket.on('data', chunk => {
       data += chunk.toString()
       // Check if we have a complete HTTP response line
       if (data.includes('\r\n')) {
-        socket.destroy()
         const statusMatch = data.match(/HTTP\/1\.\d (\d+)/)
         const statusCode = statusMatch ? parseInt(statusMatch[1]) : 0
-        resolve({
+        settle({
           allowed: statusCode === 200,
           statusCode,
           response: data,
@@ -40,13 +51,18 @@ function proxyRequest(
       }
     })
 
+    // Policy denials close the tunnel without any HTTP response.
+    socket.on('close', () => settle({ allowed: false, statusCode: 0 }))
+
     socket.on('error', err => {
-      resolve({ allowed: false, response: err.message })
+      settle({ allowed: false, response: err.message })
     })
 
+    // A hang is a broken proxy, not a silent refusal: fail loudly.
     socket.setTimeout(2000, () => {
+      settled = true
       socket.destroy()
-      resolve({ allowed: false, response: 'timeout' })
+      reject(new Error('proxy timeout'))
     })
   })
 }
@@ -77,8 +93,8 @@ describe('proxy auth + network deny semantics', () => {
       filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
     })
     const port = SandboxManager.getProxyPort()!
-    expect((await proxyRequest(port, 'example.com')).statusCode).toBe(403)
-    expect((await proxyRequest(port, 'other.net')).statusCode).toBe(403)
+    expect((await proxyRequest(port, 'example.com')).allowed).toBe(false)
+    expect((await proxyRequest(port, 'other.net')).allowed).toBe(false)
   })
 
   it('strictAllowlist denies off-allowlist hosts without consulting the callback', async () => {
@@ -99,7 +115,7 @@ describe('proxy auth + network deny semantics', () => {
     )
     const port = SandboxManager.getProxyPort()!
     expect((await proxyRequest(port, 'example.com')).allowed).toBe(true)
-    expect((await proxyRequest(port, 'nope.net')).statusCode).toBe(403)
+    expect((await proxyRequest(port, 'nope.net')).allowed).toBe(false)
     expect(asked).toBe(false)
   })
 })

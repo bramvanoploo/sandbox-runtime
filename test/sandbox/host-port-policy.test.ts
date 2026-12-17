@@ -68,7 +68,7 @@ function connectViaProxy(
   destHost: string,
   destPort: number,
 ): Promise<{ status: number; xProxyError: string | undefined }> {
-  return new Promise((resolve, reject) => {
+  return new Promise(resolve => {
     const token = manager.getProxyAuthToken()
     const hostHeader = destHost.includes(':') ? `[${destHost}]` : destHost
     const req = request({
@@ -97,7 +97,9 @@ function connectViaProxy(
         xProxyError: Array.isArray(header) ? header[0] : header,
       })
     })
-    req.on('error', reject)
+    // Policy denials close the tunnel without an HTTP response; browsers read
+    // that as ERR_PROXY_CONNECTION_FAILED ("This site can't be reached").
+    req.on('error', () => resolve({ status: 0, xProxyError: undefined }))
     req.end()
   })
 }
@@ -232,8 +234,8 @@ describe('Host:Port Network Policy (HTTP, CONNECT, and SOCKS5)', () => {
       expect(okConnect.status).toBe(200)
 
       const blockedConnect = await connectViaProxy(mgr, '127.0.0.1', portB)
-      expect(blockedConnect.status).toBe(403)
-      expect(blockedConnect.xProxyError).toBe('blocked-by-allowlist')
+      expect(blockedConnect.status).toBe(0)
+      expect(blockedConnect.xProxyError).toBeUndefined()
 
       const okSocks = await socksConnectViaProxy(mgr, '127.0.0.1', portA)
       expect(okSocks).toBe(0x00)

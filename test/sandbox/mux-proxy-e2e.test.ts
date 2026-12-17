@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'bun:test'
 import { connect, type Socket } from 'node:net'
 import { SandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import type { SandboxRuntimeConfig } from '../../src/sandbox/sandbox-config.js'
+import { rawResponseOrEnd } from '../helpers/raw-http.js'
 
 /**
  * End-to-end: SandboxManager.initialize() starts the mux, then we drive
@@ -56,18 +57,18 @@ describe('mux-proxy end-to-end via SandboxManager', () => {
     })
   }
 
-  it('HTTP CONNECT to a denied host returns 403 from the real http-proxy', async () => {
+  it('HTTP CONNECT to a denied host closes without an HTTP response', async () => {
     const basic = Buffer.from(`srt:${authToken}`).toString('base64')
-    const reply = await exchange(
-      c =>
-        c.write(
-          `CONNECT denied.example:443 HTTP/1.1\r\n` +
-            `Host: denied.example:443\r\n` +
-            `Proxy-Authorization: Basic ${basic}\r\n\r\n`,
-        ),
-      buf => buf.toString().includes('\r\n\r\n'),
+    const reply = await rawResponseOrEnd(
+      port,
+      `CONNECT denied.example:443 HTTP/1.1\r\n` +
+        `Host: denied.example:443\r\n` +
+        `Proxy-Authorization: Basic ${basic}\r\n\r\n`,
     )
-    expect(reply.toString()).toMatch(/^HTTP\/1\.1 403 /)
+    // A silent refusal lets browsers report ERR_PROXY_CONNECTION_FAILED
+    // ("This site can't be reached") instead of the misleading
+    // ERR_TUNNEL_CONNECTION_FAILED security interstitial a 403 status triggers.
+    expect(reply).toBe('')
   })
 
   it('HTTP CONNECT without auth returns 407 from the real http-proxy', async () => {

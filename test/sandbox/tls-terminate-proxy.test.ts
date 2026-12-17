@@ -158,15 +158,15 @@ describe('tls-terminate-proxy: end-to-end through createHttpProxyServer', () => 
     expect(r.status).toBe(502)
   })
 
-  test('domain filter still gates termination (CONNECT 403)', async () => {
+  test('domain filter still gates termination (CONNECT refused)', async () => {
     const blocked = createHttpProxyServer({ filter: () => false, mitmCA: ca })
     await new Promise<void>(r => blocked.listen(0, '127.0.0.1', () => r()))
     const port = (blocked.address() as AddressInfo).port
     try {
       const r = await curlViaProxy(port, `https://127.0.0.1:${upstreamPort}/`)
-      // curl: 56 = "Failure when receiving data from the peer" / proxy CONNECT refused
+      // The denial closes the tunnel without a status, so curl fails without
+      // ever reaching termination (exit 56 = receive failure on the CONNECT).
       expect(r.exit).not.toBe(0)
-      expect(r.stderr).toMatch(/403/)
     } finally {
       await new Promise<void>(r => blocked.close(() => r()))
     }
