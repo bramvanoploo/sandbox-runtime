@@ -318,15 +318,17 @@ async function main(): Promise<void> {
           eventsStream = null
           if (!stream || stream.destroyed) return
           await new Promise<void>(resolve => {
-            const timer = setTimeout(resolve, 200)
+            const finish = () => {
+              clearTimeout(timer)
+              if (!stream.destroyed) stream.destroy()
+              resolve()
+            }
+            const timer = setTimeout(finish, 200)
             stream.once('finish', () => {
               clearTimeout(timer)
               resolve()
             })
-            stream.once('error', () => {
-              clearTimeout(timer)
-              resolve()
-            })
+            stream.once('error', finish)
             stream.end()
           })
         }
@@ -655,10 +657,12 @@ async function main(): Promise<void> {
                 const line = buffer.replace(/\r$/, '')
                 if (!discarding && line.trim()) applyControlLine(line)
                 denyAllPendingAsks(ASK_CHANNEL_CLOSED)
+                controlStream?.destroy()
               })
               controlStream.on('error', err => {
                 logForDebugging(`Control fd error: ${err.message}`)
                 denyAllPendingAsks(ASK_CHANNEL_CLOSED)
+                controlStream?.destroy()
               })
               controlStream.on('close', () => {
                 denyAllPendingAsks(ASK_CHANNEL_CLOSED)
@@ -708,32 +712,60 @@ async function main(): Promise<void> {
             })
           }
 
+          let childExited = false
+          let forceExitTimer: ReturnType<typeof setTimeout> | null = null
+
           // Handle process exit
           child.on('exit', async (code, signal) => {
-            denyAllPendingAsks(ASK_CHANNEL_CLOSED)
-            controlStream?.destroy()
-            writeEvent({ type: 'exit', code, signal })
-            // Clean up bwrap mount point artifacts and await async session
-            // teardown (unix sockets, CA temp dirs, masked file store).
-            SandboxManager.cleanupAfterCommand()
-            await SandboxManager.reset()
-            // Close the events stream last so violations raised during
-            // teardown still reach the reader before EOF.
-            await closeEventsStream()
-
-            if (signal) {
-              if (signal === 'SIGINT' || signal === 'SIGTERM') {
-                process.exit(0)
-              } else {
-                console.error(`Process killed by signal: ${signal}`)
-                process.exit(1)
-              }
+            childExited = true
+            if (forceExitTimer) {
+              clearTimeout(forceExitTimer)
+              forceExitTimer = null
             }
-            process.exit(code ?? 0)
+
+            const exitCode = signal
+              ? signal === 'SIGINT' || signal === 'SIGTERM'
+                ? 0
+                : 1
+              : (code ?? 0)
+
+            const teardownGuard = setTimeout(() => {
+              process.exit(exitCode)
+            }, 2000)
+            teardownGuard.unref()
+
+            try {
+              denyAllPendingAsks(ASK_CHANNEL_CLOSED)
+              controlStream?.destroy()
+              writeEvent({ type: 'exit', code, signal })
+              // Clean up bwrap mount point artifacts and await async session
+              // teardown (unix sockets, CA temp dirs, masked file store).
+              SandboxManager.cleanupAfterCommand()
+              await SandboxManager.reset()
+              // Close the events stream last so violations raised during
+              // teardown still reach the reader before EOF.
+              await closeEventsStream()
+            } catch (err) {
+              const message = err instanceof Error ? err.message : String(err)
+              logForDebugging(`Teardown error: ${message}`, { level: 'warn' })
+            } finally {
+              clearTimeout(teardownGuard)
+            }
+
+            if (signal && signal !== 'SIGINT' && signal !== 'SIGTERM') {
+              console.error(`Process killed by signal: ${signal}`)
+            }
+            process.exit(exitCode)
           })
 
           child.on('error', async error => {
+            childExited = true
+            if (forceExitTimer) {
+              clearTimeout(forceExitTimer)
+              forceExitTimer = null
+            }
             denyAllPendingAsks(ASK_CHANNEL_CLOSED)
+            controlStream?.destroy()
             await closeEventsStream()
             console.error(`Failed to execute command: ${error.message}`)
             if (sandboxInitialized) {
@@ -743,16 +775,32 @@ async function main(): Promise<void> {
             process.exit(1)
           })
 
-          // Handle cleanup on interrupt
-          process.on('SIGINT', () => {
+          const handleShutdownSignal = (sig: 'SIGINT' | 'SIGTERM') => {
             denyAllPendingAsks(ASK_CHANNEL_CLOSED)
-            child.kill('SIGINT')
-          })
+            if (childExited) {
+              process.exit(0)
+            }
+            child.kill(sig)
+            if (forceExitTimer === null) {
+              forceExitTimer = setTimeout(() => {
+                try {
+                  child.kill('SIGKILL')
+                } catch {
+                  // Ignore if already dead
+                }
+                controlStream?.destroy()
+                if (eventsStream && !eventsStream.destroyed) {
+                  eventsStream.destroy()
+                }
+                process.exit(0)
+              }, 3000)
+              forceExitTimer.unref()
+            }
+          }
 
-          process.on('SIGTERM', () => {
-            denyAllPendingAsks(ASK_CHANNEL_CLOSED)
-            child.kill('SIGTERM')
-          })
+          // Handle cleanup on interrupt
+          process.on('SIGINT', () => handleShutdownSignal('SIGINT'))
+          process.on('SIGTERM', () => handleShutdownSignal('SIGTERM'))
         } catch (error) {
           denyAllPendingAsks(ASK_CHANNEL_CLOSED)
           await closeEventsStream()
