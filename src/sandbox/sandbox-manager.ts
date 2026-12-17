@@ -852,7 +852,9 @@ export function createSandboxManager(): ISandboxManager {
       getAllowPlaintextHeaderSet: () => config?.network.allowPlaintextHeaderSet,
       getStripResponseHeaders: () => config?.network.stripResponseHeaders,
       getParentProxy: () => parentProxy,
-      proxyAuthToken,
+      proxyAuthToken: config?.network.allowUnauthenticatedHttpProxy
+        ? undefined
+        : proxyAuthToken,
       lookupForPort: makeSafeDnsLookup,
     })
 
@@ -1866,15 +1868,16 @@ export function createSandboxManager(): ISandboxManager {
             'initialize() to apply.',
         )
       }
-      if (
-        Boolean(config.network.allowUnauthenticatedSocksProxy) !==
-        Boolean(parsed.network.allowUnauthenticatedSocksProxy)
-      ) {
-        throw new Error(
-          'updateConfig: network.allowUnauthenticatedSocksProxy cannot ' +
-            'change after initialize() — call reset() then initialize() to ' +
-            'apply.',
-        )
+      for (const flag of [
+        'allowUnauthenticatedSocksProxy',
+        'allowUnauthenticatedHttpProxy',
+      ] as const) {
+        if (Boolean(config.network[flag]) !== Boolean(parsed.network[flag])) {
+          throw new Error(
+            `updateConfig: network.${flag} cannot change after ` +
+              'initialize() — call reset() then initialize() to apply.',
+          )
+        }
       }
     }
     if (mitmCA && parsed.network.mitmProxy) {

@@ -496,11 +496,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
           level: 'error',
         })
         const denial = denialResponse(verdict)
-        res.writeHead(403, {
-          'Content-Type': 'text/plain',
-          'X-Proxy-Error': denial.error,
-        })
-        res.end(denial.message)
+        respondDenied(res, denial.message, denial.error, 403, req)
         return
       }
 
@@ -516,7 +512,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
           { hostname, port, defaultPort },
         )
         if (mismatch !== undefined) {
-          respondDenied(res, mismatch, 'host-mismatch', 403)
+          respondDenied(res, mismatch, 'host-mismatch', 403, req)
           req.resume()
           return
         }
@@ -709,7 +705,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         logForDebugging(`Proxy request failed: ${err.message}`, {
           level: 'error',
         })
-        respondUpstreamError(res, err)
+        respondUpstreamError(res, err, req)
       })
 
       outboundBody.on('error', () => proxyReq.destroy())

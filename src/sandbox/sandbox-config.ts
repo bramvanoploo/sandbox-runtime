@@ -752,6 +752,12 @@ export const NetworkConfigSchema = z
       .describe(
         'Allow unauthenticated access to the local SOCKS proxy. This enables Git-over-SSH with the built-in macOS nc, but lets other local processes use the proxy while it is running.',
       ),
+    allowUnauthenticatedHttpProxy: z
+      .boolean()
+      .optional()
+      .describe(
+        'Allow unauthenticated access to the local HTTP proxy. Needed for clients that cannot send Proxy-Authorization (e.g. Chromium with --proxy-server, which ignores HTTP_PROXY credentials); domain/port filtering still applies, but any local process that discovers the port can use the proxy while it is running.',
+      ),
     mitmProxy: MitmProxyConfigSchema.optional().describe(
       'Optional MITM proxy configuration. Routes matching domains through an upstream proxy via Unix socket while SRT still handles allow/deny filtering.',
     ),

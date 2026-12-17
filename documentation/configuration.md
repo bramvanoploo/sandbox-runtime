@@ -52,6 +52,7 @@ Network access uses an **allow-only** model — all outbound connections are den
 - `network.allowLocalBinding` — Allow binding to local ports (boolean, default `false`).
 - `network.allowMachLookup` — *(macOS)* Additional XPC/Mach service names to allow looking up. Supports an optional single trailing `"*"` wildcard (e.g. `"com.example.*"`).
 - `network.allowUnauthenticatedSocksProxy` — Disable SOCKS5 auth (boolean, default `false`). Needed for Git-over-SSH with macOS `nc`. Domain filtering still applies, though any local process that discovers the port can use the proxy while the sandbox is running.
+- `network.allowUnauthenticatedHttpProxy` — Disable HTTP proxy auth (boolean, default `false`). Needed for clients that cannot send `Proxy-Authorization`, such as Chromium with `--proxy-server` (it ignores `HTTP_PROXY` user:pass credentials and rejects credentials inside `--proxy-server`). Domain/port filtering still applies, though any local process that discovers the port can use the proxy while the sandbox is running.
 - `network.strictAllowlist` — Deny hosts not in `allowedDomains` without consulting per-command allowlists or `SandboxAskCallback` (boolean, default `false`).
 - `network.mitmProxy` — Optional upstream MITM proxy configuration (`{ socketPath, domains }`), mutually exclusive with `network.tlsTerminate`. Routes matching domains over a Unix socket while SRT enforces allow/deny domain and port filtering.
 - `network.httpProxyPort` / `network.socksProxyPort` — External proxy ports to use instead of starting local HTTP/SOCKS5 proxies.

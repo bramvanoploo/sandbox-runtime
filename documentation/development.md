@@ -50,7 +50,7 @@ src/
     ├── parent-proxy.ts               # Upstream/parent HTTP proxy chaining
     ├── proxy-auth.ts                 # Per-session proxy tokens & commandId usernames
     ├── tls-terminate-proxy.ts        # In-process TLS termination, SigV4 & body substitution
-    ├── request-filter.ts             # Per-request inspection, Host/target hardening & header edits
+    ├── request-filter.ts             # Per-request inspection, Host/target hardening, header edits & denial rendering
     ├── body-substitution.ts          # Streaming sentinel→real request body substitution
     ├── aws-sigv4.ts                  # AWS SigV4 classification, canonicalization & signing
     ├── mitm-ca.ts                    # MITM CA loading & ephemeral CA generation

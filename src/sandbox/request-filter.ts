@@ -169,6 +169,7 @@ export function refuseEchoMethod(
     `the ${method} method is not forwarded`,
     'method_refused',
     405,
+    req,
   )
   req.resume()
   return true
@@ -254,10 +255,14 @@ export async function decideAndRespond(
     })
   } catch (err) {
     // Malformed URL/headers from the client — deny rather than crash.
-    deny(res, {
-      action: 'deny',
-      reason: `malformed request: ${(err as Error).message}`,
-    })
+    deny(
+      res,
+      {
+        action: 'deny',
+        reason: `malformed request: ${(err as Error).message}`,
+      },
+      req,
+    )
     void forCallback?.cancel().catch(() => {})
     forUpstream.destroy()
     return null
@@ -306,47 +311,118 @@ export async function decideAndRespond(
     return { body: forUpstream, decision }
   }
 
-  deny(res, decision)
+  deny(res, decision, req)
   forUpstream.destroy()
   return null
 }
 
-function deny(res: ServerResponse, decision: RequestDecision): void {
+function deny(
+  res: ServerResponse,
+  decision: RequestDecision,
+  req: IncomingMessage,
+): void {
   const reason = decision.reason ?? 'denied by filterRequest'
   const s = decision.status
   const status =
     s !== undefined && Number.isInteger(s) && s >= 400 && s <= 599 ? s : 403
-  respondDenied(res, reason, decision.mark ?? DEFAULT_DENY_TAG, status)
+  respondDenied(res, reason, decision.mark ?? DEFAULT_DENY_TAG, status, req)
 }
 
 /**
  * Write a standard policy-denial response (default 403) with `X-Proxy-Error`.
+ *
+ * When the client accepts HTML (browsers), the same denial is rendered as a
+ * self-contained "Blocked by Sandbox" page instead of a bare text/plain line.
+ * Pass `req` to enable that negotiation; omit it (the TLS-terminated path) to
+ * keep the plain response.
  */
 export function respondDenied(
   res: ServerResponse,
   reason: string,
   tag = DEFAULT_DENY_TAG,
   status = 403,
+  req?: IncomingMessage,
 ): void {
   logForDebugging(`[request-filter] deny: ${reason}`)
   if (res.headersSent || res.destroyed) {
     res.destroy()
     return
   }
+  const wantsHtml =
+    req !== undefined &&
+    (req.headers.accept ?? '').toLowerCase().includes('text/html')
   res.writeHead(status, {
-    'Content-Type': 'text/plain',
+    'Content-Type': wantsHtml ? 'text/html; charset=utf-8' : 'text/plain',
     'X-Proxy-Error': tag,
   })
-  res.end(reason + '\n')
+  res.end(wantsHtml ? blockedHtmlPage(req, tag, reason) : reason + '\n')
+}
+
+const HTML_ESCAPES: Record<string, string> = {
+  '&': '&amp;',
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+  "'": '&#39;',
+}
+
+/** Escape untrusted text (host, denial reason) before interpolating into HTML. */
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, c => HTML_ESCAPES[c]!)
+}
+
+/** Self-contained "Blocked by Sandbox" page for HTML clients. */
+function blockedHtmlPage(
+  req: IncomingMessage,
+  tag: string,
+  reason: string,
+): string {
+  const target = req.headers.host ?? req.url ?? ''
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Blocked by Sandbox</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center;
+         background: #0b0d12; color: #e6e8ee;
+         font: 16px/1.55 system-ui, sans-serif; }
+  .card { max-width: 32rem; margin: 1.5rem; padding: 2rem; text-align: center;
+          border: 1px solid #232733; border-radius: 12px; background: #12151d; }
+  .shield { font-size: 2.5rem; animation: pulse 2s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: .6; } 50% { opacity: 1; } }
+  h1 { margin: .5rem 0; font-size: 1.4rem; }
+  code { padding: .15rem .4rem; border-radius: 6px; background: #1c212c; }
+  .reason { color: #fca5a5; }
+  .muted { color: #9aa3b2; }
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="shield" aria-hidden="true">&#128683;</div>
+  <h1>Blocked by Sandbox</h1>
+  <p>The sandbox network policy denied this request.</p>
+  <p><code>${escapeHtml(target)}</code></p>
+  <p class="reason">${escapeHtml(reason)}</p>
+  <p class="muted"><code>${escapeHtml(tag)}</code></p>
+</main>
+</body>
+</html>
+`
 }
 
 /**
  * Answer a failed upstream leg: a resolved-address refusal is a policy
  * denial (403); anything else is a 502, or destroy once headers are sent.
  */
-export function respondUpstreamError(res: ServerResponse, err: unknown): void {
+export function respondUpstreamError(
+  res: ServerResponse,
+  err: unknown,
+  req?: IncomingMessage,
+): void {
   if (isResolvedAddressDenied(err)) {
-    respondDenied(res, err.message, 'address_not_allowed', 403)
+    respondDenied(res, err.message, 'address_not_allowed', 403, req)
   } else if (!res.headersSent) {
     res.writeHead(502, { 'Content-Type': 'text/plain' })
     res.end('Bad Gateway')
