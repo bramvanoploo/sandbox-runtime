@@ -17,7 +17,12 @@ import type { AddressInfo } from 'node:net'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { isLinux, isMacOS } from './helpers/platform.js'
-import { CLI_PATH, runSidecar, writeSettings } from './helpers/sidecar.js'
+import {
+  CLI_PATH,
+  runSidecar,
+  settleExtraFdTeardown,
+  writeSettings,
+} from './helpers/sidecar.js'
 
 describe('Sidecar --ask-network interactive prompts', () => {
   let tmpDir: string
@@ -44,8 +49,7 @@ describe('Sidecar --ask-network interactive prompts', () => {
 
   afterEach(async () => {
     fs.rmSync(tmpDir, { recursive: true, force: true })
-    // Match control-fd.test.ts: allow Bun extra-fd socket teardown to settle.
-    await new Promise(r => setTimeout(r, 50))
+    await settleExtraFdTeardown()
   })
 
   it('fails closed at startup when --ask-network is missing --events-fd or --control-fd', () => {

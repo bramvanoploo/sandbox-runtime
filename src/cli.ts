@@ -653,19 +653,21 @@ async function main(): Promise<void> {
                   buffer = ''
                 }
               })
+              const closeControlStream = () => {
+                denyAllPendingAsks(ASK_CHANNEL_CLOSED)
+                controlStream?.destroy()
+              }
               controlStream.on('end', () => {
                 const line = buffer.replace(/\r$/, '')
                 if (!discarding && line.trim()) applyControlLine(line)
-                denyAllPendingAsks(ASK_CHANNEL_CLOSED)
-                controlStream?.destroy()
+                closeControlStream()
               })
               controlStream.on('error', err => {
                 logForDebugging(`Control fd error: ${err.message}`)
-                denyAllPendingAsks(ASK_CHANNEL_CLOSED)
-                controlStream?.destroy()
+                closeControlStream()
               })
               controlStream.on('close', () => {
-                denyAllPendingAsks(ASK_CHANNEL_CLOSED)
+                closeControlStream()
               })
               process.on('exit', () => controlStream?.destroy())
 
@@ -712,22 +714,24 @@ async function main(): Promise<void> {
             })
           }
 
-          let childExited = false
           let forceExitTimer: ReturnType<typeof setTimeout> | null = null
-
-          // Handle process exit
-          child.on('exit', async (code, signal) => {
-            childExited = true
+          // Set when the force timer owns teardown: the child's SIGKILL exit
+          // event must not run a second teardown or exit with a different code.
+          let escalating = false
+          const clearForceExitTimer = () => {
             if (forceExitTimer) {
               clearTimeout(forceExitTimer)
               forceExitTimer = null
             }
+          }
 
-            const exitCode = signal
-              ? signal === 'SIGINT' || signal === 'SIGTERM'
-                ? 0
-                : 1
-              : (code ?? 0)
+          // Handle process exit
+          child.on('exit', async (code, signal) => {
+            if (escalating) return
+            clearForceExitTimer()
+
+            const graceful = signal === 'SIGINT' || signal === 'SIGTERM'
+            const exitCode = signal ? (graceful ? 0 : 1) : (code ?? 0)
 
             const teardownGuard = setTimeout(() => {
               process.exit(exitCode)
@@ -752,18 +756,14 @@ async function main(): Promise<void> {
               clearTimeout(teardownGuard)
             }
 
-            if (signal && signal !== 'SIGINT' && signal !== 'SIGTERM') {
+            if (signal && !graceful) {
               console.error(`Process killed by signal: ${signal}`)
             }
             process.exit(exitCode)
           })
 
           child.on('error', async error => {
-            childExited = true
-            if (forceExitTimer) {
-              clearTimeout(forceExitTimer)
-              forceExitTimer = null
-            }
+            clearForceExitTimer()
             denyAllPendingAsks(ASK_CHANNEL_CLOSED)
             controlStream?.destroy()
             await closeEventsStream()
@@ -777,22 +777,31 @@ async function main(): Promise<void> {
 
           const handleShutdownSignal = (sig: 'SIGINT' | 'SIGTERM') => {
             denyAllPendingAsks(ASK_CHANNEL_CLOSED)
-            if (childExited) {
-              process.exit(0)
+            try {
+              child.kill(sig)
+            } catch {
+              // Ignore if already dead
             }
-            child.kill(sig)
             if (forceExitTimer === null) {
-              forceExitTimer = setTimeout(() => {
+              forceExitTimer = setTimeout(async () => {
+                escalating = true
                 try {
                   child.kill('SIGKILL')
                 } catch {
                   // Ignore if already dead
                 }
                 controlStream?.destroy()
-                if (eventsStream && !eventsStream.destroyed) {
-                  eventsStream.destroy()
+                // Last resort, but still emit a terminal exit event and
+                // best-effort flush it (closeEventsStream caps at 200ms) so
+                // the reader does not see bare EOF. reset() is already in
+                // flight via SandboxManager's own signal-time cleanup.
+                writeEvent({ type: 'exit', code: null, signal: 'SIGKILL' })
+                try {
+                  SandboxManager.cleanupAfterCommand()
+                  await closeEventsStream()
+                } finally {
+                  process.exit(0)
                 }
-                process.exit(0)
               }, 3000)
               forceExitTimer.unref()
             }

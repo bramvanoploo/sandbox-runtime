@@ -137,3 +137,14 @@ export function writeSettings(
   fs.writeFileSync(settingsPath, JSON.stringify({ network, filesystem }))
   return settingsPath
 }
+
+/**
+ * Let Bun's extra-fd socket teardown settle between sidecar spawns. Bun
+ * implements extra stdio 'pipe' entries via unix sockets and tears that
+ * socket down asynchronously after the child exits; on a fast runner the
+ * next spawn can race it (Bun's #createStdioObject throws `Failed to
+ * connect` — observed on linux/arm64).
+ */
+export async function settleExtraFdTeardown(): Promise<void> {
+  await new Promise(r => setTimeout(r, 50))
+}
