@@ -45,6 +45,7 @@ import type {
 import {
   wrapCommandWithSandboxLinux,
   initializeLinuxNetworkBridge,
+  enumerateLoopbackListeners,
   type LinuxNetworkBridgeContext,
   checkLinuxDependencies,
   type SandboxDependencyCheck,
@@ -506,6 +507,17 @@ export function createSandboxManager(): ISandboxManager {
     }
   }
 
+  /** The Global Port Gate: an allow-list when set, otherwise the deny-list. */
+  function isPortAllowed(
+    allowedPorts: number[] | undefined,
+    deniedPorts: number[] | undefined,
+    port: number,
+  ): boolean {
+    return allowedPorts
+      ? allowedPorts.includes(port)
+      : !(deniedPorts ?? []).includes(port)
+  }
+
   async function filterNetworkRequest(
     port: number,
     host: string,
@@ -530,11 +542,13 @@ export function createSandboxManager(): ISandboxManager {
 
     const canonicalHost = canonicalizeHost(host) ?? host
 
-    const allowedPorts = config.network.allowedPorts
-    const portDenied = allowedPorts
-      ? !allowedPorts.includes(port)
-      : (config.network.deniedPorts ?? []).includes(port)
-    if (portDenied) {
+    if (
+      !isPortAllowed(
+        config.network.allowedPorts,
+        config.network.deniedPorts,
+        port,
+      )
+    ) {
       logForDebugging(`Denied by port rule: ${host}:${port}`)
       recordNetworkViolation(canonicalHost, port, 'port', undefined, commandId)
       return { allowed: false, reason: 'port' }
@@ -1075,10 +1089,30 @@ export function createSandboxManager(): ISandboxManager {
 
           let linuxBridge: LinuxNetworkBridgeContext | undefined
           if (getPlatform() === 'linux') {
+            const allowedPorts = config.network.allowedPorts
+            const deniedPorts = config.network.deniedPorts ?? []
             linuxBridge = await initializeLinuxNetworkBridge(
               httpProxyPort,
               socksProxyPort,
               config.socatPath,
+              // Loopback parity: relay the host's loopback listeners into the
+              // netns on the same ports, skipping the proxy ports the sandbox
+              // already reaches through the bridges and any port the port
+              // rules deny. Domain rules stay out: loopback is open on macOS
+              // and NO_PROXY covers it for proxy-aware clients. Only relay
+              // when the proxy will run (allowedDomains defined): without it
+              // the sandbox gets no in-sandbox listeners and these socats
+              // would be orphans. A per-call customConfig carrying
+              // allowedDomains on a manager initialized without one gets no
+              // relays either — the two gates must agree at init time.
+              config.network.allowedDomains !== undefined
+                ? enumerateLoopbackListeners('/proc', [
+                    httpProxyPort,
+                    socksProxyPort,
+                  ]).filter(listener =>
+                    isPortAllowed(allowedPorts, deniedPorts, listener.port),
+                  )
+                : [],
             )
           }
 
@@ -1754,6 +1788,9 @@ export function createSandboxManager(): ISandboxManager {
           socksSocketPath: needsNetworkProxy
             ? getLinuxSocksSocketPath()
             : undefined,
+          loopbackSockets: needsNetworkProxy
+            ? managerContext?.linuxBridge?.loopbackRelays
+            : undefined,
           httpProxyPort: needsNetworkProxy
             ? managerContext?.httpProxyPort
             : undefined,
@@ -2171,11 +2208,15 @@ export function createSandboxManager(): ISandboxManager {
         socksSocketPath,
         httpBridgeProcess,
         socksBridgeProcess,
+        loopbackRelays,
       } = managerContext.linuxBridge
 
       await Promise.all([
         killBridgeProcess(httpBridgeProcess, 'HTTP'),
         killBridgeProcess(socksBridgeProcess, 'SOCKS'),
+        ...loopbackRelays.map(relay =>
+          killBridgeProcess(relay.process, `loopback relay ${relay.port}`),
+        ),
       ])
 
       if (bridgeDir) {

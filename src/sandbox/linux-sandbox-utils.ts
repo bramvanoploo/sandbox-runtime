@@ -32,6 +32,64 @@ export interface LinuxNetworkBridgeContext {
   socksBridgeProcess: ChildProcess
   httpProxyPort: number
   socksProxyPort: number
+  /** Host loopback listeners relayed into the sandbox netns (macOS loopback parity). */
+  loopbackRelays: LoopbackRelay[]
+}
+
+export interface LoopbackRelaySpec {
+  port: number
+  socketPath: string
+}
+
+export interface LoopbackRelay extends LoopbackRelaySpec {
+  process: ChildProcess
+}
+
+/** A host loopback TCP listener, deduped by port. `v6Only` when no IPv4
+ * listener shares the port, so the relay dials a target family that binds. */
+export interface LoopbackListener {
+  port: number
+  v6Only: boolean
+}
+
+const LOOPBACK_V4_ADDR = '0100007F'
+const LOOPBACK_V6_ADDRS = new Set([
+  // ::1, and the ::ffff:127.0.0.1 form AF_INET6 runtimes produce for "localhost".
+  '00000000000000000000000001000000',
+  '0000000000000000ffff00000100007f',
+])
+
+export function enumerateLoopbackListeners(
+  procRoot = '/proc',
+  excludePorts: ReadonlyArray<number> = [],
+): LoopbackListener[] {
+  const v4 = new Set<number>()
+  const v6 = new Set<number>()
+  for (const table of ['tcp', 'tcp6']) {
+    let text: string
+    try {
+      text = fs.readFileSync(join(procRoot, 'net', table), 'utf8')
+    } catch {
+      continue
+    }
+    for (const line of text.split('\n').slice(1)) {
+      const f = line.trim().split(/\s+/)
+      if (f.length < 10 || f[3] !== '0A') continue
+      const [addr, portHex] = f[1].split(':')
+      const loopback =
+        table === 'tcp'
+          ? addr === LOOPBACK_V4_ADDR
+          : LOOPBACK_V6_ADDRS.has(addr)
+      if (!loopback) continue
+      const port = parseInt(portHex, 16)
+      if (Number.isNaN(port) || excludePorts.includes(port)) continue
+      if (table === 'tcp') v4.add(port)
+      else v6.add(port)
+    }
+  }
+  return [...new Set([...v4, ...v6])]
+    .sort((a, b) => a - b)
+    .map(port => ({ port, v6Only: !v4.has(port) }))
 }
 
 export interface LinuxSandboxParams {
@@ -41,6 +99,8 @@ export interface LinuxSandboxParams {
   socksSocketPath?: string
   httpProxyPort?: number
   socksProxyPort?: number
+  /** Host loopback listeners relayed into the sandbox on the same port numbers. */
+  loopbackSockets?: ReadonlyArray<LoopbackRelaySpec>
   /** Per-session proxy auth token; embedded in proxy env URLs. */
   proxyAuthToken?: string
   /** Proxy username for local proxy auth (default: "srt"; may carry encoded commandId). */
@@ -621,6 +681,7 @@ export async function initializeLinuxNetworkBridge(
   httpProxyPort: number,
   socksProxyPort: number,
   socatPath?: string,
+  relays: readonly LoopbackListener[] = [],
 ): Promise<LinuxNetworkBridgeContext> {
   const socat = socatPath ?? 'socat'
   const socketId = randomBytes(8).toString('hex')
@@ -713,6 +774,42 @@ export async function initializeLinuxNetworkBridge(
     }
   }
 
+  // Loopback relays: hand the sandbox netns the host's loopback listeners on
+  // the same port numbers, so apps that dial localhost reach their backends.
+  const loopbackRelays: LoopbackRelay[] = []
+  for (const relay of relays) {
+    const socketPath = join(bridgeDir, `loop-${relay.port}-${socketId}.sock`)
+    const target = relay.v6Only
+      ? `TCP:[::1]:${relay.port}`
+      : `TCP:127.0.0.1:${relay.port}`
+    const args = [
+      `UNIX-LISTEN:${escapeSocatAddr(socketPath)},fork,reuseaddr,perm=0600`,
+      `${target},nodelay`,
+    ]
+    logForDebugging(
+      `Starting loopback relay ${relay.port}: ${socat} ${args.join(' ')}`,
+    )
+    const proc = spawn(socat, args, { stdio: 'ignore' })
+    proc.on('error', err => {
+      logForDebugging(`Loopback relay ${relay.port} error: ${err}`, {
+        level: 'error',
+      })
+    })
+    if (!proc.pid) {
+      cleanupFailedBridge(
+        [
+          httpBridgeProcess,
+          socksBridgeProcess,
+          ...loopbackRelays.map(r => r.process),
+        ],
+        [httpSocketPath, socksSockPath],
+        bridgeDir,
+      )
+      throw new Error(`Failed to start loopback relay for port ${relay.port}`)
+    }
+    loopbackRelays.push({ port: relay.port, socketPath, process: proc })
+  }
+
   // Wait for both sockets to be ready
   const maxAttempts = 5
   for (let i = 0; i < maxAttempts; i++) {
@@ -735,7 +832,11 @@ export async function initializeLinuxNetworkBridge(
 
     try {
       // fs already imported
-      if (fs.existsSync(httpSocketPath) && fs.existsSync(socksSockPath)) {
+      if (
+        fs.existsSync(httpSocketPath) &&
+        fs.existsSync(socksSockPath) &&
+        loopbackRelays.every(relay => fs.existsSync(relay.socketPath))
+      ) {
         logForDebugging(`Linux bridges ready after ${i + 1} attempts`)
         break
       }
@@ -767,6 +868,7 @@ export async function initializeLinuxNetworkBridge(
     socksBridgeProcess,
     httpProxyPort,
     socksProxyPort,
+    loopbackRelays,
   }
 }
 
@@ -821,6 +923,7 @@ function buildSandboxCommand(
   applySeccompPrefix: string | undefined,
   shell?: string,
   socatPath?: string,
+  loopbackSockets: ReadonlyArray<LoopbackRelaySpec> = [],
 ): string {
   const shellPath = shell || 'bash'
   const quotedShell = quote([shellPath])
@@ -836,10 +939,20 @@ function buildSandboxCommand(
   const socatCommands = [
     `${socat} TCP-LISTEN:3128,fork,reuseaddr,nodelay ${httpConnectArg} >/dev/null 2>&1 & _srt_p1=$!`,
     `${socat} TCP-LISTEN:1080,fork,reuseaddr,nodelay ${socksConnectArg} >/dev/null 2>&1 & _srt_p2=$!`,
-    // Capture PIDs instead of non-portable job specs (%1/%2 fails in POSIX sh/dash).
-    // Save and re-exit with the command's status so zsh EXIT traps preserve exit codes.
-    "trap 'rc=$?; kill $_srt_p1 $_srt_p2 2>/dev/null; exit $rc' EXIT",
   ]
+  // Loopback relays take the next pid slots so the EXIT trap kills them too.
+  const relayPids = loopbackSockets.map((relay, index) => {
+    const pidVar = `_srt_p${index + 3}`
+    socatCommands.push(
+      `${socat} TCP-LISTEN:${relay.port},fork,reuseaddr,nodelay ${quote([`UNIX-CONNECT:${escapeSocatAddr(relay.socketPath)}`])} >/dev/null 2>&1 & ${pidVar}=$!`,
+    )
+    return `$${pidVar}`
+  })
+  // Capture PIDs instead of non-portable job specs (%1/%2 fails in POSIX sh/dash).
+  // Save and re-exit with the command's status so zsh EXIT traps preserve exit codes.
+  socatCommands.push(
+    `trap 'rc=$?; kill ${['$_srt_p1', '$_srt_p2', ...relayPids].join(' ')} 2>/dev/null; exit $rc' EXIT`,
+  )
 
   // apply-seccomp runs after socat so socat can still create Unix sockets.
   // Returned directly as the script for the outer `shell -c` (no extra shell).
@@ -1875,6 +1988,7 @@ export async function wrapCommandWithSandboxLinux(
     needsNetworkRestriction,
     httpSocketPath,
     socksSocketPath,
+    loopbackSockets,
     httpProxyPort,
     socksProxyPort,
     proxyAuthToken,
@@ -2130,6 +2244,11 @@ export async function wrapCommandWithSandboxLinux(
       if (socksSocketPath !== httpSocketPath) {
         bwrapArgs.push('--bind', socksSocketPath, socksSocketPath)
       }
+      // Relay sockets need the same per-file bind: denyRead on /tmp hides the
+      // bridge dir, and the in-sandbox listeners dial those paths.
+      for (const relay of loopbackSockets ?? []) {
+        bwrapArgs.push('--bind', relay.socketPath, relay.socketPath)
+      }
     }
 
     // Always bind /dev, followed by any explicitly allowed --dev-bind devices
@@ -2214,6 +2333,7 @@ export async function wrapCommandWithSandboxLinux(
         applySeccompPrefix,
         shell,
         socatPath,
+        loopbackSockets ?? [],
       )
       bwrapArgs.push(sandboxCommand)
     } else if (applySeccompPrefix) {
