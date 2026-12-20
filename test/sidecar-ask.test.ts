@@ -150,7 +150,16 @@ describe('Sidecar --ask-network interactive prompts', () => {
         expect(allowed.source).toBe('ask-callback')
         expect(allowed.rule).toBeUndefined()
       }
-      expect(res.events.some(e => e.type === 'violation')).toBe(false)
+      // On macOS the strict seatbelt profile denies curl's system-proxy
+      // configd mach-lookup (unrelated to the tested request; the product
+      // offers enableWeakerNetworkIsolation for exactly this noise). Only
+      // real request violations matter here.
+      const requestViolations = res.events.filter(
+        e =>
+          e.type === 'violation' &&
+          !e.line?.includes('com.apple.SystemConfiguration.configd'),
+      )
+      expect(requestViolations).toHaveLength(0)
     },
   )
 
