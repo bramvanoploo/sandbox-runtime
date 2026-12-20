@@ -189,6 +189,9 @@ function safeRedactProxyString(raw: string): string {
 }
 
 function getCliVersion(): string {
+  if (process.env.SRT_EMBEDDED_VERSION) {
+    return process.env.SRT_EMBEDDED_VERSION
+  }
   try {
     const require = createRequire(import.meta.url)
     const pkg = require('../package.json') as { version?: string }
