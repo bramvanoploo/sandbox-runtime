@@ -512,8 +512,12 @@ describe('Linux bwrap hardening regressions', () => {
   )
 
   test.if(isLinux)(
-    'enableWeakerNestedSandbox does not add CAP_SETFCAP or rw /proc when seccomp is disabled',
+    'enableWeakerNestedSandbox keeps seccomp in allow-unix mode (cap + rw /proc passthrough)',
     async () => {
+      // Weaker nested mode no longer disables seccomp: it runs the
+      // SRT_ALLOW_UNIX=1 variant. apply-seccomp's nested-userns map writes
+      // need rw /proc and CAP_SETFCAP at unshare time on gated kernels.
+      // The argv0 route forces the prefix without a binary-existence check.
       const wrapped = await wrapCommandWithSandboxLinux({
         command: 'echo ok',
         needsNetworkRestriction: false,
@@ -521,9 +525,10 @@ describe('Linux bwrap hardening regressions', () => {
         enableWeakerNestedSandbox: true,
         readConfig: { denyOnly: [] },
         writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
+        seccompConfig: { argv0: 'apply-seccomp', applyPath: '/usr/bin/true' },
       })
-      expect(wrapped).not.toContain('CAP_SETFCAP')
-      expect(wrapped).not.toContain('--bind /proc /proc')
+      expect(wrapped).toContain('SRT_ALLOW_UNIX')
+      expect(wrapped).toContain('--cap-add CAP_SETFCAP --bind /proc /proc')
     },
   )
 })

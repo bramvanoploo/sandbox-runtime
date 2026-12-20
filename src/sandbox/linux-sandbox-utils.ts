@@ -1565,10 +1565,11 @@ function collectWriteAndDenyWriteArgs(
           }
         }
       }
-      if (symlinkInRaw) {
-        // Protect the symlink parent even when the resolved target is inside
-        // allowedWritePaths, otherwise the sandbox can unlink and recreate the
-        // symlink as a real directory/file.
+      if (!ancestorIsWithinAllowedPath && symlinkInRaw) {
+        // Symlink target outside allowedWritePaths: protect the parent against
+        // unlink-and-recreate. Inside the allow area the resolved target is
+        // masked above and the parent stays writable (protecting it would
+        // abort bwrap or read-only the whole area).
         protectSymlinkParent(symlinkInRaw, rawPath)
       }
       if (!ancestorIsWithinAllowedPath && !symlinkInRaw) {
@@ -1590,9 +1591,9 @@ function collectWriteAndDenyWriteArgs(
         denyWriteRawDests.set(normalizedPath, rawPath)
       }
     }
-    if (symlinkInRaw) {
-      // Existing symlink inside allowedWritePaths: prevent unlink-and-recreate
-      // bypass at rawPath regardless of whether target is inside allowWrite.
+    if (!isWithinAllowedPath && symlinkInRaw) {
+      // Symlink resolving outside allowedWritePaths: prevent unlink-and-recreate
+      // bypass at rawPath.
       protectSymlinkParent(symlinkInRaw, rawPath)
     }
     if (!isWithinAllowedPath && !symlinkInRaw) {

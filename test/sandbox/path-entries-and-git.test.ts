@@ -29,7 +29,7 @@ import {
 import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
 import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import { resolveCapabilities } from '../../src/sandbox/resolve-capabilities.js'
-import { isLinux } from '../helpers/platform.js'
+import { isLinux, isMacOS } from '../helpers/platform.js'
 
 // Seatbelt rules carry canonical (realpath) paths; /tmp is a symlink on macOS.
 const TMP_REAL = fs.realpathSync('/tmp')
@@ -481,32 +481,35 @@ describe('Built-in .git protections & git.safeDirectories', () => {
     expect(denied).toContain(join(realGitDirCanon, 'config.worktree'))
   })
 
-  test('macOS Seatbelt protects symlinked .git, config.worktree, and nested .git under /tmp', () => {
-    const root = makeScratch('srt-mac-symlink-git-')
-    const realGitDir = join(root, 'real-gitdir')
-    const repoDir = join(root, 'repo')
-    mkdirSync(join(realGitDir, 'hooks'), { recursive: true })
-    mkdirSync(repoDir, { recursive: true })
-    fs.symlinkSync(realGitDir, join(repoDir, '.git'))
+  test.if(isMacOS)(
+    'macOS Seatbelt protects symlinked .git, config.worktree, and nested .git under /tmp',
+    () => {
+      const root = makeScratch('srt-mac-symlink-git-')
+      const realGitDir = join(root, 'real-gitdir')
+      const repoDir = join(root, 'repo')
+      mkdirSync(join(realGitDir, 'hooks'), { recursive: true })
+      mkdirSync(repoDir, { recursive: true })
+      fs.symlinkSync(realGitDir, join(repoDir, '.git'))
 
-    const cmd = wrapCommandWithSandboxMacOS({
-      command: 'true',
-      needsNetworkRestriction: false,
-      allowGitConfig: false,
-      readConfig: undefined,
-      writeConfig: {
-        allowOnly: [repoDir, '/tmp'],
-        denyWithinAllow: [],
-      },
-    })
-    expect(cmd).toMatch(
-      /\[cC\]\[oO\]\[nN\]\[fF\]\[iI\]\[gG\]\\\\?\.\[wW\]\[oO\]\[rR\]\[kK\]\[tT\]\[rR\]\[eE\]\[eE\]/,
-    )
-    expect(cmd).toContain(
-      fs.realpathSync(realGitDir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
-    )
-    expect(cmd).toContain('/private/tmp')
-  })
+      const cmd = wrapCommandWithSandboxMacOS({
+        command: 'true',
+        needsNetworkRestriction: false,
+        allowGitConfig: false,
+        readConfig: undefined,
+        writeConfig: {
+          allowOnly: [repoDir, '/tmp'],
+          denyWithinAllow: [],
+        },
+      })
+      expect(cmd).toMatch(
+        /\[cC\]\[oO\]\[nN\]\[fF\]\[iI\]\[gG\]\\\\?\.\[wW\]\[oO\]\[rR\]\[kK\]\[tT\]\[rR\]\[eE\]\[eE\]/,
+      )
+      expect(cmd).toContain(
+        fs.realpathSync(realGitDir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+      )
+      expect(cmd).toContain('/private/tmp')
+    },
+  )
 
   test('buildPosixGitSafeDirEnv appends past valid contiguous GIT_CONFIG entries without gaps or reviving disabled keys', () => {
     const env = buildPosixGitSafeDirEnv(['/repo/a', '*'], {
