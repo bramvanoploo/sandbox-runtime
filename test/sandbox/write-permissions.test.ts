@@ -1036,19 +1036,21 @@ describe.if(isLinux)('Linux bwrap hardening regression tests', () => {
     expect(wrapped).toContain('--cap-add CAP_SETFCAP')
   })
 
-  it('does not add --cap-add in secure mode when apply-seccomp is skipped', async () => {
-    // Without the prefix the command runs directly under bwrap and would
-    // keep the cap for its whole lifetime — the secure path must not grant
-    // it. allowAllUnixSockets skips apply-seccomp deterministically on any
-    // host, unlike a missing binary which depends on the build.
+  it('applies the vsock-only seccomp filter in allow-all mode with CAP_SETFCAP passthrough', async () => {
+    // New contract: allowAllUnixSockets no longer skips apply-seccomp — it
+    // selects the SRT_ALLOW_UNIX=1 variant, so the cap passthrough applies.
+    // The argv0 route forces the prefix without a binary-existence check,
+    // making this deterministic on hosts without a built apply-seccomp.
     const wrapped = await wrapCommandWithSandboxLinux({
       command: 'true',
       needsNetworkRestriction: false,
       allowAllUnixSockets: true,
       readConfig: { denyOnly: [] },
       writeConfig: { allowOnly: [], denyWithinAllow: [] },
+      seccompConfig: { argv0: 'apply-seccomp', applyPath: '/usr/bin/true' },
     })
-    expect(wrapped).not.toContain('--cap-add')
+    expect(wrapped).toContain('SRT_ALLOW_UNIX')
+    expect(wrapped).toContain('--cap-add CAP_SETFCAP')
   })
 
   it('places proxy socket --bind after fsArgs when denyRead masks /tmp and cleans empty ro dir', async () => {

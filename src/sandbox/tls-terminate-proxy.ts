@@ -126,10 +126,19 @@ export function extractClientHelloSni(buf: Buffer): string | undefined {
 
 const DEFAULT_PEEK_TIMEOUT_MS = 10_000
 const DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS = 30_000
+const MAX_CLIENT_HELLO_PEEK_BYTES = 16 * 1024
 export const MAX_SIGV4_RESIGN_BODY_BYTES = 10 * 1024 * 1024 // 10 MiB
 
 /** Upstream TLS sockets that have completed their initial handshake (for keep-alive reuse). */
 const connectedUpstreamSockets = new WeakSet<Socket>()
+
+function isPeekComplete(buf: Buffer): boolean {
+  if (buf.length < 3) return false
+  if (!looksLikeClientHello(buf)) return true
+  if (buf.length < 5) return false
+  const recordLen = buf.readUInt16BE(3)
+  return buf.length >= Math.min(5 + recordLen, MAX_CLIENT_HELLO_PEEK_BYTES)
+}
 
 export function peekForClientHello(
   socket: Duplex,
@@ -141,7 +150,7 @@ export function peekForClientHello(
   ended: boolean
   timedOut: boolean
 }> {
-  if (head.length >= 3) {
+  if (isPeekComplete(head)) {
     return Promise.resolve({
       isTLS: looksLikeClientHello(head),
       head,
@@ -168,7 +177,7 @@ export function peekForClientHello(
     const onData = (chunk: Buffer) => {
       socket.pause()
       buf = buf.length ? Buffer.concat([buf, chunk]) : chunk
-      if (buf.length >= 3) return done(false, false)
+      if (isPeekComplete(buf)) return done(false, false)
       socket.resume()
     }
     socket.on('data', onData)
@@ -498,12 +507,10 @@ async function forwardUpstream(
   // masked access-key-id sentinel, and `mutateHeaders` rewrites it to the real
   // key, after which detection can no longer find the pair. `apply` still runs
   // below, after mutation, so the signature covers the real header values.
-  const sigv4Plan = planSigv4?.(
-    req.method ?? 'GET',
-    path,
-    fwdHeaders,
-    target.hostname,
-  )
+  const sigv4Plan = planSigv4?.(req.method ?? 'GET', path, fwdHeaders, {
+    host: target.hostname,
+    port: target.port,
+  })
   if (sigv4Plan?.action === 'deny') {
     respondDenied(res, sigv4Plan.reason, 'sigv4-denied', 403)
     if (body !== req) body.destroy()
@@ -513,7 +520,7 @@ async function forwardUpstream(
 
   const isSigv4Passthrough = sigv4Plan?.action === 'passthrough'
   if (!isSigv4Passthrough) {
-    mutateHeaders?.(fwdHeaders, target.hostname)
+    mutateHeaders?.(fwdHeaders, { host: target.hostname, port: target.port })
   }
 
   const bodyTransform = isSigv4Passthrough
@@ -522,7 +529,7 @@ async function forwardUpstream(
         getBodySubstitutions,
         req,
         fwdHeaders,
-        target.hostname,
+        { host: target.hostname, port: target.port },
         {
           preserveContentLength:
             sigv4Plan?.action === 'resign' &&
@@ -626,6 +633,9 @@ async function forwardUpstream(
         const cleanup = () => {
           clearTimeout(timer)
           reqAc.signal.removeEventListener('abort', onAbort)
+          // Keep a noop error listener so neither ts.destroy() nor the await
+          // gap before TunnelAgent attaches its handler can emit uncaught 'error'.
+          ts.on('error', () => {})
           ts.removeListener('error', onErr)
           ts.removeListener('close', onClose)
           ts.removeListener('secureConnect', onSecure)
@@ -635,6 +645,7 @@ async function forwardUpstream(
           settled = true
           cleanup()
           ts.destroy()
+          tunnelSocket.on('error', () => {})
           tunnelSocket.destroy()
           reject(err)
         }

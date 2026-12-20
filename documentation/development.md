@@ -31,6 +31,7 @@ Requires `gcc` and `libseccomp-dev` (or `libseccomp-devel` / `libseccomp` depend
 src/
 ├── index.ts                          # Library exports
 ├── cli.ts                            # CLI entrypoint (srt)
+├── sidecar-io.ts                     # Sidecar fd parsing, control stream & ask-channel helpers
 ├── utils/                            # Config loader, debug, platform, shell-quote, which
 └── sandbox/
     ├── sandbox-manager.ts            # Main sandbox manager & session factory
@@ -48,6 +49,7 @@ src/
     ├── socks-proxy.ts                # SOCKS5 filtering proxy
     ├── mux-proxy.ts                  # Port-multiplexed HTTP/SOCKS5 front-end
     ├── parent-proxy.ts               # Upstream/parent HTTP proxy chaining
+    ├── http-forward.ts               # Shared HTTP request/response forwarding helpers
     ├── proxy-auth.ts                 # Per-session proxy tokens & commandId usernames
     ├── tls-terminate-proxy.ts        # In-process TLS termination, SigV4 & body substitution
     ├── request-filter.ts             # Per-request inspection, Host/target hardening, header edits & denial rendering

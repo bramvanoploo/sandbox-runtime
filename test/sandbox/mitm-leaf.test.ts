@@ -32,6 +32,16 @@ describe('mitm-leaf: mintLeafCert', () => {
     expect(x.issuer).toContain('CN=srt-test-ca DO NOT TRUST')
   })
 
+  test('truncates CN to 64 chars while keeping full hostname in SAN for long hostnames', () => {
+    const longHost = `${'a'.repeat(40)}.${'b'.repeat(25)}.example.com`
+    expect(longHost.length).toBeGreaterThan(64)
+    const leaf = mintLeafCert(ca, longHost)
+    const x = new X509Certificate(firstPemBlock(leaf.certPem))
+    const cnMatch = x.subject.match(/CN=([^\n,]+)/)
+    expect(cnMatch?.[1]?.length).toBe(64)
+    expect(x.subjectAltName).toContain(`DNS:${longHost}`)
+  })
+
   test('carries SKI and an AKI matching the CA SKI', async () => {
     // Python ≥3.13 enables ssl.VERIFY_X509_STRICT by default, which rejects
     // non-self-signed certs that lack authorityKeyIdentifier (RFC 5280

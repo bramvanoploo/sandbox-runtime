@@ -21,14 +21,11 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             os: linux
-          # macOS jobs disabled: hosted runners frequently fail acquisition
-          # (queue timeout cancels the job, which taints the run conclusion
-          # and blocks the release gate). Re-add once runner capacity is
-          # stable:
-          # - arch: x86-64
-          #   runner: macos-15-intel
-          #   os: macos
-          #   label: macos-15
+          # Switch runner to self-hosted if hosted macOS queue timeouts recur.
+          - arch: x86-64
+            runner: macos-15-intel
+            os: macos
+            label: macos-15
           # - arch: arm64
           #   runner: macos-26
           #   os: macos

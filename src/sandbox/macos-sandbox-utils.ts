@@ -15,6 +15,8 @@ import {
   containsGlobChars,
   globToRegex,
   globBaseDir,
+  isAtOrUnder,
+  isStrictlyUnder,
 } from './sandbox-utils.js'
 import type {
   SandboxViolationCallback,
@@ -138,14 +140,6 @@ function getIntermediateGlobPrefixes(normalizedGlob: string): string[] {
     }
   }
   return out
-}
-
-function isAtOrUnder(p: string, prefix: string): boolean {
-  return p === prefix || p.startsWith(prefix === '/' ? '/' : prefix + '/')
-}
-
-function isStrictlyUnder(p: string, prefix: string): boolean {
-  return p !== prefix && p.startsWith(prefix === '/' ? '/' : prefix + '/')
 }
 
 /**
@@ -321,9 +315,10 @@ function generateGitMandatoryDenyRules(
       }
       if (!allowGitConfig) {
         const cfgRe = `^${gitPrefix}/${MAC_CONFIG_CI}(/.*)?$`
+        const wtFileRe = `^${gitPrefix}/${MAC_WT_CONFIG_CI}(/.*)?$`
         const modCfgRe = `^${gitPrefix}/${MAC_MODULES_CI}/(.*/)?${MAC_CONFIG_CI}(/.*)?$`
         const wtCfgRe = `^${gitPrefix}/${MAC_WORKTREES_CI}/(.*/)?(${MAC_CONFIG_CI}|${MAC_WT_CONFIG_CI})(/.*)?$`
-        for (const re of [cfgRe, modCfgRe, wtCfgRe]) {
+        for (const re of [cfgRe, wtFileRe, modCfgRe, wtCfgRe]) {
           pushWriteDenyRegex(re)
           pushMoveBlockRegex(re)
         }
@@ -349,32 +344,46 @@ function generateGitMandatoryDenyRules(
           // No commondir
         }
       }
+    } else if (st?.isSymbolicLink()) {
+      // Symlinked `.git`: block replacing/unlinking the symlink itself and
+      // protect the resolved gitdir (or gitdir pointer target + commondir).
+      pushWriteDenyRegex(`^${escRoot}/${MAC_GIT_CI}$`)
+      pushMoveBlockRegex(`^${escRoot}/${MAC_GIT_CI}$`)
+      protectAncestors(dotGit)
+      try {
+        const realTarget = fs.realpathSync(dotGit)
+        const targetSt = fs.statSync(realTarget)
+        if (targetSt.isDirectory()) {
+          protectGitDir(realTarget)
+        } else if (targetSt.isFile()) {
+          const gitDir = readMacGitPointer(realTarget)
+          if (gitDir) {
+            protectGitDir(gitDir)
+            try {
+              const commonRaw = fs
+                .readFileSync(path.join(gitDir, 'commondir'), 'utf8')
+                .trim()
+              if (commonRaw) {
+                protectGitDir(path.resolve(gitDir, commonRaw))
+              }
+            } catch {
+              // No commondir
+            }
+          }
+        }
+      } catch {
+        // Broken symlink: symlink itself is already protected above.
+      }
     }
 
     if (includeNested) {
-      const nestedPrefix = `${escRoot}/.+/${MAC_GIT_CI}`
-      const nestedHooksRe = `^${nestedPrefix}/${MAC_HOOKS_CI}(/.*)?$`
-      const nestedModHooksRe = `^${nestedPrefix}/${MAC_MODULES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
-      const nestedWtHooksRe = `^${nestedPrefix}/${MAC_WORKTREES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
-      for (const re of [nestedHooksRe, nestedModHooksRe, nestedWtHooksRe]) {
-        pushWriteDenyRegex(re)
-        pushMoveBlockRegex(re)
-      }
-      if (!allowGitConfig) {
-        const nestedCfgRe = `^${nestedPrefix}/${MAC_CONFIG_CI}(/.*)?$`
-        const nestedModCfgRe = `^${nestedPrefix}/${MAC_MODULES_CI}/(.*/)?${MAC_CONFIG_CI}(/.*)?$`
-        const nestedWtCfgRe = `^${nestedPrefix}/${MAC_WORKTREES_CI}/(.*/)?(${MAC_CONFIG_CI}|${MAC_WT_CONFIG_CI})(/.*)?$`
-        for (const re of [nestedCfgRe, nestedModCfgRe, nestedWtCfgRe]) {
-          pushWriteDenyRegex(re)
-          pushMoveBlockRegex(re)
-        }
-      }
-      // Block renaming/deleting nested `.git` directories or worktree files
-      // (stops `mv sub/.git sub/.git_evil` bypass) without blocking `git init`
-      // from creating a brand-new `sub/.git`.
-      pushUnlinkBlockRegex(`^${nestedPrefix}$`)
-      // Also scan shallow nested repos for existing `.git` pointer files so
-      // `file-write-data` overwrites on nested worktrees/submodules are blocked.
+      // Nested `.git` hooks/config regexes (shared with the temp-root rules);
+      // includes the unlink block that stops `mv sub/.git sub/.git_evil`
+      // bypasses without blocking `git init` from creating `sub/.git`.
+      pushNestedRegexRules(rootDir)
+      // Also scan shallow nested repos for existing `.git` pointer files,
+      // symlinks, or directories so pointer overwrites and parent-dir move-to-/tmp
+      // bypasses are blocked.
       const scanStack: Array<{ dir: string; depth: number }> = [
         { dir: normRoot, depth: 0 },
       ]
@@ -386,8 +395,11 @@ function generateGitMandatoryDenyRules(
         if (cur.depth > 0) {
           const nestedDotGit = path.join(cur.dir, '.git')
           try {
-            if (fs.lstatSync(nestedDotGit).isFile()) {
+            const nestedSt = fs.lstatSync(nestedDotGit)
+            if (nestedSt.isFile() || nestedSt.isSymbolicLink()) {
               protectRepoRoot(cur.dir, false)
+            } else if (nestedSt.isDirectory()) {
+              protectAncestors(nestedDotGit)
             }
           } catch {
             // No .git here
@@ -419,8 +431,40 @@ function generateGitMandatoryDenyRules(
     }
   }
 
+  const pushNestedRegexRules = (rootDir: string) => {
+    const normRoot = normalizePathForSandbox(rootDir, {
+      literal: true,
+    }).replace(/\/+$/, '')
+    const escRoot = escapeRegexLiteral(normRoot)
+    const nestedPrefix = `${escRoot}/.+/${MAC_GIT_CI}`
+    const nestedHooksRe = `^${nestedPrefix}/${MAC_HOOKS_CI}(/.*)?$`
+    const nestedModHooksRe = `^${nestedPrefix}/${MAC_MODULES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
+    const nestedWtHooksRe = `^${nestedPrefix}/${MAC_WORKTREES_CI}/(.*/)?${MAC_HOOKS_CI}(/.*)?$`
+    for (const re of [nestedHooksRe, nestedModHooksRe, nestedWtHooksRe]) {
+      pushWriteDenyRegex(re)
+      pushMoveBlockRegex(re)
+    }
+    if (!allowGitConfig) {
+      const nestedCfgRe = `^${nestedPrefix}/${MAC_CONFIG_CI}(/.*)?$`
+      const nestedWtFileRe = `^${nestedPrefix}/${MAC_WT_CONFIG_CI}(/.*)?$`
+      const nestedModCfgRe = `^${nestedPrefix}/${MAC_MODULES_CI}/(.*/)?${MAC_CONFIG_CI}(/.*)?$`
+      const nestedWtCfgRe = `^${nestedPrefix}/${MAC_WORKTREES_CI}/(.*/)?(${MAC_CONFIG_CI}|${MAC_WT_CONFIG_CI})(/.*)?$`
+      for (const re of [
+        nestedCfgRe,
+        nestedWtFileRe,
+        nestedModCfgRe,
+        nestedWtCfgRe,
+      ]) {
+        pushWriteDenyRegex(re)
+        pushMoveBlockRegex(re)
+      }
+    }
+    pushUnlinkBlockRegex(`^${nestedPrefix}$`)
+  }
+
   const normCwd = normalizePathForSandbox(cwd, { literal: true })
   const roots = new Set<string>([normCwd])
+  const tmpRoots = new Set<string>()
   for (const r of allowRoots) {
     if (!r || r === '/' || r.startsWith('/dev/')) continue
     if (
@@ -429,9 +473,16 @@ function generateGitMandatoryDenyRules(
       r === '/var/tmp' ||
       r === '/private/var/tmp'
     ) {
+      // Skip scanning temp roots for perf, but still emit regex-only nested
+      // `.git` rules so moving a nested repo into `/tmp` cannot bypass hooks/config.
+      tmpRoots.add(normalizePathForSandbox(r, { literal: true }))
       continue
     }
     roots.add(r)
+  }
+
+  for (const tr of tmpRoots) {
+    pushNestedRegexRules(tr)
   }
 
   // Protect each root (and nested repos inside it), plus walk upward to catch
@@ -452,27 +503,6 @@ function generateGitMandatoryDenyRules(
   }
 
   return rules
-}
-
-/**
- * Built-in macOS Seatbelt mandatory write-deny patterns for `.git/hooks` and
- * (unless `allowGitConfig` is true) `.git/config` in `cwd` and nested repos.
- */
-export function macGetGitMandatoryDenyPaths(
-  allowGitConfig = false,
-  cwd = process.cwd(),
-): string[] {
-  const paths = [
-    path.resolve(cwd, '.git/hooks'),
-    path.resolve(cwd, '**/.git/hooks'),
-  ]
-  if (!allowGitConfig) {
-    paths.push(
-      path.resolve(cwd, '.git/config'),
-      path.resolve(cwd, '**/.git/config'),
-    )
-  }
-  return paths
 }
 
 function generateMoveBlockingRules(

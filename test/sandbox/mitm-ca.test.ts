@@ -5,7 +5,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -46,7 +45,7 @@ describe('mitm-ca: createMitmCA', () => {
     // accepts PKCS1 "RSA PRIVATE KEY" / "EC PRIVATE KEY".
     expect(ca.keyPem).toMatch(/-----BEGIN (RSA |EC )?PRIVATE KEY-----/)
     expect(ca.cert.subject.getField('CN').value).toContain('srt-test-ca')
-    expect(ca.key.n).toBeDefined() // RSA modulus present
+    expect(ca.keyPem).toContain('PRIVATE KEY')
   })
 
   test('is a pure factory: each call returns a new instance', () => {
@@ -125,12 +124,12 @@ describe('mitm-ca: ephemeral generation', () => {
       expect(ca.ephemeral).toBe(true)
       expect(ca.certPath).toContain('srt-ca-')
       expect(readFileSync(ca.certPath, 'utf8')).toBe(ca.certPem)
-      expect(readFileSync(ca.keyPath, 'utf8')).toBe(ca.keyPem)
+      expect(ca.keyPath).toBeUndefined()
       expect(ca.certPem).toContain('-----BEGIN CERTIFICATE-----')
       expect(ca.cert.subject.getField('CN').value).toBe(
         'sandbox-runtime ephemeral CA',
       )
-      expect(ca.key.n).toBeDefined()
+      expect(ca.keyPem).toContain('PRIVATE KEY')
       // Can mint a leaf against it.
       const leaf = mintLeafCert(ca, 'example.com')
       expect(leaf.certPem).toContain('-----BEGIN CERTIFICATE-----')
@@ -199,7 +198,7 @@ describe('mitm-ca: ephemeral generation', () => {
       ref.setSubject(ca.cert.subject.attributes)
       ref.setIssuer(ca.cert.issuer.attributes)
       ref.setExtensions(ca.cert.extensions)
-      ref.sign(ca.key, md.sha256.create())
+      ref.sign(pki.privateKeyFromPem(ca.keyPem), md.sha256.create())
 
       expect(Buffer.from(ca.cert.signature, 'binary')).toEqual(
         Buffer.from(ref.signature, 'binary'),
@@ -311,13 +310,12 @@ describe('mitm-ca: extraCaCertPaths', () => {
     }
   })
 
-  test('stores ephemeral ca.key in a separate 0o700 directory from trustBundlePath', async () => {
+  test('keeps ephemeral CA private key in memory only (no keyPath on disk)', async () => {
     const ca = createMitmCA({})
     try {
-      const keyDir = dirname(ca.keyPath)
-      const bundleDir = dirname(ca.trustBundlePath)
-      expect(keyDir).not.toBe(bundleDir)
-      expect(statSync(keyDir).mode & 0o777).toBe(0o700)
+      expect(ca.keyPath).toBeUndefined()
+      expect(ca.keyPem).toContain('PRIVATE KEY')
+      expect(existsSync(ca.trustBundlePath)).toBe(true)
     } finally {
       disposeMitmCASync(ca)
     }

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { isLinux, isMacOS } from './helpers/platform.js'
+import { isLinux } from './helpers/platform.js'
 import {
   runSidecar,
   settleExtraFdTeardown,
@@ -21,7 +21,9 @@ describe('Sidecar shutdown escalation', () => {
     await settleExtraFdTeardown()
   })
 
-  it.if(isLinux || isMacOS)(
+  // Linux-only: SIGSTOP makes the child queue the SIGTERM on Linux, but
+  // macOS kills stopped processes outright, so escalation never triggers.
+  it.if(isLinux)(
     'SIGTERM escalates to SIGKILL when the child cannot take it, exiting 0 promptly',
     async () => {
       const settingsPath = writeSettings(tmpDir, {

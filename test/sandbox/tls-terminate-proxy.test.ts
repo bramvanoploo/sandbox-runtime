@@ -18,6 +18,11 @@ import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
 import { createMitmCA, disposeMitmCASync } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
 import { resolveParentProxy } from '../../src/sandbox/parent-proxy.js'
+import {
+  extractClientHelloSni,
+  peekForClientHello,
+} from '../../src/sandbox/tls-terminate-proxy.js'
+import { PassThrough } from 'node:stream'
 
 // Committed test-only CA — see test/fixtures/tls-terminate/README.md.
 const FIXTURE_DIR = join(import.meta.dir, '..', 'fixtures', 'tls-terminate')
@@ -855,7 +860,7 @@ function mintClientCert(
     { name: 'extKeyUsage', clientAuth: true },
     { name: 'subjectKeyIdentifier' },
   ])
-  cert.sign(ca.key, md.sha256.create())
+  cert.sign(pki.privateKeyFromPem(ca.keyPem), md.sha256.create())
   return {
     certPem: pki.certificateToPem(cert),
     keyPem: pki.privateKeyToPem(keys.privateKey),
@@ -1001,5 +1006,54 @@ describe('tls-terminate-proxy: SNI pinning regression', () => {
       await new Promise<void>(r => proxy.close(() => r()))
       await new Promise<void>(r => upstream.close(() => r()))
     }
+  })
+
+  test('peekForClientHello buffers fragmented ClientHello so extractClientHelloSni recovers SNI', async () => {
+    const sniHost = 'api.example.com'
+    const hostBuf = Buffer.from(sniHost, 'ascii')
+    const sniExtData = Buffer.alloc(2 + 1 + 2 + hostBuf.length)
+    sniExtData.writeUInt16BE(1 + 2 + hostBuf.length, 0)
+    sniExtData[2] = 0x00 // host_name
+    sniExtData.writeUInt16BE(hostBuf.length, 3)
+    hostBuf.copy(sniExtData, 5)
+
+    const extHeader = Buffer.alloc(4)
+    extHeader.writeUInt16BE(0x0000, 0) // server_name
+    extHeader.writeUInt16BE(sniExtData.length, 2)
+    const exts = Buffer.concat([extHeader, sniExtData])
+
+    const body = Buffer.concat([
+      Buffer.from([0x03, 0x03]), // client_version TLS 1.2
+      Buffer.alloc(32, 0xab), // random
+      Buffer.from([0x00]), // session_id_len = 0
+      Buffer.from([0x00, 0x02, 0x13, 0x01]), // cipher_suites
+      Buffer.from([0x01, 0x00]), // compression_methods
+      Buffer.from([(exts.length >> 8) & 0xff, exts.length & 0xff]),
+      exts,
+    ])
+    const handshake = Buffer.alloc(4 + body.length)
+    handshake[0] = 0x01 // ClientHello
+    handshake[1] = (body.length >> 16) & 0xff
+    handshake[2] = (body.length >> 8) & 0xff
+    handshake[3] = body.length & 0xff
+    body.copy(handshake, 4)
+
+    const record = Buffer.alloc(5 + handshake.length)
+    record[0] = 0x16 // handshake
+    record[1] = 0x03
+    record[2] = 0x01
+    record.writeUInt16BE(handshake.length, 3)
+    handshake.copy(record, 5)
+
+    const stream = new PassThrough()
+    const peekPromise = peekForClientHello(stream, record.subarray(0, 3), 2000)
+    setTimeout(() => {
+      stream.write(record.subarray(3, 20))
+      stream.write(record.subarray(20))
+    }, 10)
+    const res = await peekPromise
+    expect(res.isTLS).toBe(true)
+    expect(res.timedOut).toBe(false)
+    expect(extractClientHelloSni(res.head)).toBe(sniHost)
   })
 })

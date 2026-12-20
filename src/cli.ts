@@ -1,8 +1,17 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import * as net from 'node:net'
 import type { Readable } from 'node:stream'
+import {
+  ASK_CHANNEL_CLOSED,
+  DEFAULT_ASK_TIMEOUT_MS,
+  MAX_ASK_TIMEOUT_MS,
+  MAX_CONTROL_LINE_LENGTH,
+  MAX_PENDING_ASKS,
+  MIN_ASK_TIMEOUT_MS,
+  openControlStream,
+  parseFdFlag as parseFd,
+} from './sidecar-io.js'
 import { quote } from './utils/shell-quote.js'
 import { Command } from 'commander'
 import {
@@ -73,50 +82,6 @@ function loadCliConfig(
   }
   return undefined
 }
-
-function parseFd(flagName: string): (val: string) => number {
-  return (val: string) => {
-    if (!/^\d+$/.test(val)) {
-      throw new Error(
-        `Invalid ${flagName} value: ${val} (expected a non-negative integer)`,
-      )
-    }
-    const fd = Number.parseInt(val, 10)
-    if (fd < 3) {
-      // Descriptors 0-2 belong to the parent's stdio; using them corrupts
-      // output or reads the wrong end of the channel.
-      throw new Error(
-        `Invalid ${flagName} value: ${val} (reserved descriptors 0-2)`,
-      )
-    }
-    return fd
-  }
-}
-
-function openControlStream(fd: number): Readable {
-  const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined'
-  if (!isBun) {
-    const stat = fs.fstatSync(fd)
-    if (stat.isFIFO() || stat.isSocket()) {
-      // On Node.js, fs.createReadStream on a pipe/socket runs blocking
-      // uv_fs_read on the libuv threadpool, which hangs process.exit() until
-      // the peer closes the fd. net.Socket uses non-blocking I/O instead.
-      return new net.Socket({ fd, readable: true, writable: false })
-    }
-  }
-  return fs.createReadStream('', { fd })
-}
-
-// A control-fd config update is a small JSON document; cap the pending
-// buffer so a flooding writer cannot exhaust sidecar memory.
-const MAX_CONTROL_LINE_LENGTH = 1_048_576
-
-const DEFAULT_ASK_TIMEOUT_MS = 30_000
-const MIN_ASK_TIMEOUT_MS = 1_000
-const MAX_ASK_TIMEOUT_MS = 300_000
-const MAX_PENDING_ASKS = 128
-/** Wire value hosts match on when a pending prompt is denied without a host answer. */
-const ASK_CHANNEL_CLOSED = 'ask-channel-closed'
 
 function parseAskTimeoutMs(val: string): number {
   const ms = /^\d+$/.test(val) ? Number.parseInt(val, 10) : Number.NaN
@@ -189,6 +154,9 @@ function safeRedactProxyString(raw: string): string {
 }
 
 function getCliVersion(): string {
+  if (process.env.SRT_EMBEDDED_VERSION) {
+    return process.env.SRT_EMBEDDED_VERSION
+  }
   try {
     const require = createRequire(import.meta.url)
     const pkg = require('../package.json') as { version?: string }
@@ -499,12 +467,14 @@ async function main(): Promise<void> {
                 }
               : undefined
 
-          // Initialize sandbox with config
+          // Initialize sandbox with config; CLI owns SIGINT/SIGTERM so the
+          // child keeps its proxies and temp files alive during graceful exit.
           logForDebugging('Initializing sandbox...')
           await SandboxManager.initialize(
             runtimeConfig,
             sandboxAskCallback,
             options.eventsFd !== undefined,
+            { registerSignalHandlers: false },
           )
           sandboxInitialized = true
 
@@ -793,11 +763,12 @@ async function main(): Promise<void> {
                 controlStream?.destroy()
                 // Last resort, but still emit a terminal exit event and
                 // best-effort flush it (closeEventsStream caps at 200ms) so
-                // the reader does not see bare EOF. reset() is already in
-                // flight via SandboxManager's own signal-time cleanup.
+                // the reader does not see bare EOF. Signal handlers are
+                // unregistered (registerSignalHandlers: false); teardown runs below.
                 writeEvent({ type: 'exit', code: null, signal: 'SIGKILL' })
                 try {
                   SandboxManager.cleanupAfterCommand()
+                  await SandboxManager.reset()
                   await closeEventsStream()
                 } finally {
                   process.exit(0)

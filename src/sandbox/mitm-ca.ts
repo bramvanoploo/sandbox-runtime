@@ -39,7 +39,8 @@ const PEM_KEY_BLOCK =
 
 export type MitmCA = {
   certPath: string
-  keyPath: string
+  /** Set for user-supplied CAs; undefined for ephemeral CAs (key stays in memory only). */
+  keyPath?: string
   /**
    * PEM bundle the sandboxed child's trust env vars point at: this CA
    * followed by the host's regular roots (Node's bundled Mozilla store plus
@@ -56,8 +57,6 @@ export type MitmCA = {
   keyPem: string
   /** Parsed CA certificate (issuer for minted leaf certs). */
   cert: forge.pki.Certificate
-  /** Parsed CA private key. RSA only. */
-  key: forge.pki.rsa.PrivateKey
   /** Cached CA Subject Key Identifier bytes for leaf AKI extensions. */
   subjectKeyId: string
   /** Lazily generated per-session RSA leaf keypair shared across minted leaves. */
@@ -167,7 +166,7 @@ function mitmCaDirs(ca: MitmCA): Set<string> {
   const dirs = new Set([dirname(ca.trustBundlePath)])
   if (ca.ephemeral) {
     dirs.add(dirname(ca.certPath))
-    dirs.add(dirname(ca.keyPath))
+    if (ca.keyPath) dirs.add(dirname(ca.keyPath))
   }
   return dirs
 }
@@ -307,7 +306,6 @@ function loadCA(
     certPem,
     keyPem,
     cert,
-    key: rsaKey,
     subjectKeyId,
     leafCerts: new Map(),
     secureContexts: new Map(),
@@ -344,26 +342,20 @@ function generateEphemeralCA(extraCaCertPaths?: string[]): MitmCA {
   const certPem = pki.certificateToPem(cert)
   const subjectKeyId = caSubjectKeyId(cert)
 
-  // Write cert + trust bundle to a readable dir, and isolate the ephemeral
-  // CA private key in its own 0o700 dir so dirname(SSL_CERT_FILE) never
-  // exposes ca.key to the sandboxed process.
+  // Write only the public cert + trust bundle to disk; keep the ephemeral
+  // CA private key strictly in memory (signing uses ca.keyPem via node:crypto).
   const dir = mkdtempSync(join(tmpdir(), 'srt-ca-'))
-  const keyDir = mkdtempSync(join(tmpdir(), 'srt-ca-key-'))
   const certPath = join(dir, 'ca.crt')
-  const keyPath = join(keyDir, 'ca.key')
   writeFileSync(certPath, certPem, { mode: 0o644 })
-  writeFileSync(keyPath, keyPem, { mode: 0o600 })
   const trustBundlePath = writeTrustBundle(dir, certPem, extraCaCertPaths)
 
   logForDebugging(`[mitm-ca] generated ephemeral CA at ${certPath}`)
   return {
     certPath,
-    keyPath,
     trustBundlePath,
     certPem,
     keyPem,
     cert,
-    key: keys.privateKey,
     subjectKeyId,
     leafCerts: new Map(),
     secureContexts: new Map(),

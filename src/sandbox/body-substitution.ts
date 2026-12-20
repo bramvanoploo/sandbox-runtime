@@ -5,6 +5,7 @@ import type { IncomingHttpHeaders, IncomingMessage } from 'node:http'
 import { Transform } from 'node:stream'
 import { logForDebugging } from '../utils/debug.js'
 import { BODYLESS_METHODS } from './request-filter.js'
+import type { CredentialTarget } from './credential-sentinel.js'
 
 export interface BodySubstitutionPair {
   sentinel: Buffer
@@ -12,7 +13,7 @@ export interface BodySubstitutionPair {
 }
 
 export type GetBodySubstitutions = (
-  destHost: string,
+  target: CredentialTarget,
 ) => BodySubstitutionPair[] | undefined
 
 /** True when substitution cannot change the body length. */
@@ -30,7 +31,7 @@ export function prepareBodySubstitution(
   getBodySubstitutions: GetBodySubstitutions | undefined,
   req: IncomingMessage,
   fwdHeaders: IncomingHttpHeaders,
-  destHost: string,
+  target: CredentialTarget,
   options?: { preserveContentLength?: boolean },
 ): Transform | undefined {
   if (getBodySubstitutions === undefined) return undefined
@@ -48,12 +49,12 @@ export function prepareBodySubstitution(
   ) {
     return undefined
   }
-  const rawPairs = getBodySubstitutions(destHost)
+  const rawPairs = getBodySubstitutions(target)
   const pairs = rawPairs?.filter(p => p.sentinel.length > 0)
   if (!pairs?.length) return undefined
   if (req.headers['content-encoding'] !== undefined) {
     logForDebugging(
-      `[body-substitution] ${destHost}: request body has Content-Encoding ` +
+      `[body-substitution] ${target.host}: request body has Content-Encoding ` +
         `"${String(req.headers['content-encoding'])}"; masked-credential ` +
         `substitution skipped — a sentinel in this body reaches the ` +
         `upstream as the fake value`,
@@ -67,7 +68,7 @@ export function prepareBodySubstitution(
       fwdHeaders['content-length'] !== undefined
     ) {
       logForDebugging(
-        `[body-substitution] ${destHost}: skipping length-changing body ` +
+        `[body-substitution] ${target.host}: skipping length-changing body ` +
           `substitution to preserve Content-Length for UNSIGNED-PAYLOAD SigV4`,
         { level: 'warn' },
       )

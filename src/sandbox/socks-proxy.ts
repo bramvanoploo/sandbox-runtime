@@ -1,5 +1,4 @@
-import { type LookupFunction, type Socket } from 'net'
-import { createServer } from '@pondwader/socks5-server'
+import { type LookupFunction, type Socket } from 'node:net'
 import { logForDebugging } from '../utils/debug.js'
 import { decodeProxyUser, verifyProxyToken } from './proxy-auth.js'
 import type { ResolvedParentProxy } from './parent-proxy.js'
@@ -10,11 +9,26 @@ import {
   isValidHost,
   resolveParentProxyUrl,
 } from './parent-proxy.js'
-import { wireLookupToAllowed } from './resolved-address-guard.js'
+import {
+  ResolvedAddressDeniedError,
+  wireLookupToAllowed,
+} from './resolved-address-guard.js'
 import { type NetworkFilterVerdict, onAllowedOf } from './filter-verdict.js'
 
 const SOCKS_HANDSHAKE_TIMEOUT_MS = 30_000
 const MAX_EARLY_BUFFER_BYTES = 64 * 1024
+
+// RFC 1928 reply codes
+const REP_SUCCEEDED = 0x00
+const REP_CONNECTION_NOT_ALLOWED = 0x02
+const REP_HOST_UNREACHABLE = 0x04
+const REP_COMMAND_NOT_SUPPORTED = 0x07
+const REP_ADDRESS_TYPE_NOT_SUPPORTED = 0x08
+
+// RFC 1928 address types
+const ATYP_IPV4 = 0x01
+const ATYP_DOMAIN = 0x03
+const ATYP_IPV6 = 0x04
 
 export interface SocksProxyServerOptions {
   filter(
@@ -60,221 +74,363 @@ export interface SocksProxyServerOptions {
 
 export interface SocksProxyWrapper {
   /**
-   * Hand an already-accepted socket to the SOCKS state machine. Used by the
+   * Hand an already-accepted socket to the SOCKS5 state machine. Used by the
    * mux front-end after first-byte sniffing. The socket must carry the full
    * SOCKS greeting starting at byte 0 (i.e. any peeked bytes already
-   * `unshift()`ed back). Replicates the library's own accept path
-   * (`setNoDelay()` + `_handleConnection`) and tracks the socket so
-   * `close()` can force-destroy it.
+   * `unshift()`ed back).
    */
   handleConnection(socket: Socket): void
   /** Force-destroy all injected connections. */
   close(): Promise<void>
 }
 
+function sendSocksReply(socket: Socket, rep: number): void {
+  if (socket.destroyed) return
+  try {
+    // VER=5, REP, RSV=0, ATYP=IPv4(1), BND.ADDR=0.0.0.0, BND.PORT=0
+    socket.write(Buffer.from([0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0]))
+  } catch {
+    // socket may have closed between the check and the write
+  }
+}
+
+function formatIpv6(buf: Buffer): string {
+  const parts: string[] = []
+  for (let i = 0; i < 16; i += 2) {
+    parts.push(buf.readUInt16BE(i).toString(16))
+  }
+  return parts.join(':')
+}
+
+/** One parsed SOCKS5 frame from the client byte stream (RFC 1928). */
+type SocksFrame =
+  | { kind: 'incomplete' }
+  /** Protocol violation: drop the connection without a reply. */
+  | { kind: 'protocol-error' }
+  /** Send `response` verbatim (method-select / auth-status), then close. */
+  | { kind: 'reject'; response: Buffer }
+  /** Send a full reply (sendSocksReply), then close. */
+  | { kind: 'reply'; rep: number }
+  | { kind: 'greeting'; consumed: number; methods: Buffer }
+  | { kind: 'auth'; consumed: number; username: string; password: string }
+  | {
+      kind: 'request'
+      consumed: number
+      command: number
+      host: string
+      port: number
+    }
+
+/**
+ * Parse one complete frame from `buf` for the given handshake phase. Pure:
+ * no socket writes, no state. Returns 'incomplete' when more bytes are
+ * needed; the caller retries on the next data event.
+ */
+function parseSocksFrame(
+  phase: 'greeting' | 'auth' | 'request',
+  buf: Buffer,
+): SocksFrame {
+  if (phase === 'greeting') {
+    if (buf.length < 2) return { kind: 'incomplete' }
+    if (buf[0] !== 0x05) return { kind: 'protocol-error' }
+    const nMethods = buf[1]!
+    if (buf.length < 2 + nMethods) return { kind: 'incomplete' }
+    return {
+      kind: 'greeting',
+      consumed: 2 + nMethods,
+      methods: buf.subarray(2, 2 + nMethods),
+    }
+  }
+  if (phase === 'auth') {
+    if (buf.length < 2) return { kind: 'incomplete' }
+    if (buf[0] !== 0x01) {
+      return { kind: 'reject', response: Buffer.from([0x01, 0x01]) }
+    }
+    const ulen = buf[1]!
+    if (buf.length < 3 + ulen) return { kind: 'incomplete' }
+    const plen = buf[2 + ulen]!
+    if (buf.length < 3 + ulen + plen) return { kind: 'incomplete' }
+    return {
+      kind: 'auth',
+      consumed: 3 + ulen + plen,
+      username: buf.subarray(2, 2 + ulen).toString('utf8'),
+      password: buf.subarray(3 + ulen, 3 + ulen + plen).toString('utf8'),
+    }
+  }
+  // request
+  if (buf.length < 4) return { kind: 'incomplete' }
+  if (buf[0] !== 0x05) return { kind: 'protocol-error' }
+  const atyp = buf[3]!
+  let host: string
+  let headerLen: number
+  if (atyp === ATYP_IPV4) {
+    headerLen = 4 + 4 + 2
+    if (buf.length < headerLen) return { kind: 'incomplete' }
+    host = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`
+  } else if (atyp === ATYP_DOMAIN) {
+    if (buf.length < 5) return { kind: 'incomplete' }
+    const dlen = buf[4]!
+    headerLen = 4 + 1 + dlen + 2
+    if (buf.length < headerLen) return { kind: 'incomplete' }
+    host = buf.subarray(5, 5 + dlen).toString('utf8')
+  } else if (atyp === ATYP_IPV6) {
+    headerLen = 4 + 16 + 2
+    if (buf.length < headerLen) return { kind: 'incomplete' }
+    host = formatIpv6(buf.subarray(4, 20))
+  } else {
+    return { kind: 'reply', rep: REP_ADDRESS_TYPE_NOT_SUPPORTED }
+  }
+  return {
+    kind: 'request',
+    consumed: headerLen,
+    command: buf[1]!,
+    host,
+    port: buf.readUInt16BE(headerLen - 2),
+  }
+}
+
 export function createSocksProxyServer(
   options: SocksProxyServerOptions,
 ): SocksProxyWrapper {
-  const socksServer = createServer()
+  const openSockets = new Set<Socket>()
 
-  // The package has no public API for injecting a pre-authenticated socket,
-  // so connections are driven through its private _handleConnection (see
-  // handleConnection below). Guard the private method: a release that
-  // renames or removes it must fail loudly at startup instead of breaking
-  // every SOCKS connection silently at runtime.
-  if (typeof socksServer._handleConnection !== 'function') {
-    throw new Error(
-      '@pondwader/socks5-server does not expose _handleConnection — the ' +
-        'installed version is incompatible with sandbox-runtime. Pin the ' +
-        'dependency to a known-good version.',
-    )
-  }
+  function handleSocksConnection(socket: Socket): void {
+    type Phase = 'greeting' | 'auth' | 'request' | 'connecting' | 'relay'
+    let phase: Phase = 'greeting'
+    let buf: Buffer = Buffer.alloc(0)
+    let commandId: string | undefined
+    let clientGone = false
+    let upstreamRef: Socket | undefined
+    const dialAc = new AbortController()
+    const earlyChunks: Buffer[] = []
+    let earlyBytes = 0
 
-  const connCommandIds = new WeakMap<object, string | undefined>()
-  const connOnAllowed = new WeakMap<object, () => void>()
+    const cleanup = () => {
+      clientGone = true
+      socket.removeListener('data', onData)
+      dialAc.abort()
+      upstreamRef?.destroy()
+      earlyChunks.length = 0
+    }
 
-  if (options.proxyAuthToken) {
-    // Same credential shape as the HTTP proxy's checkAuth (proxy-auth.ts).
-    const token = options.proxyAuthToken
-    socksServer.setAuthHandler((conn, accept, deny) => {
-      if (verifyProxyToken(conn.username, conn.password ?? '', token)) {
-        connCommandIds.set(conn, decodeProxyUser(conn.username))
-        accept()
-      } else {
-        logForDebugging('SOCKS auth rejected', { level: 'error' })
-        deny()
+    socket.once('close', cleanup)
+    // 'error' is always followed by 'close', and cleanup is idempotent, so
+    // the error path gets the same full teardown (clientGone, earlyChunks)
+    // instead of a partial duplicate.
+    socket.on('error', cleanup)
+
+    const startConnect = async (rawHost: string, port: number) => {
+      phase = 'connecting'
+      if (buf.length > 0) {
+        earlyChunks.push(buf)
+        earlyBytes += buf.length
+        buf = Buffer.alloc(0)
+        if (earlyBytes >= MAX_EARLY_BUFFER_BYTES) socket.pause()
       }
-    })
-  }
 
-  socksServer.setRulesetValidator(async conn => {
-    try {
       if (options.isBlocked?.()) {
         logForDebugging(
           'SOCKS connection blocked while network.filterRequest is active',
           { level: 'warn' },
         )
-        return false
+        sendSocksReply(socket, REP_CONNECTION_NOT_ALLOWED)
+        socket.end()
+        return
       }
-      const hostname = conn.destAddress
-      const port = conn.destPort
-
-      // SOCKS5 DOMAINNAME is a raw length-prefixed byte string with zero
-      // validation from the protocol or the library. Reject control chars
-      // (null bytes, CRLF) here so they never reach the allowlist matcher,
-      // where string suffix matching would be trivially fooled.
-      if (!isValidHost(hostname)) {
+      if (!isValidHost(rawHost)) {
         logForDebugging(
-          `Rejecting malformed SOCKS host: ${JSON.stringify(hostname)}`,
+          `Rejecting malformed SOCKS host: ${JSON.stringify(rawHost)}`,
           { level: 'error' },
         )
-        return false
+        sendSocksReply(socket, REP_CONNECTION_NOT_ALLOWED)
+        socket.end()
+        return
       }
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
         logForDebugging(`Rejecting invalid SOCKS port: ${port}`, {
           level: 'error',
         })
-        return false
+        sendSocksReply(socket, REP_CONNECTION_NOT_ALLOWED)
+        socket.end()
+        return
       }
 
-      logForDebugging(`Connection request to ${hostname}:${port}`)
-
-      const verdict = await options.filter(
-        port,
-        hostname,
-        connCommandIds.get(conn),
-      )
-      const allowed = typeof verdict === 'boolean' ? verdict : verdict.allowed
-
-      if (!allowed) {
-        logForDebugging(`Connection blocked to ${hostname}:${port}`, {
+      let verdict: NetworkFilterVerdict
+      try {
+        logForDebugging(`Connection request to ${rawHost}:${port}`)
+        verdict = await options.filter(port, rawHost, commandId)
+      } catch (error) {
+        logForDebugging(`Error validating connection: ${error}`, {
           level: 'error',
         })
-        return false
+        sendSocksReply(socket, REP_CONNECTION_NOT_ALLOWED)
+        socket.end()
+        return
+      }
+      if (clientGone || socket.destroyed) return
+
+      const allowed = typeof verdict === 'boolean' ? verdict : verdict.allowed
+      if (!allowed) {
+        logForDebugging(`Connection blocked to ${rawHost}:${port}`, {
+          level: 'error',
+        })
+        sendSocksReply(socket, REP_CONNECTION_NOT_ALLOWED)
+        socket.end()
+        return
       }
 
-      const verdictOnAllowed = onAllowedOf(verdict)
-      if (verdictOnAllowed) {
-        connOnAllowed.set(conn, verdictOnAllowed)
-      }
-
-      logForDebugging(`Connection allowed to ${hostname}:${port}`)
-      return true
-    } catch (error) {
-      logForDebugging(`Error validating connection: ${error}`, {
-        level: 'error',
-      })
-      return false
-    }
-  })
-
-  // Override the default connection handler so we can route through a parent
-  // HTTP proxy when one is configured. The default handler does a straight
-  // net.connect() which fails when direct egress is blocked.
-  socksServer.setConnectionHandler((conn, sendStatus) => {
-    if (conn.socket.destroyed) return
-    const host = canonicalizeHost(conn.destAddress) ?? conn.destAddress
-    const port = conn.destPort
-
-    // Track client liveness so we can abort the upstream dial if they bail.
-    let clientGone = false
-    let upstreamRef: Socket | undefined
-    const dialAc = new AbortController()
-
-    // @pondwader/socks5-server calls socket.resume() synchronously right after
-    // connectionHandler returns; buffer any pipelined client bytes that arrive
-    // while our async upstream dial is still in flight so they are not dropped.
-    const earlyChunks: Buffer[] = []
-    let earlyBytes = 0
-    const onEarlyData = (chunk: Buffer) => {
-      earlyChunks.push(chunk)
-      earlyBytes += chunk.length
-      if (earlyBytes >= MAX_EARLY_BUFFER_BYTES) {
-        conn.socket.pause()
-      }
-    }
-    conn.socket.on('data', onEarlyData)
-
-    conn.socket.once('close', () => {
-      clientGone = true
-      conn.socket.removeListener('data', onEarlyData)
-      dialAc.abort()
-      upstreamRef?.destroy()
-    })
-    conn.socket.on('error', () => {
-      conn.socket.removeListener('data', onEarlyData)
-      dialAc.abort()
-      upstreamRef?.destroy()
-    })
-
-    // The manager's allowVerdict closure already dedupes repeated calls.
-    const onAllowed = connOnAllowed.get(conn)
-    connOnAllowed.delete(conn)
-
-    // SOCKS is an opaque TCP tunnel — semantically identical to HTTP
-    // CONNECT — so always prefer HTTPS_PROXY if set, regardless of dest port.
-    const parentUrl = resolveParentProxyUrl(options.getParentProxy?.(), host, {
-      isHttps: true,
-    })
-
-    const dialLookup = options.lookupForPort?.(port) ?? options.lookup
-    let open: Promise<Socket>
-    if (parentUrl) {
-      onAllowed?.()
-      open = connectViaParentProxy(parentUrl, host, port, dialAc.signal)
-    } else {
-      open = dialDirect(
+      const host = canonicalizeHost(rawHost) ?? rawHost
+      const onAllowed = onAllowedOf(verdict)
+      const parentUrl = resolveParentProxyUrl(
+        options.getParentProxy?.(),
         host,
-        port,
-        undefined,
-        dialAc.signal,
-        wireLookupToAllowed(dialLookup, host, onAllowed),
+        {
+          isHttps: true,
+        },
       )
-    }
+      const dialLookup = options.lookupForPort?.(port) ?? options.lookup
 
-    open
-      .then(upstream => {
-        upstreamRef = upstream
-        upstream.setNoDelay(true)
-        upstream.on('error', () => conn.socket.destroy())
-        conn.socket.removeListener('data', onEarlyData)
-        if (clientGone || conn.socket.destroyed) {
-          upstream.destroy()
-          return
+      let upstream: Socket
+      try {
+        if (parentUrl) {
+          onAllowed?.()
+          upstream = await connectViaParentProxy(
+            parentUrl,
+            host,
+            port,
+            dialAc.signal,
+          )
+        } else {
+          upstream = await dialDirect(
+            host,
+            port,
+            undefined,
+            dialAc.signal,
+            wireLookupToAllowed(dialLookup, host, onAllowed),
+          )
         }
-        ;(conn.socket as Socket).setTimeout?.(0)
-        sendStatus('REQUEST_GRANTED')
-        for (const chunk of earlyChunks) {
-          upstream.write(chunk)
-        }
-        earlyChunks.length = 0
-        upstream.pipe(conn.socket)
-        conn.socket.pipe(upstream)
-        upstream.on('close', () => conn.socket.destroy())
-      })
-      .catch(err => {
-        conn.socket.removeListener('data', onEarlyData)
+      } catch (err) {
         earlyChunks.length = 0
         logForDebugging(
           `SOCKS connect to ${host}:${port} failed: ${(err as Error).message}`,
           { level: 'error' },
         )
-        if (!clientGone && !conn.socket.destroyed) {
-          try {
-            sendStatus('HOST_UNREACHABLE')
-          } catch {
-            // socket may have closed between the check and the write
-          }
+        if (!clientGone && !socket.destroyed) {
+          const rep =
+            err instanceof ResolvedAddressDeniedError
+              ? REP_CONNECTION_NOT_ALLOWED
+              : REP_HOST_UNREACHABLE
+          sendSocksReply(socket, rep)
+          socket.end()
         }
-      })
-  })
+        return
+      }
 
-  // Track every injected client socket so close() can tear them down
-  // immediately. A SOCKS connection mid-`dialDirect()` (30s timeout) or
-  // mid-relay would otherwise hold reset() open past bun's test timeout.
-  // The library's internal net.Server is never .listen()ed — the mux owns
-  // accept — so there's no listener to close; we only destroy sockets.
-  const openSockets = new Set<Socket>()
+      upstreamRef = upstream
+      upstream.setNoDelay(true)
+      upstream.on('error', () => socket.destroy())
+      socket.removeListener('data', onData)
+      if (clientGone || socket.destroyed) {
+        upstream.destroy()
+        return
+      }
+      phase = 'relay'
+      socket.setTimeout(0)
+      sendSocksReply(socket, REP_SUCCEEDED)
+      for (const chunk of earlyChunks) {
+        upstream.write(chunk)
+      }
+      earlyChunks.length = 0
+      upstream.pipe(socket)
+      socket.pipe(upstream)
+      upstream.on('close', () => socket.destroy())
+    }
+
+    const processBuffer = (): void => {
+      while (
+        buf.length > 0 &&
+        (phase === 'greeting' || phase === 'auth' || phase === 'request')
+      ) {
+        const frame = parseSocksFrame(phase, buf)
+        if (frame.kind === 'incomplete') return
+        if (frame.kind === 'protocol-error') {
+          socket.destroy()
+          return
+        }
+        if (frame.kind === 'reject') {
+          socket.write(frame.response)
+          socket.end()
+          return
+        }
+        if (frame.kind === 'reply') {
+          sendSocksReply(socket, frame.rep)
+          socket.end()
+          return
+        }
+        if (frame.kind === 'greeting') {
+          buf = buf.subarray(frame.consumed)
+          if (options.proxyAuthToken) {
+            if (!frame.methods.includes(0x02)) {
+              socket.write(Buffer.from([0x05, 0xff]))
+              socket.end()
+              return
+            }
+            socket.write(Buffer.from([0x05, 0x02]))
+            phase = 'auth'
+          } else {
+            if (!frame.methods.includes(0x00)) {
+              socket.write(Buffer.from([0x05, 0xff]))
+              socket.end()
+              return
+            }
+            socket.write(Buffer.from([0x05, 0x00]))
+            phase = 'request'
+          }
+        } else if (frame.kind === 'auth') {
+          buf = buf.subarray(frame.consumed)
+          if (
+            verifyProxyToken(
+              frame.username,
+              frame.password,
+              options.proxyAuthToken!,
+            )
+          ) {
+            commandId = decodeProxyUser(frame.username)
+            socket.write(Buffer.from([0x01, 0x00]))
+            phase = 'request'
+          } else {
+            logForDebugging('SOCKS auth rejected', { level: 'error' })
+            socket.write(Buffer.from([0x01, 0x01]))
+            socket.end()
+            return
+          }
+        } else {
+          buf = buf.subarray(frame.consumed)
+          if (frame.command !== 0x01) {
+            sendSocksReply(socket, REP_COMMAND_NOT_SUPPORTED)
+            socket.end()
+            return
+          }
+          void startConnect(frame.host, frame.port)
+          return
+        }
+      }
+    }
+
+    const onData = (chunk: Buffer) => {
+      if (phase === 'connecting') {
+        earlyChunks.push(chunk)
+        earlyBytes += chunk.length
+        if (earlyBytes >= MAX_EARLY_BUFFER_BYTES) socket.pause()
+        return
+      }
+      if (phase === 'relay') return
+      buf = buf.length > 0 ? Buffer.concat([buf, chunk]) : chunk
+      processBuffer()
+    }
+
+    socket.on('data', onData)
+  }
 
   return {
     handleConnection(socket: Socket): void {
@@ -287,7 +443,7 @@ export function createSocksProxyServer(
       })
       openSockets.add(socket)
       socket.once('close', () => openSockets.delete(socket))
-      socksServer._handleConnection(socket)
+      handleSocksConnection(socket)
     },
     async close(): Promise<void> {
       for (const socket of openSockets) socket.destroy()

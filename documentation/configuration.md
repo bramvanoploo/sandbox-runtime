@@ -95,7 +95,7 @@ Unix sockets are **blocked by default** on macOS and Linux:
 | Setting | macOS | Linux |
 | --- | --- | --- |
 | `allowUnixSockets: string[]` | Allowlist of socket paths (e.g. `["/var/run/docker.sock"]`) | Not used for seccomp filtering (seccomp cannot match paths); on Linux the listed paths exempt the sensitive-socket guardrail's `denyRead` additions |
-| `allowAllUnixSockets: boolean` | Allow all sockets | Disable seccomp socket blocking (also unblocks `AF_VSOCK`) |
+| `allowAllUnixSockets: boolean` | Allow all sockets | Lift `AF_UNIX` seccomp blocking (`AF_VSOCK` and `io_uring_*` stay blocked; monitoring unaffected) |
 
 On Linux, blocking uses seccomp filters (`x64`/`arm64` only). If seccomp is unavailable, sockets are unrestricted and a warning is logged.
 

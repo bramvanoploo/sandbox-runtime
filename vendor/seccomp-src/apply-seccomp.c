@@ -730,10 +730,19 @@ int main(int argc, char *argv[]) {
 
     _Static_assert(sizeof(unix_block_bpf) % sizeof(struct sock_filter) == 0,
                    "BPF filter size must be a multiple of sock_filter");
-    struct sock_fprog prog = {
-        .len = (unsigned short)(sizeof(unix_block_bpf) / sizeof(struct sock_filter)),
-        .filter = (struct sock_filter *)unix_block_bpf,
-    };
+    _Static_assert(sizeof(vsock_block_bpf) % sizeof(struct sock_filter) == 0,
+                   "VSOCK BPF filter size must be a multiple of sock_filter");
+    const char *allow_unix_env = getenv("SRT_ALLOW_UNIX");
+    int allow_unix = allow_unix_env && strcmp(allow_unix_env, "1") == 0;
+    struct sock_fprog prog = allow_unix
+        ? (struct sock_fprog){
+              .len = (unsigned short)(sizeof(vsock_block_bpf) / sizeof(struct sock_filter)),
+              .filter = (struct sock_filter *)vsock_block_bpf,
+          }
+        : (struct sock_fprog){
+              .len = (unsigned short)(sizeof(unix_block_bpf) / sizeof(struct sock_filter)),
+              .filter = (struct sock_filter *)unix_block_bpf,
+          };
 
     /* ---- Optional observation: pre-fork setup --------------------------- */
     const char *observe_sock = getenv("SRT_OBSERVE_SOCK");
@@ -914,6 +923,7 @@ int main(int argc, char *argv[]) {
     /* ---- Worker (inner PID 2): apply seccomp and exec. ---- */
     unsetenv("SRT_OBSERVE_SOCK");
     unsetenv("SRT_ENCODED_CMD");
+    unsetenv("SRT_ALLOW_UNIX");
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0) {
         die("apply-seccomp: prctl(PR_SET_NO_NEW_PRIVS)");
     }

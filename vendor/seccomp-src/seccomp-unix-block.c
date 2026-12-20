@@ -52,13 +52,25 @@ int main(int argc, char *argv[]) {
     scmp_filter_ctx ctx;
     int rc;
 
-    if (argc < 2 || argc > 3) {
-        fprintf(stderr, "Usage: %s <output-file> [x86_64|aarch64]\n", argv[0]);
+    int allow_unix = 0;
+    const char *output_file = NULL;
+    const char *arch_name = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--allow-unix") == 0) {
+            allow_unix = 1;
+        } else if (output_file == NULL) {
+            output_file = argv[i];
+        } else if (arch_name == NULL) {
+            arch_name = argv[i];
+        } else {
+            fprintf(stderr, "Usage: %s [--allow-unix] <output-file> [x86_64|aarch64]\n", argv[0]);
+            return 1;
+        }
+    }
+    if (output_file == NULL) {
+        fprintf(stderr, "Usage: %s [--allow-unix] <output-file> [x86_64|aarch64]\n", argv[0]);
         return 1;
     }
-
-    const char *output_file = argv[1];
-    const char *arch_name = (argc == 3) ? argv[2] : NULL;
 
     /* Create seccomp context with default action ALLOW */
     ctx = seccomp_init(SCMP_ACT_ALLOW);
@@ -89,35 +101,37 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    /* Add rule to block socket(AF_UNIX, ...) */
-    /* socket() syscall signature: int socket(int domain, int type, int protocol) */
-    /* arg0 = domain (AF_UNIX = 1) */
-    /* Use SCMP_CMP_MASKED_EQ with a 32-bit mask: the domain argument is a 32-bit
-     * int, so the kernel ignores the upper 32 bits of the register. A plain
-     * SCMP_CMP_EQ would compare all 64 bits and miss calls where the upper bits
-     * are set. */
-    rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(socket), 1,
-                          SCMP_A0(SCMP_CMP_MASKED_EQ, 0xffffffff, AF_UNIX));
-    if (rc < 0) {
-        fprintf(stderr, "Error: Failed to add seccomp rule: %s\n", strerror(-rc));
-        seccomp_release(ctx);
-        return 1;
-    }
-
-    /* Block socketpair(AF_UNIX, SOCK_DGRAM|SOCK_RAW, ...).
-     * SOCK_DGRAM unix sockets can sendto() arbitrary filesystem or abstract
-     * unix socket addresses without calling socket(AF_UNIX). Mask type with
-     * 0xf (SOCK_TYPE_MASK) to ignore SOCK_NONBLOCK/SOCK_CLOEXEC while
-     * preserving SOCK_STREAM and SOCK_SEQPACKET for normal IPC. */
-    const int blocked_pair_types[] = { SOCK_DGRAM, SOCK_RAW };
-    for (size_t i = 0; i < sizeof(blocked_pair_types) / sizeof(blocked_pair_types[0]); i++) {
-        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(socketpair), 2,
-                              SCMP_A0(SCMP_CMP_MASKED_EQ, 0xffffffff, AF_UNIX),
-                              SCMP_A1(SCMP_CMP_MASKED_EQ, 0xf, blocked_pair_types[i]));
+    if (!allow_unix) {
+        /* Add rule to block socket(AF_UNIX, ...) */
+        /* socket() syscall signature: int socket(int domain, int type, int protocol) */
+        /* arg0 = domain (AF_UNIX = 1) */
+        /* Use SCMP_CMP_MASKED_EQ with a 32-bit mask: the domain argument is a 32-bit
+         * int, so the kernel ignores the upper 32 bits of the register. A plain
+         * SCMP_CMP_EQ would compare all 64 bits and miss calls where the upper bits
+         * are set. */
+        rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(socket), 1,
+                              SCMP_A0(SCMP_CMP_MASKED_EQ, 0xffffffff, AF_UNIX));
         if (rc < 0) {
-            fprintf(stderr, "Error: Failed to add socketpair rule: %s\n", strerror(-rc));
+            fprintf(stderr, "Error: Failed to add seccomp rule: %s\n", strerror(-rc));
             seccomp_release(ctx);
             return 1;
+        }
+
+        /* Block socketpair(AF_UNIX, SOCK_DGRAM|SOCK_RAW, ...).
+         * SOCK_DGRAM unix sockets can sendto() arbitrary filesystem or abstract
+         * unix socket addresses without calling socket(AF_UNIX). Mask type with
+         * 0xf (SOCK_TYPE_MASK) to ignore SOCK_NONBLOCK/SOCK_CLOEXEC while
+         * preserving SOCK_STREAM and SOCK_SEQPACKET for normal IPC. */
+        const int blocked_pair_types[] = { SOCK_DGRAM, SOCK_RAW };
+        for (size_t i = 0; i < sizeof(blocked_pair_types) / sizeof(blocked_pair_types[0]); i++) {
+            rc = seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), SCMP_SYS(socketpair), 2,
+                                  SCMP_A0(SCMP_CMP_MASKED_EQ, 0xffffffff, AF_UNIX),
+                                  SCMP_A1(SCMP_CMP_MASKED_EQ, 0xf, blocked_pair_types[i]));
+            if (rc < 0) {
+                fprintf(stderr, "Error: Failed to add socketpair rule: %s\n", strerror(-rc));
+                seccomp_release(ctx);
+                return 1;
+            }
         }
     }
 

@@ -68,7 +68,10 @@ export function mintLeafCert(ca: MitmCA, hostname: string): LeafCert {
   const notBefore = daysFromNow(-1)
   cert.validity.notBefore = notBefore
   cert.validity.notAfter = clampValidity(ca.cert, notBefore)
-  cert.setSubject([{ name: 'commonName', value: cacheKey }])
+  // RFC 5280 caps commonName at 64 chars (ub-common-name ::= 64); strict
+  // verifiers reject longer CNs. SAN dNSName below carries the full hostname.
+  const commonName = cacheKey.length <= 64 ? cacheKey : cacheKey.slice(0, 64)
+  cert.setSubject([{ name: 'commonName', value: commonName }])
   cert.setIssuer(ca.cert.subject.attributes)
   cert.setExtensions([
     { name: 'basicConstraints', cA: false, critical: true },

@@ -38,10 +38,17 @@ import {
 } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
 import { matchesDomainPattern } from '../../src/sandbox/domain-pattern.js'
-import { SentinelRegistry } from '../../src/sandbox/credential-sentinel.js'
+import {
+  SentinelRegistry,
+  type HostMatcher,
+} from '../../src/sandbox/credential-sentinel.js'
 import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import { isLinux } from '../helpers/platform.js'
 import { spawnAsync } from '../helpers/spawn.js'
+
+/** matchesDomainPattern as a HostMatcher (these tests ignore port). */
+const dm: HostMatcher = (target, pattern) =>
+  matchesDomainPattern(target.host, pattern)
 
 describe('AWS SigV4 protocol unit tests', () => {
   test('detectSigv4 classifies header-sigv4, streaming, presigned, and sigv4a', () => {
@@ -150,11 +157,7 @@ describe('AwsPairRegistry and body substitution', () => {
     )
     expect(registry.size).toBe(1)
 
-    const denyPlanner = createSigv4Planner(
-      registry,
-      undefined,
-      matchesDomainPattern,
-    )
+    const denyPlanner = createSigv4Planner(registry, undefined, dm)
     const streamingPlan = denyPlanner(
       'PUT',
       '/obj',
@@ -164,14 +167,14 @@ describe('AwsPairRegistry and body substitution', () => {
         'x-amz-date': '20261216T120000Z',
         'x-amz-content-sha256': 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD',
       },
-      '127.0.0.1',
+      { host: '127.0.0.1' },
     )
     expect(streamingPlan?.action).toBe('deny')
 
     const passPlanner = createSigv4Planner(
       registry,
       { streaming: 'passthrough' },
-      matchesDomainPattern,
+      dm,
     )
     expect(
       passPlanner(
@@ -183,7 +186,7 @@ describe('AwsPairRegistry and body substitution', () => {
           'x-amz-date': '20261216T120000Z',
           'x-amz-content-sha256': 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD',
         },
-        '127.0.0.1',
+        { host: '127.0.0.1' },
       ),
     ).toEqual({ action: 'passthrough' })
   })
@@ -233,19 +236,19 @@ describe('AwsPairRegistry and body substitution', () => {
       registry,
       { AWS_ACCESS_KEY_ID: 'AKIAREAL', AWS_SECRET_ACCESS_KEY: 'REALSECRET' },
     )
-    const defaultPlan = createSigv4Planner(
-      registry,
-      undefined,
-      matchesDomainPattern,
+    const defaultPlan = createSigv4Planner(registry, undefined, dm)
+    expect(defaultPlan('GET', target, {}, { host: '127.0.0.1' })?.action).toBe(
+      'deny',
     )
-    expect(defaultPlan('GET', target, {}, '127.0.0.1')?.action).toBe('deny')
     // Even if sigv4a is passthrough, presigned: 'deny' still blocks presigned SigV4A
     const sigv4aPassPlan = createSigv4Planner(
       registry,
       { sigv4a: 'passthrough' },
-      matchesDomainPattern,
+      dm,
     )
-    expect(sigv4aPassPlan('GET', target, {}, '127.0.0.1')?.action).toBe('deny')
+    expect(
+      sigv4aPassPlan('GET', target, {}, { host: '127.0.0.1' })?.action,
+    ).toBe('deny')
   })
 
   test('paired AWS_SECRET_ACCESS_KEY and AWS_SESSION_TOKEN are excluded from raw header/body substitution; empty AWS_SESSION_TOKEN is ignored', () => {
@@ -292,15 +295,17 @@ describe('AwsPairRegistry and body substitution', () => {
     expect(awsReg.lookup(akidSent)?.realSessionToken).toBeUndefined()
 
     // Narrower secretAccessKeyVar injectHosts must block SigV4 signing at evil.example.com
-    const planner = createSigv4Planner(awsReg, undefined, matchesDomainPattern)
+    const planner = createSigv4Planner(awsReg, undefined, dm)
     const headers = {
       authorization: `AWS4-HMAC-SHA256 Credential=${akidSent}/20261216/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=00`,
       'x-amz-date': '20261216T120000Z',
     }
-    expect(planner('GET', '/', headers, 'evil.example.com')).toBeUndefined()
-    expect(planner('GET', '/', headers, 's3.amazonaws.com')?.action).toBe(
-      'resign',
-    )
+    expect(
+      planner('GET', '/', headers, { host: 'evil.example.com' }),
+    ).toBeUndefined()
+    expect(
+      planner('GET', '/', headers, { host: 's3.amazonaws.com' })?.action,
+    ).toBe('resign')
 
     // Secret and session sentinels must NOT be raw-substituted into headers or bodies
     const metaHeaders: Record<string, string> = {
@@ -308,13 +313,13 @@ describe('AwsPairRegistry and body substitution', () => {
     }
     sentinelReg.substituteInHeaders(
       metaHeaders,
-      's3.amazonaws.com',
-      matchesDomainPattern,
+      { host: 's3.amazonaws.com' },
+      dm,
     )
     expect(metaHeaders['x-amz-meta-leak']).toBe(`${secSent}|${tokSent}`)
     const bodyPairs = sentinelReg.bodySubstitutionsFor(
-      's3.amazonaws.com',
-      matchesDomainPattern,
+      { host: 's3.amazonaws.com' },
+      dm,
     )
     expect(
       bodyPairs.some(
@@ -352,7 +357,7 @@ describe('AwsPairRegistry and body substitution', () => {
         ],
         zeroReq,
         fwdHeaders,
-        'api.example.com',
+        { host: 'api.example.com' },
       ),
     ).toBeUndefined()
     expect(fwdHeaders['content-length']).toBe('0')
@@ -398,7 +403,7 @@ describe('AwsPairRegistry and body substitution', () => {
       ],
       fakeReq,
       fwdHeaders,
-      'api.example.com',
+      { host: 'api.example.com' },
     )
     expect(t1).toBeDefined()
     expect(fwdHeaders['content-length']).toBeUndefined()
@@ -412,7 +417,7 @@ describe('AwsPairRegistry and body substitution', () => {
         () => [{ sentinel: Buffer.from('abc'), realValue: Buffer.from('xyz') }],
         gzipReq,
         {},
-        'api.example.com',
+        { host: 'api.example.com' },
       ),
     ).toBeUndefined()
   })
@@ -435,13 +440,13 @@ describe('AwsPairRegistry and body substitution', () => {
         AWS_SECRET_ACCESS_KEY: 'REAL_SECRET',
       },
     )
-    const plan = createSigv4Planner(registry, undefined, (h, p) => h === p)
+    const plan = createSigv4Planner(registry, undefined, (t, p) => t.host === p)
     const headers = {
       authorization:
         'AWS4-HMAC-SHA256 Credential=fake_value_akid/20261216/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=abcd',
       'x-amz-date': '20261216T000000Z',
     }
-    expect(plan('GET', '/', headers, '127.0.0.1')).toBeDefined()
+    expect(plan('GET', '/', headers, { host: '127.0.0.1' })).toBeDefined()
 
     registry.sync(entry =>
       entry.name === 'AWS_ACCESS_KEY_ID'
@@ -451,8 +456,8 @@ describe('AwsPairRegistry and body substitution', () => {
           }
         : undefined,
     )
-    expect(plan('GET', '/', headers, '127.0.0.1')).toBeUndefined()
-    expect(plan('GET', '/', headers, 'example.com')).toBeDefined()
+    expect(plan('GET', '/', headers, { host: '127.0.0.1' })).toBeUndefined()
+    expect(plan('GET', '/', headers, { host: 'example.com' })).toBeDefined()
 
     registry.sync(() => undefined)
     expect(registry.size).toBe(0)
@@ -537,16 +542,11 @@ describe('End-to-end TLS proxy SigV4 re-signing and body substitution', () => {
       filter: () => true,
       mitmCA,
       tlsTerminateUpstreamCA: upstreamCA.certPem,
-      getPlanSigv4: () =>
-        createSigv4Planner(awsRegistry, undefined, matchesDomainPattern),
-      getMutateHeaders: () => (headers, destHost) =>
-        sentinelRegistry.substituteInHeaders(
-          headers,
-          destHost,
-          matchesDomainPattern,
-        ),
-      getBodySubstitutions: () => destHost =>
-        sentinelRegistry.bodySubstitutionsFor(destHost, matchesDomainPattern),
+      getPlanSigv4: () => createSigv4Planner(awsRegistry, undefined, dm),
+      getMutateHeaders: () => (headers, target) =>
+        sentinelRegistry.substituteInHeaders(headers, target, dm),
+      getBodySubstitutions: () => target =>
+        sentinelRegistry.bodySubstitutionsFor(target, dm),
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', r))
     const proxyPort = (proxy.address() as AddressInfo).port
@@ -669,8 +669,8 @@ describe('End-to-end TLS proxy SigV4 re-signing and body substitution', () => {
     ])
     const proxy = createHttpProxyServer({
       filter: () => true,
-      getBodySubstitutionsPlaintext: () => destHost =>
-        sentinelRegistry.bodySubstitutionsFor(destHost, matchesDomainPattern),
+      getBodySubstitutionsPlaintext: () => target =>
+        sentinelRegistry.bodySubstitutionsFor(target, dm),
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', r))
     const proxyPort = (proxy.address() as AddressInfo).port
@@ -723,16 +723,11 @@ describe('End-to-end TLS proxy SigV4 re-signing and body substitution', () => {
       filter: () => true,
       mitmCA,
       tlsTerminateUpstreamCA: upstreamCA.certPem,
-      getPlanSigv4: () =>
-        createSigv4Planner(awsRegistry, undefined, matchesDomainPattern),
-      getMutateHeaders: () => (headers, destHost) =>
-        sentinelRegistry.substituteInHeaders(
-          headers,
-          destHost,
-          matchesDomainPattern,
-        ),
-      getBodySubstitutions: () => destHost =>
-        sentinelRegistry.bodySubstitutionsFor(destHost, matchesDomainPattern),
+      getPlanSigv4: () => createSigv4Planner(awsRegistry, undefined, dm),
+      getMutateHeaders: () => (headers, target) =>
+        sentinelRegistry.substituteInHeaders(headers, target, dm),
+      getBodySubstitutions: () => target =>
+        sentinelRegistry.bodySubstitutionsFor(target, dm),
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', r))
     const proxyPort = (proxy.address() as AddressInfo).port
@@ -884,19 +879,11 @@ describe('End-to-end TLS proxy SigV4 re-signing and body substitution', () => {
       mitmCA,
       tlsTerminateUpstreamCA: upstreamCA.certPem,
       getPlanSigv4: () =>
-        createSigv4Planner(
-          awsRegistry,
-          { streaming: 'passthrough' },
-          matchesDomainPattern,
-        ),
-      getMutateHeaders: () => (headers, destHost) =>
-        sentinelRegistry.substituteInHeaders(
-          headers,
-          destHost,
-          matchesDomainPattern,
-        ),
-      getBodySubstitutions: () => destHost =>
-        sentinelRegistry.bodySubstitutionsFor(destHost, matchesDomainPattern),
+        createSigv4Planner(awsRegistry, { streaming: 'passthrough' }, dm),
+      getMutateHeaders: () => (headers, target) =>
+        sentinelRegistry.substituteInHeaders(headers, target, dm),
+      getBodySubstitutions: () => target =>
+        sentinelRegistry.bodySubstitutionsFor(target, dm),
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', r))
     const proxyPort = (proxy.address() as AddressInfo).port
