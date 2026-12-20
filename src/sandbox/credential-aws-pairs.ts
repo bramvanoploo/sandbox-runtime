@@ -10,7 +10,12 @@ import {
   singleHeader,
   UNSIGNED_PAYLOAD,
 } from './aws-sigv4.js'
-import type { HostMatcher, SentinelRegistry } from './credential-sentinel.js'
+import type {
+  CredentialTarget,
+  HostMatcher,
+  SentinelRegistry,
+} from './credential-sentinel.js'
+import { canonicalizeHost } from './parent-proxy.js'
 import type {
   AwsPairConfig,
   CredentialEnvVarConfig,
@@ -62,7 +67,7 @@ export type PlanSigv4 = (
   method: string,
   requestTarget: string,
   headers: IncomingHttpHeaders,
-  destHost: string,
+  target: CredentialTarget,
 ) => Sigv4Plan | undefined
 
 export interface AwsPairSyncResolution {
@@ -89,21 +94,33 @@ export class AwsPairRegistry {
    * Apply a live config update: drop pairs whose constituent variables or
    * explicit pair spec no longer resolve, clear revoked session tokens, and
    * update `injectHostGroups` on survivors.
+   *
+   * Returns secret/session-token variable names that are no longer part of
+   * any active pair so callers can restore standalone `substitutable` flags.
    */
   sync(
     resolve: (entry: AwsPairEntry) => AwsPairSyncResolution | undefined,
-  ): void {
+  ): string[] {
+    const released = new Set<string>()
+    const stillPaired = new Set<string>()
     for (const [sentinel, entry] of this.bySentinel) {
       const next = resolve(entry)
       if (next === undefined) {
         this.bySentinel.delete(sentinel)
+        released.add(entry.secretAccessKeyVar)
+        if (entry.sessionTokenVar) released.add(entry.sessionTokenVar)
         continue
       }
       entry.injectHostGroups = next.injectHostGroups
+      stillPaired.add(entry.secretAccessKeyVar)
       if (!next.keepSessionToken) {
         delete entry.realSessionToken
+        if (entry.sessionTokenVar) released.add(entry.sessionTokenVar)
+      } else if (entry.sessionTokenVar) {
+        stillPaired.add(entry.sessionTokenVar)
       }
     }
+    return [...released].filter(name => !stillPaired.has(name))
   }
 
   get size(): number {
@@ -263,15 +280,16 @@ export function createSigv4Planner(
   matches: HostMatcher,
 ): PlanSigv4 {
   const policies = resolveSigv4Policies(config)
-  return (method, requestTarget, headers, destHost) => {
+  return (method, requestTarget, headers, target) => {
     if (registry.size === 0) return undefined
     const detected = detectSigv4(headers, requestTarget)
     if (detected === null) return undefined
     const pair = registry.lookup(detected.accessKeyId)
     if (pair === undefined) return undefined
+    const canonical = canonicalizeHost(target.host) ?? target.host
     if (
       !pair.injectHostGroups.every(group =>
-        group.some(p => matches(destHost, p)),
+        group.some(p => matches({ host: canonical, port: target.port }, p)),
       )
     ) {
       return undefined

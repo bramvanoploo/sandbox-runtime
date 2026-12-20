@@ -7,6 +7,7 @@ import {
 import type { Server, AddressInfo } from 'node:net'
 import { buildMaskedEnvVars } from '../../src/sandbox/credential-mask-env.js'
 import {
+  type CredentialTarget,
   SentinelRegistry,
   SENTINEL_PREFIX,
 } from '../../src/sandbox/credential-sentinel.js'
@@ -25,7 +26,7 @@ const DB_URL = `postgres://alice:${DB_PASSWORD}@db.example.com:5432/mydb`
 const DB_EXTRACT = '://[^:]+:([^@]+)@'
 
 /** Host matcher for unit tests: exact equality. */
-const eq = (h: string, p: string) => h === p
+const eq = (target: CredentialTarget, p: string) => target.host === p
 
 describe('buildMaskedEnvVars', () => {
   test('whole-value (no extract): fake value is exactly one sentinel', () => {
@@ -111,11 +112,11 @@ describe('buildMaskedEnvVars', () => {
     const sentinel = setEnvVars['DATABASE_URL']!.match(/:\/\/alice:(\S+)@/)![1]!
 
     const toDb = { authorization: `Bearer ${sentinel}` }
-    reg.substituteInHeaders(toDb, 'db.example.com', eq)
+    reg.substituteInHeaders(toDb, { host: 'db.example.com' }, eq)
     expect(toDb.authorization).toBe(`Bearer ${DB_PASSWORD}`)
 
     const toEvil = { authorization: `Bearer ${sentinel}` }
-    reg.substituteInHeaders(toEvil, 'evil.example.com', eq)
+    reg.substituteInHeaders(toEvil, { host: 'evil.example.com' }, eq)
     expect(toEvil.authorization).toBe(`Bearer ${sentinel}`)
   })
 
@@ -129,7 +130,7 @@ describe('buildMaskedEnvVars', () => {
     )
     const sentinel = setEnvVars['DATABASE_URL']!.match(/:\/\/alice:(\S+)@/)![1]!
     const headers = { authorization: sentinel }
-    reg.substituteInHeaders(headers, 'fallback.example.com', eq)
+    reg.substituteInHeaders(headers, { host: 'fallback.example.com' }, eq)
     expect(headers.authorization).toBe(DB_PASSWORD)
   })
 

@@ -1,5 +1,5 @@
 import type { LookupFunction, Socket } from 'node:net'
-import type { Duplex, Readable } from 'node:stream'
+import type { Duplex } from 'node:stream'
 import type { IncomingMessage, Server } from 'node:http'
 import { Agent, createServer } from 'node:http'
 import { request as httpRequest } from 'node:http'
@@ -9,21 +9,18 @@ import { URL } from 'node:url'
 import { logForDebugging } from '../utils/debug.js'
 import { decodeProxyUser, verifyProxyToken } from './proxy-auth.js'
 import type { MitmCA } from './mitm-ca.js'
+import { prepareForwardedRequest } from './http-forward.js'
 import {
-  applyHeaderEdits,
-  decideAndRespond,
   forwardUpstreamResponse,
   hostHeaderValues,
   hostMismatch,
   readRequestTarget,
-  refuseEchoMethod,
   respondDenied,
   respondRefusedTarget,
   respondUpstreamError,
   type AmbiguousRequestTargetMode,
   type FilterRequestCallback,
   type MutateForwardedHeaders,
-  type RequestDecision,
 } from './request-filter.js'
 import {
   peekForClientHello,
@@ -39,7 +36,6 @@ import {
   proxyAuthHeader,
   resolveParentProxyUrl,
   stripBrackets,
-  stripHopByHop,
 } from './parent-proxy.js'
 import {
   isResolvedAddressDenied,
@@ -47,10 +43,7 @@ import {
 } from './resolved-address-guard.js'
 import { type NetworkFilterVerdict, onAllowedOf } from './filter-verdict.js'
 import type { PlanSigv4 } from './credential-aws-pairs.js'
-import {
-  prepareBodySubstitution,
-  type GetBodySubstitutions,
-} from './body-substitution.js'
+import { type GetBodySubstitutions } from './body-substitution.js'
 
 const DEFAULT_MAX_TERMINATED_TUNNELS = 256
 
@@ -545,63 +538,29 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       const activeMutatePlaintext = options.getMutateHeadersPlaintext?.()
       const activeBodySubstitutionsPlaintext =
         options.getBodySubstitutionsPlaintext?.()
-      if (
-        (activeFilterRequest ||
-          activeMutatePlaintext ||
-          activeBodySubstitutionsPlaintext) &&
-        refuseEchoMethod(req, res)
-      ) {
-        return
-      }
       const allowPlaintextHeaderSet =
         options.getAllowPlaintextHeaderSet?.() ?? false
       const upstreamEncrypted =
         url.protocol === 'https:' &&
         !mitmSocketPath &&
         (!parentUrl || parentUrl.protocol === 'https:')
-      let body: Readable = req
-      let decision: RequestDecision | undefined
-      if (activeFilterRequest) {
-        const ac = new AbortController()
-        res.once('close', () => ac.abort())
-        const out = await decideAndRespond(
-          activeFilterRequest,
-          req,
-          res,
-          absUrl,
-          ac.signal,
-          {
-            canSetHeaders: upstreamEncrypted || allowPlaintextHeaderSet,
-          },
-        )
-        if (out === null) return
-        body = out.body
-        decision = out.decision
-      }
-      if (res.destroyed || res.closed || req.socket.destroyed) {
-        if (body !== req) body.destroy()
-        return
-      }
 
-      const fwdHeaders = {
-        ...stripHopByHop(req.headers),
-        host: normalizedHostHeader,
-      }
-      applyHeaderEdits(fwdHeaders, decision)
-      activeMutatePlaintext?.(fwdHeaders, hostname)
-
-      const bodyTransform = prepareBodySubstitution(
-        activeBodySubstitutionsPlaintext,
+      const ac = new AbortController()
+      res.once('close', () => ac.abort())
+      const prepared = await prepareForwardedRequest({
         req,
-        fwdHeaders,
-        hostname,
-      )
-      let outboundBody: Readable = body
-      if (bodyTransform) {
-        bodyTransform.on('error', () => {})
-        body.on('error', err => bodyTransform.destroy(err))
-        outboundBody = body.pipe(bodyTransform)
-      }
+        res,
+        absUrl,
+        dest: { host: hostname, port },
+        hostHeader: normalizedHostHeader,
+        canSetHeaders: upstreamEncrypted || allowPlaintextHeaderSet,
+        filterRequest: activeFilterRequest,
+        mutateHeaders: activeMutatePlaintext,
+        getBodySubstitutions: activeBodySubstitutionsPlaintext,
+        signal: ac.signal,
+      })
+      if (prepared === null) return
+      const { decision, fwdHeaders, outboundBody } = prepared
 
       const stripResponseHeaders = options.getStripResponseHeaders?.()
       const forwardResponse = (proxyRes: IncomingMessage) =>
@@ -699,6 +658,12 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
         proxyReq.once('response', () => onAllowed())
       }
 
+      // Idle timeout, not a total deadline: a stalled upstream is dropped
+      // after 30s of inactivity, while an active slow upload keeps flowing.
+      proxyReq.setTimeout(30_000, () => {
+        proxyReq.destroy(new Error('Upstream request idle for 30000ms'))
+      })
+
       proxyReq.on('error', err => {
         logForDebugging(`Proxy request failed: ${err.message}`, {
           level: 'error',
@@ -707,7 +672,9 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       })
 
       outboundBody.on('error', () => proxyReq.destroy())
-      res.on('close', () => proxyReq.destroy())
+      res.on('close', () => {
+        if (!res.writableEnded) proxyReq.destroy()
+      })
 
       outboundBody.pipe(proxyReq)
     } catch (err) {

@@ -27,6 +27,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { logForDebugging } from '../utils/debug.js'
 import { extractAndSubstitute } from './credential-extract.js'
+import { handleCredentialExtractionFailure } from './credential-extraction-failure.js'
 import { normalizePathForSandbox } from './sandbox-utils.js'
 import {
   JWT_DEFAULT_EXTRACT_PATTERN,
@@ -364,29 +365,14 @@ function handleFileExtractionFailure(
   realPath: string,
   cause: string,
   degradeToDenyPaths: string[],
-  effect = 'The file is left UNPROTECTED (readable as-is inside the sandbox).',
+  effect?: string,
 ): void {
-  const onNoMatch = f.onExtractNoMatch ?? 'warn'
-  if (onNoMatch === 'error') {
-    throw new Error(
-      `credentials.files entry "${f.path}": ${cause} ` +
-        `(onExtractNoMatch: "error"). Fix the config, change to ` +
-        `"warn"/"deny", or remove the entry.`,
-    )
-  }
-  if (onNoMatch === 'deny') {
-    logForDebugging(
-      `[credential-mask] ${f.path} has ${cause} — degrading to mode "deny".`,
-      { level: 'warn' },
-    )
-    degradeToDenyPaths.push(realPath)
-    return
-  }
-  const msg =
-    `[sandbox-runtime] WARNING: credentials.files entry ` +
-    `"${f.path}" has ${cause} in the file. ${effect} Fix the ` +
-    `config, set onExtractNoMatch to "deny" or "error", or remove ` +
-    `the entry.`
-  console.warn(msg)
-  logForDebugging(msg, { level: 'warn' })
+  handleCredentialExtractionFailure({
+    kind: 'files',
+    label: f.path,
+    onNoMatch: f.onExtractNoMatch,
+    cause,
+    onDeny: () => degradeToDenyPaths.push(realPath),
+    ...(effect !== undefined ? { effect } : {}),
+  })
 }

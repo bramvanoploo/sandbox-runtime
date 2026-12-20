@@ -365,6 +365,9 @@ export function openConnectTunnel(opts: ConnectTunnelOptions): Promise<Socket> {
         settled = true
         cleanupAbort()
         sock.setTimeout(0)
+        // Keep a noop error listener across the await boundary until the caller
+        // attaches its own handler, so a TCP RST in that tick cannot crash Node.
+        sock.on('error', () => {})
         sock.removeListener('error', fail)
         sock.removeListener('close', onClose)
         resolve(sock)
@@ -548,6 +551,9 @@ export function dialDirect(
       s.setTimeout(0)
       s.removeListener('timeout', onTimeout)
       s.removeListener('connect', onConnect)
+      // Keep a noop error listener so neither s.destroy() nor the await gap
+      // before the caller attaches its handler can emit an uncaught 'error'.
+      s.on('error', () => {})
       s.removeListener('error', done)
       s.removeListener('close', onClose)
       if (err) {

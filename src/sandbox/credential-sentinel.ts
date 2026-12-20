@@ -14,8 +14,14 @@ import { logForDebugging } from '../utils/debug.js'
 
 export const SENTINEL_PREFIX = 'fake_value_'
 
-/** Predicate matching a destination host against one injectHosts pattern. */
-export type HostMatcher = (host: string, pattern: string) => boolean
+/** Canonical destination a forwarded request is headed to. */
+export interface CredentialTarget {
+  readonly host: string
+  readonly port?: number
+}
+
+/** Predicate matching a destination (host and optional port) against one injectHosts pattern. */
+export type HostMatcher = (target: CredentialTarget, pattern: string) => boolean
 
 // Matches any character disallowed in HTTP header values (control bytes
 // including CR/LF/NUL/DEL and non-Latin-1 code points > 0xff), matching
@@ -171,15 +177,17 @@ export class SentinelRegistry {
   }
 
   /**
-   * Names of the registered credentials whose `injectHosts` cover
-   * `destHost`. Diagnostic helper: the proxy uses it to warn when a host is
-   * exempted from TLS termination (so substitution can never run there) but
-   * a masked credential is configured for injection at it.
+   * Names of the registered credentials whose `injectHosts` cover `target`.
+   * Diagnostic helper: the proxy uses it to warn when a host is exempted from
+   * TLS termination (so substitution can never run there) but a masked
+   * credential is configured for injection at it.
    */
-  namesInjectableAt(destHost: string, matches: HostMatcher): string[] {
+  namesInjectableAt(target: CredentialTarget, matches: HostMatcher): string[] {
     const names: string[] = []
     for (const e of this.byName.values()) {
-      if (e.injectHosts.some(p => matches(destHost, p))) names.push(e.name)
+      if (e.injectHosts.some(p => matches(target, p))) {
+        names.push(e.name)
+      }
     }
     return names
   }
@@ -190,19 +198,19 @@ export class SentinelRegistry {
   }
 
   /**
-   * Byte pairs eligible for streaming body substitution at `destHost`.
+   * Byte pairs eligible for streaming body substitution at `target`.
    * Unlike header substitution, body values need not satisfy HTTP header
    * character restrictions — any UTF-8 string is valid in a request body.
    */
   bodySubstitutionsFor(
-    destHost: string,
+    target: CredentialTarget,
     matches: HostMatcher,
   ): Array<{ sentinel: Buffer; realValue: Buffer }> {
     if (this.bySentinel.size === 0) return []
     const out: Array<{ sentinel: Buffer; realValue: Buffer }> = []
     for (const e of this.bySentinel.values()) {
       if (!e.substitutable) continue
-      if (!e.injectHosts.some(p => matches(destHost, p))) continue
+      if (!e.injectHosts.some(p => matches(target, p))) continue
       out.push({
         sentinel: Buffer.from(e.sentinel, 'utf8'),
         realValue: Buffer.from(e.realValue, 'utf8'),
@@ -234,9 +242,9 @@ export class SentinelRegistry {
 
   /**
    * Replace registered sentinels found in `headers` with their real values,
-   * in place. Each sentinel substitutes only when `destHost` matches one of
+   * in place. Each sentinel substitutes only when `target` matches one of
    * THAT credential's `injectHosts` patterns (via `matches`); a sentinel
-   * whose host list does not cover `destHost` is left as the useless fake.
+   * whose host list does not cover `target` is left as the useless fake.
    *
    * Scans all header values rather than a fixed set — a sentinel showing up
    * anywhere is the substitution trigger, regardless of header name
@@ -247,18 +255,18 @@ export class SentinelRegistry {
    */
   substituteInHeaders(
     headers: IncomingHttpHeaders,
-    destHost: string,
+    target: CredentialTarget,
     matches: HostMatcher,
   ): void {
     if (this.bySentinel.size === 0) return
-    // Pre-filter eligible, header-safe entries for destHost once per request
+    // Pre-filter eligible, header-safe entries for target once per request
     // and split prefixed vs unprefixed sentinels so registering a single JWT
     // sentinel does not disable the SENTINEL_PREFIX fast path for all others.
     const prefixed: SentinelEntry[] = []
     const unprefixed: SentinelEntry[] = []
     for (const e of this.bySentinel.values()) {
       if (!e.substitutable || !e.headerSafe) continue
-      if (!e.injectHosts.some(p => matches(destHost, p))) continue
+      if (!e.injectHosts.some(p => matches(target, p))) continue
       if (e.hasPrefix) prefixed.push(e)
       else unprefixed.push(e)
     }

@@ -17,6 +17,7 @@ import { Readable } from 'node:stream'
 import { logForDebugging } from '../utils/debug.js'
 import { stripHopByHop } from './parent-proxy.js'
 import { isResolvedAddressDenied } from './resolved-address-guard.js'
+import type { CredentialTarget } from './credential-sentinel.js'
 
 export type AmbiguousRequestTargetMode = 'refuse' | 'asSpelled' | 'normalize'
 
@@ -61,14 +62,14 @@ export type FilterRequestCallback = (
  * Mutate the headers that will be sent upstream, in place.
  *
  * Runs after the allow/deny decision and hop-by-hop stripping, immediately
- * before the upstream request is built. `destHost` is the canonical
+ * before the upstream request is built. `target` carries the canonical
  * destination host (the CONNECT target on the TLS-terminated path, or the
  * absolute-URI host on the plain-HTTP path) — never the client-supplied
  * Host header, which is spoofable.
  */
 export type MutateForwardedHeaders = (
   headers: IncomingHttpHeaders,
-  destHost: string,
+  target: CredentialTarget,
 ) => void
 
 export const BODYLESS_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])

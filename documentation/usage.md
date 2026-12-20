@@ -131,5 +131,5 @@ See [`src/index.ts`](../src/index.ts) for the full export list.
 
 - **Jest:** Run `srt "jest --no-watchman"` — Watchman accesses files outside sandbox boundaries and triggers permission errors.
 - **zsh exit status (Linux):** Since the release after `v0.0.77`, network-restricted wraps preserve the wrapped command's exit status when `binShell` is `zsh` (earlier versions could report `0` on failure). `bash` and `dash` were unaffected.
-- **Linux `USER_NOTIF` & `allowAllUnixSockets`:** Because Linux filesystem violation monitoring runs inside `apply-seccomp`, `kind: 'filesystem'` violations are not emitted when `network.allowAllUnixSockets: true` (including when elevated by Linux `display`, PipeWire/PulseAudio, or `desktopPortals` capabilities); network proxy violations remain active.
+- **Linux `USER_NOTIF` & `allowAllUnixSockets`:** `allowAllUnixSockets: true` (including when elevated by Linux `display`, PipeWire/PulseAudio, or `desktopPortals` capabilities) only swaps Linux seccomp to the vsock-only BPF filter — `AF_UNIX` is lifted, `AF_VSOCK` and `io_uring_*` stay blocked, and `kind: 'filesystem'` violation monitoring stays active alongside network proxy violations.
 - **`zod` v4 in the same dependency tree:** The package depends on `zod` `^3.25.0` and imports `zod/v3`, keeping v3 compatibility when a host project resolves `zod` v4.

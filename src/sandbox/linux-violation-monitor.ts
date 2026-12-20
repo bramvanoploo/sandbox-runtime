@@ -12,6 +12,7 @@ import type {
 import type { IgnoreViolationsConfig } from './sandbox-config.js'
 import {
   decodeSandboxedCommand,
+  isAtOrUnder,
   normalizePathForSandbox,
   removeTrailingGlobSuffix,
 } from './sandbox-utils.js'
@@ -136,9 +137,6 @@ export function startLinuxSandboxViolationMonitor(
   const sockDir = mkdtempSync(join(tmpdir(), 'srt-obs-'))
   const sockPath = join(sockDir, `s${randomBytes(4).toString('hex')}.sock`)
 
-  const underPrefix = (p: string, prefix: string): boolean =>
-    p === prefix || p.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')
-
   const currentPolicy = () => {
     if (!opts.getPolicy) {
       return {
@@ -170,8 +168,8 @@ export function startLinuxSandboxViolationMonitor(
     allowWritePaths: string[],
     denyWritePaths: string[],
   ): boolean => {
-    if (denyWritePaths.some(d => underPrefix(normPath, d))) return true
-    return !allowWritePaths.some(a => underPrefix(normPath, a))
+    if (denyWritePaths.some(d => isAtOrUnder(normPath, d))) return true
+    return !allowWritePaths.some(a => isAtOrUnder(normPath, a))
   }
 
   const shouldIgnore = (

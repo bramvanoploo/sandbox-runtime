@@ -28,6 +28,23 @@ function realPath(p: string): string {
   }
 }
 
+describe('globToRegex negated char classes with leading hyphen', () => {
+  it('keeps leading hyphen literal in negated character classes', () => {
+    const reBang = new RegExp(globToRegex('/tmp/[!-!]foo'))
+    expect(reBang.test('/tmp/xfoo')).toBe(true)
+    expect(reBang.test('/tmp/-foo')).toBe(false)
+    expect(reBang.test('/tmp/!foo')).toBe(false)
+    expect(reBang.test('/tmp//foo')).toBe(false)
+
+    const reA = new RegExp(globToRegex('/tmp/[!-a]foo'))
+    expect(reA.test('/tmp/0foo')).toBe(true)
+    expect(reA.test('/tmp/Zfoo')).toBe(true)
+    expect(reA.test('/tmp/-foo')).toBe(false)
+    expect(reA.test('/tmp/afoo')).toBe(false)
+    expect(reA.test('/tmp//foo')).toBe(false)
+  })
+})
+
 // ============================================================================
 // Tests for expandGlobPattern()
 // ============================================================================

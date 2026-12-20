@@ -18,6 +18,7 @@
 import { randomUUID } from 'node:crypto'
 import { logForDebugging } from '../utils/debug.js'
 import { maskJwtClaims, mintFakeJwt, verifyJwt } from './credential-decode.js'
+import { handleCredentialExtractionFailure } from './credential-extraction-failure.js'
 import { extractAndSubstitute } from './credential-extract.js'
 import type { CredentialEnvVarConfig } from './sandbox-config.js'
 import type { SentinelRegistry } from './credential-sentinel.js'
@@ -46,44 +47,24 @@ export interface MaskedEnvBuildResult {
 
 /**
  * Applies the entry's `onExtractNoMatch` policy when a mask entry's
- * credential could not be extracted or verified: `extract` matched
- * nothing, or a `decode: "jwt"` value did not verify as a JWT. `cause`
- * names the failure for the warning/error text; `effect` describes what
- * happens to the protected content in the warning text (default: the
- * whole variable is unprotected). Returns the resolved policy (default
- * "warn") so callers branch on the outcome instead of re-reading the
- * config — "error" throws, "deny" pushed the name into
- * `degradeToUnsetNames`.
+ * credential could not be extracted or verified. `effect` overrides the
+ * default warn-text effect sentence. Returns the resolved policy (default
+ * "warn") so callers branch on the outcome instead of re-reading the config.
  */
 function handleExtractionFailure(
   v: CredentialEnvVarConfig,
   cause: string,
   degradeToUnsetNames: string[],
-  effect = 'The variable is left UNPROTECTED (visible as-is inside the sandbox).',
+  effect?: string,
 ): 'warn' | 'deny' | 'error' {
-  const onNoMatch = v.onExtractNoMatch ?? 'warn'
-  if (onNoMatch === 'error') {
-    throw new Error(
-      `credentials.envVars entry "${v.name}": ${cause} ` +
-        `(onExtractNoMatch: "error"). Fix the config, change to ` +
-        `"warn"/"deny", or remove the entry.`,
-    )
-  }
-  if (onNoMatch === 'deny') {
-    logForDebugging(
-      `[credential-mask] ${v.name} has ${cause} — unsetting the variable.`,
-      { level: 'warn' },
-    )
-    degradeToUnsetNames.push(v.name)
-    return onNoMatch
-  }
-  const msg =
-    `[sandbox-runtime] WARNING: credentials.envVars entry ` +
-    `"${v.name}" has ${cause}. ${effect} Fix the config, ` +
-    `set onExtractNoMatch to "deny" or "error", or remove the entry.`
-  console.warn(msg)
-  logForDebugging(msg, { level: 'warn' })
-  return onNoMatch
+  return handleCredentialExtractionFailure({
+    kind: 'envVars',
+    label: v.name,
+    onNoMatch: v.onExtractNoMatch,
+    cause,
+    onDeny: () => degradeToUnsetNames.push(v.name),
+    ...(effect !== undefined ? { effect } : {}),
+  })
 }
 
 function maskJwtValue(

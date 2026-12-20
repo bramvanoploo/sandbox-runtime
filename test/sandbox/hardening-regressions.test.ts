@@ -21,7 +21,10 @@ import { connect as tlsConnect } from 'node:tls'
 import { createMitmCA, disposeMitmCASync } from '../../src/sandbox/mitm-ca.js'
 import { mintLeafCert } from '../../src/sandbox/mitm-leaf.js'
 import { createHttpProxyServer } from '../../src/sandbox/http-proxy.js'
-import { SentinelRegistry } from '../../src/sandbox/credential-sentinel.js'
+import {
+  SentinelRegistry,
+  type HostMatcher,
+} from '../../src/sandbox/credential-sentinel.js'
 import {
   MaskedFileStore,
   buildMaskedFileBinds,
@@ -45,6 +48,10 @@ import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-uti
 import { startLinuxSandboxViolationMonitor } from '../../src/sandbox/linux-violation-monitor.js'
 import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import { isLinux } from '../helpers/platform.js'
+
+/** matchesDomainPattern as a HostMatcher (these tests ignore port). */
+const dm: HostMatcher = (target, pattern) =>
+  matchesDomainPattern(target.host, pattern)
 
 const scratchDirs: string[] = []
 function makeScratch(prefix = 'srt-harden-'): string {
@@ -87,11 +94,15 @@ describe('MITM CA security hardening', () => {
   test('rejects mismatched CA cert and key pairs', () => {
     const ca1 = createMitmCA({})
     const ca2 = createMitmCA({})
+    const dir = mkdtempSync(join(tmpdir(), 'srt-mismatch-'))
+    const ca2KeyPath = join(dir, 'ca2.key')
+    writeFileSync(ca2KeyPath, ca2.keyPem, { mode: 0o600 })
     try {
       expect(() =>
-        createMitmCA({ caCertPath: ca1.certPath, caKeyPath: ca2.keyPath }),
+        createMitmCA({ caCertPath: ca1.certPath, caKeyPath: ca2KeyPath }),
       ).toThrow(/does not match private key/)
     } finally {
+      rmSync(dir, { recursive: true, force: true })
       disposeMitmCASync(ca1)
       disposeMitmCASync(ca2)
     }
@@ -235,8 +246,8 @@ describe('HTTP proxy, request-filter & credential sentinel hardening', () => {
         seenByFilter = req.headers.get('set-cookie')
         return { action: 'allow' }
       },
-      getMutateHeadersPlaintext: () => (headers, host) => {
-        reg.substituteInHeaders(headers, host, matchesDomainPattern)
+      getMutateHeadersPlaintext: () => (headers, target) => {
+        reg.substituteInHeaders(headers, target, dm)
       },
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', r))
@@ -332,7 +343,7 @@ describe('HTTP proxy, request-filter & credential sentinel hardening', () => {
       'api.example.com',
     ])
     const headers: Record<string, string> = { authorization: `Bearer ${bad}` }
-    reg.substituteInHeaders(headers, 'api.example.com', matchesDomainPattern)
+    reg.substituteInHeaders(headers, { host: 'api.example.com' }, dm)
     // Must not inject non-Latin1 secret (would crash Node httpRequest with ERR_INVALID_CHAR)
     expect(headers.authorization).toBe(`Bearer ${bad}`)
 
@@ -704,11 +715,11 @@ describe('Core, CLI, temp-dir, glob, and violation monitor hardening', () => {
           ([, real]) => real === 'env-secret-456',
         )![0]
         const hdrsB: Record<string, string> = { authorization: envSentinel }
-        reg.substituteInHeaders(hdrsB, 'b.example.com', matchesDomainPattern)
+        reg.substituteInHeaders(hdrsB, { host: 'b.example.com' }, dm)
         expect(hdrsB.authorization).toBe(envSentinel)
 
         const hdrsA: Record<string, string> = { authorization: envSentinel }
-        reg.substituteInHeaders(hdrsA, 'a.example.com', matchesDomainPattern)
+        reg.substituteInHeaders(hdrsA, { host: 'a.example.com' }, dm)
         expect(hdrsA.authorization).toBe('env-secret-456')
 
         await mgr.reset()

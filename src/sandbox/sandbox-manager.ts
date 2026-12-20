@@ -3,16 +3,14 @@ import { type NetworkFilterVerdict } from './filter-verdict.js'
 import { createSocksProxyServer } from './socks-proxy.js'
 import type { SocksProxyWrapper } from './socks-proxy.js'
 import { createMuxProxyServer, type MuxProxyServer } from './mux-proxy.js'
-import { SentinelRegistry } from './credential-sentinel.js'
+import { SentinelRegistry, type HostMatcher } from './credential-sentinel.js'
 import {
-  AWS_ACCESS_KEY_ID_VAR,
-  AWS_SECRET_ACCESS_KEY_VAR,
-  AWS_SESSION_TOKEN_VAR,
   AwsPairRegistry,
   createSigv4Planner,
   registerAwsPairs,
   type PlanSigv4,
 } from './credential-aws-pairs.js'
+import { syncCredentialsOnUpdateConfig } from './credential-sync.js'
 import type { GetBodySubstitutions } from './body-substitution.js'
 import {
   MaskedFileStore,
@@ -26,6 +24,12 @@ import * as fs from 'fs'
 import { randomBytes } from 'node:crypto'
 import type { LookupFunction } from 'node:net'
 import {
+  CapabilitiesConfigSchema,
+  CredentialsConfigSchema,
+  FilesystemConfigSchema,
+  GitConfigSchema,
+  IgnoreViolationsConfigSchema,
+  NetworkConfigSchema,
   SandboxRuntimeConfigSchema,
   hasMaskedCredentials,
 } from './sandbox-config.js'
@@ -72,7 +76,6 @@ import {
   encodeSandboxedCommand,
   removeTrailingGlobSuffix,
   expandGlobPattern,
-  normalizePathForSandbox,
 } from './sandbox-utils.js'
 import {
   hasNameReading,
@@ -118,7 +121,7 @@ interface HostNetworkManagerContext {
   linuxBridge: LinuxNetworkBridgeContext | undefined
 }
 
-const cleanupHandlers = new Map<() => Promise<void>, () => Promise<void>>()
+const cleanupHandlers = new Map<() => Promise<void>, () => void>()
 let exitListenerRegistered = false
 let sigintListenerRegistered = false
 let sigtermListenerRegistered = false
@@ -138,8 +141,16 @@ function cleanupManagers(signal?: NodeJS.Signals): void {
 
 function cleanupManagersOnExit(): void {
   exitListenerRegistered = false
-  // Exit handlers cannot await initialization before releasing resources.
-  void runCleanupHandlers([...cleanupHandlers.values()])
+  // Exit handlers run synchronously — Node exits before any awaited promise settles.
+  for (const cleanupOnExit of cleanupHandlers.values()) {
+    try {
+      cleanupOnExit()
+    } catch (error) {
+      logForDebugging(`Sandbox exit cleanup failed: ${error}`, {
+        level: 'error',
+      })
+    }
+  }
 }
 
 function runCleanupHandlers(
@@ -154,19 +165,22 @@ function runCleanupHandlers(
 
 function registerCleanup(
   cleanup: () => Promise<void>,
-  cleanupOnExit: () => Promise<void>,
+  cleanupOnExit: () => void,
+  registerSignalHandlers = true,
 ): void {
   if (!exitListenerRegistered) {
     process.once('exit', cleanupManagersOnExit)
     exitListenerRegistered = true
   }
-  if (!sigintListenerRegistered) {
-    process.once('SIGINT', cleanupManagers)
-    sigintListenerRegistered = true
-  }
-  if (!sigtermListenerRegistered) {
-    process.once('SIGTERM', cleanupManagers)
-    sigtermListenerRegistered = true
+  if (registerSignalHandlers) {
+    if (!sigintListenerRegistered) {
+      process.once('SIGINT', cleanupManagers)
+      sigintListenerRegistered = true
+    }
+    if (!sigtermListenerRegistered) {
+      process.once('SIGTERM', cleanupManagers)
+      sigtermListenerRegistered = true
+    }
   }
   cleanupHandlers.set(cleanup, cleanupOnExit)
 }
@@ -285,11 +299,22 @@ function stableConfigKey(cfg: SandboxRuntimeConfig): string {
   return canonicalJson({ ...cfg, network: restNetwork })
 }
 
+export interface InitializeOptions {
+  /**
+   * Register process-level SIGINT/SIGTERM handlers that reset this manager
+   * immediately on signal. Defaults to `true`. Set to `false` when the caller
+   * (e.g. `srt` CLI) wants to forward signals to a child process and call
+   * `reset()` only after the child exits.
+   */
+  registerSignalHandlers?: boolean
+}
+
 export interface ISandboxManager {
   initialize(
     runtimeConfig: SandboxRuntimeConfig,
     sandboxAskCallback?: SandboxAskCallback,
     enableLogMonitor?: boolean,
+    options?: InitializeOptions,
   ): Promise<void>
   isSupportedPlatform(): boolean
   isSandboxingEnabled(): boolean
@@ -663,6 +688,24 @@ export function createSandboxManager(): ISandboxManager {
           : `User denied: ${host}:${port}${customReason ? ` (${customReason})` : ''}`,
       )
       if (userAllowed) {
+        // Re-check config after awaiting the host callback: a live updateConfig()
+        // or reset() may have revoked or denied this destination while pending.
+        if (!config) {
+          return { allowed: false, reason: 'allowlist' }
+        }
+        const postDenied = config.network.deniedDomains.find(p =>
+          matchesNetworkRule(canonicalHost, port, p),
+        )
+        if (postDenied !== undefined) {
+          recordNetworkViolation(
+            canonicalHost,
+            port,
+            'denied',
+            undefined,
+            commandId,
+          )
+          return { allowed: false, reason: 'denied' }
+        }
         return allowVerdict({
           host: canonicalHost,
           port,
@@ -740,25 +783,30 @@ export function createSandboxManager(): ISandboxManager {
       createResolvedAddressGuard(resolvedAddressGuardOptions())
     ).lookupFor(port)
 
+  const matchCredentialHost: HostMatcher = (target, pattern) =>
+    target.port !== undefined
+      ? matchesNetworkRule(target.host, target.port, pattern)
+      : matchesDomainPattern(target.host, pattern)
+
   function buildCredentialInjector(): MutateForwardedHeaders | undefined {
     if (!config?.credentials && sentinelRegistry.size === 0) return undefined
-    return (headers, destHost) => {
-      const canonical = canonicalizeHost(destHost) ?? destHost
+    return (headers, target) => {
+      const canonical = canonicalizeHost(target.host) ?? target.host
       sentinelRegistry.substituteInHeaders(
         headers,
-        canonical,
-        matchesDomainPattern,
+        { host: canonical, port: target.port },
+        matchCredentialHost,
       )
     }
   }
 
   function buildBodySubstitutions(): GetBodySubstitutions | undefined {
     if (!config?.credentials && sentinelRegistry.size === 0) return undefined
-    return destHost => {
-      const canonical = canonicalizeHost(destHost) ?? destHost
+    return target => {
+      const canonical = canonicalizeHost(target.host) ?? target.host
       return sentinelRegistry.bodySubstitutionsFor(
-        canonical,
-        matchesDomainPattern,
+        { host: canonical, port: target.port },
+        matchCredentialHost,
       )
     }
   }
@@ -768,7 +816,7 @@ export function createSandboxManager(): ISandboxManager {
     return createSigv4Planner(
       awsPairRegistry,
       config?.credentials?.sigv4,
-      matchesDomainPattern,
+      matchCredentialHost,
     )
   }
 
@@ -817,8 +865,8 @@ export function createSandboxManager(): ISandboxManager {
       // ones (e.g. default injectHosts = allowedDomains) at the moment they
       // actually bite.
       const masked = sentinelRegistry.namesInjectableAt(
-        canonicalHost,
-        matchesDomainPattern,
+        { host: canonicalHost },
+        (target, pattern) => matchesDomainPattern(target.host, pattern),
       )
       if (masked.length > 0) {
         logForDebugging(
@@ -915,6 +963,7 @@ export function createSandboxManager(): ISandboxManager {
     runtimeConfig: SandboxRuntimeConfig,
     sandboxAskCallback?: SandboxAskCallback,
     enableLogMonitor = false,
+    options?: InitializeOptions,
   ): Promise<void> {
     if (resetPromise) await resetPromise
 
@@ -1049,7 +1098,11 @@ export function createSandboxManager(): ISandboxManager {
           logForDebugging('Started Linux seccomp violation monitor')
         }
 
-        registerCleanup(reset, resetSession)
+        registerCleanup(
+          reset,
+          cleanupSessionSync,
+          options?.registerSignalHandlers ?? true,
+        )
 
         if (config.network.disabled) {
           proxyAuthToken = undefined
@@ -1500,6 +1553,38 @@ export function createSandboxManager(): ISandboxManager {
     if (!initialized && initializationPromise) {
       await initializationPromise
     }
+    if (customConfig !== undefined) {
+      // Validate per-call overrides so malformed env var names or device paths
+      // cannot bypass the schema checks enforced by initialize().
+      if (customConfig.network !== undefined) {
+        NetworkConfigSchema.parse(customConfig.network)
+      }
+      if (customConfig.filesystem !== undefined) {
+        FilesystemConfigSchema.parse(customConfig.filesystem)
+      }
+      if (customConfig.git !== undefined) {
+        GitConfigSchema.parse(customConfig.git)
+      }
+      if (customConfig.capabilities !== undefined) {
+        CapabilitiesConfigSchema.parse(customConfig.capabilities)
+      }
+      if (customConfig.credentials !== undefined) {
+        const parsedCreds = CredentialsConfigSchema.parse(
+          customConfig.credentials,
+        )
+        if (
+          hasMaskedCredentials(parsedCreds) ||
+          (parsedCreds.awsPairs?.length ?? 0) > 0
+        ) {
+          throw new Error(
+            'Per-command customConfig.credentials cannot enable mode "mask" or awsPairs; configure masked credentials via initialize() or updateConfig() instead.',
+          )
+        }
+      }
+      if (customConfig.ignoreViolations !== undefined) {
+        IgnoreViolationsConfigSchema.parse(customConfig.ignoreViolations)
+      }
+    }
     const platform = getPlatform()
 
     if (options?.commandId) assertCommandIdEncodable(options.commandId)
@@ -1654,9 +1739,11 @@ export function createSandboxManager(): ISandboxManager {
       // Keep the MITM CA private key unreadable from inside the sandbox even
       // when its parent temp dir or user-supplied location is otherwise readable.
       if (mitmCA) {
-        expandedDenyRead.push(mitmCA.keyPath)
-        if (mitmCA.ephemeral) {
-          expandedDenyRead.push(dirname(mitmCA.keyPath))
+        if (mitmCA.keyPath) {
+          expandedDenyRead.push(mitmCA.keyPath)
+          if (mitmCA.ephemeral) {
+            expandedDenyRead.push(dirname(mitmCA.keyPath))
+          }
         }
         expandedAllowRead.push(mitmCA.certPath, mitmCA.trustBundlePath)
       }
@@ -1934,95 +2021,12 @@ export function createSandboxManager(): ISandboxManager {
     }
     // Prune removed/downgraded credentials and update injectHosts on surviving
     // entries so narrowing injectHosts takes effect immediately on live proxies.
-    if (!config.credentials) {
-      sentinelRegistry.clear()
-      awsPairRegistry.clear()
-    } else {
-      const envInjectByName = new Map<string, readonly string[]>()
-      const wholeValueEnvInjectByName = new Map<string, readonly string[]>()
-      for (const v of config.credentials.envVars ?? []) {
-        if (v.mode === 'mask') {
-          const hosts = v.injectHosts ?? config.network.allowedDomains
-          envInjectByName.set(v.name, hosts)
-          if (v.extract === undefined && v.decode === undefined) {
-            wholeValueEnvInjectByName.set(v.name, hosts)
-          }
-        }
-      }
-      const fileInjectByPath = new Map<string, readonly string[]>()
-      for (const f of config.credentials.files ?? []) {
-        if (f.mode === 'mask') {
-          fileInjectByPath.set(
-            normalizePathForSandbox(f.path),
-            f.injectHosts ?? config.network.allowedDomains,
-          )
-        }
-      }
-      const stripCaptureSuffix = (s: string): string =>
-        s.replace(/#(?:jwt\d+\.[^#]+|\d+)$/, '')
-      const resolveInjectHosts = (
-        entryName: string,
-      ): readonly string[] | undefined => {
-        if (entryName.startsWith('env:')) {
-          const rest = entryName.slice(4)
-          const hashIdx = rest.indexOf('#')
-          const base = hashIdx === -1 ? rest : rest.slice(0, hashIdx)
-          return envInjectByName.get(base)
-        }
-        if (entryName.startsWith('file:')) {
-          const base = stripCaptureSuffix(entryName.slice(5))
-          return fileInjectByPath.get(base)
-        }
-        return envInjectByName.get(entryName)
-      }
-      sentinelRegistry.prune(
-        entryName => resolveInjectHosts(entryName) !== undefined,
-      )
-      sentinelRegistry.updateInjectHosts(resolveInjectHosts)
-
-      const explicitPairs = config.credentials.awsPairs ?? []
-      const explicitNames = new Set(
-        explicitPairs.flatMap(p => [
-          p.accessKeyIdVar,
-          p.secretAccessKeyVar,
-          ...(p.sessionTokenVar ? [p.sessionTokenVar] : []),
-        ]),
-      )
-      const conventionalAllowed = ![
-        AWS_ACCESS_KEY_ID_VAR,
-        AWS_SECRET_ACCESS_KEY_VAR,
-        AWS_SESSION_TOKEN_VAR,
-      ].some(n => explicitNames.has(n))
-      awsPairRegistry.sync(entry => {
-        const specActive = entry.explicit
-          ? explicitPairs.some(
-              p =>
-                p.accessKeyIdVar === entry.name &&
-                p.secretAccessKeyVar === entry.secretAccessKeyVar &&
-                p.sessionTokenVar === entry.sessionTokenVar,
-            )
-          : conventionalAllowed &&
-            entry.name === AWS_ACCESS_KEY_ID_VAR &&
-            entry.secretAccessKeyVar === AWS_SECRET_ACCESS_KEY_VAR
-        if (!specActive) return undefined
-        const akidHosts = wholeValueEnvInjectByName.get(entry.name)
-        const secretHosts = wholeValueEnvInjectByName.get(
-          entry.secretAccessKeyVar,
-        )
-        if (!akidHosts || !secretHosts) return undefined
-        const sessionHosts = entry.sessionTokenVar
-          ? wholeValueEnvInjectByName.get(entry.sessionTokenVar)
-          : undefined
-        const keepSessionToken =
-          entry.realSessionToken !== undefined && sessionHosts !== undefined
-        return {
-          injectHostGroups: keepSessionToken
-            ? [akidHosts, secretHosts, sessionHosts!]
-            : [akidHosts, secretHosts],
-          keepSessionToken,
-        }
-      })
-    }
+    syncCredentialsOnUpdateConfig(
+      config.credentials,
+      config.network.allowedDomains,
+      sentinelRegistry,
+      awsPairRegistry,
+    )
     // Recompute monitor device allowlist and re-resolve parent proxy so
     // hot-reload picks up changes. The proxy servers read `parentProxy` per
     // request through a getter, so the new value applies to running sessions
@@ -2170,6 +2174,75 @@ export function createSandboxManager(): ISandboxManager {
       resetPromise = undefined
     })
     return resetPromise
+  }
+
+  /**
+   * Synchronous teardown used by `process.once('exit')`, where awaited promises
+   * never run before the process terminates.
+   */
+  function cleanupSessionSync(): void {
+    unregisterCleanup(reset)
+    cleanupBwrapMountPoints({ completed: false })
+    sentinelRegistry.clear()
+    awsPairRegistry.clear()
+    commandNetworkLists.clear()
+    commandTextByKey.clear()
+    networkAllowedListeners.clear()
+    resolvedAddressGuard = undefined
+    inFlightInitFingerprint = undefined
+    maskedFileStore.dispose()
+    if (mitmCA) {
+      disposeMitmCASync(mitmCA)
+      mitmCA = undefined
+    }
+    if (logMonitorShutdown) {
+      logMonitorShutdown()
+      logMonitorShutdown = undefined
+    }
+    if (linuxMonitor) {
+      linuxMonitor.stop()
+      linuxMonitor = undefined
+    }
+    if (managerContext?.linuxBridge) {
+      const {
+        bridgeDir,
+        httpSocketPath,
+        socksSocketPath,
+        httpBridgeProcess,
+        socksBridgeProcess,
+        loopbackRelays,
+      } = managerContext.linuxBridge
+      for (const proc of [
+        httpBridgeProcess,
+        socksBridgeProcess,
+        ...loopbackRelays.map(r => r.process),
+      ]) {
+        try {
+          if (proc.pid && proc.exitCode === null && proc.signalCode === null) {
+            proc.kill('SIGKILL')
+          }
+        } catch {
+          // Process may already be gone
+        }
+      }
+      if (bridgeDir) {
+        try {
+          fs.rmSync(bridgeDir, { recursive: true, force: true })
+        } catch {
+          // Best-effort exit cleanup
+        }
+      } else {
+        for (const p of [httpSocketPath, socksSocketPath]) {
+          if (p) {
+            try {
+              fs.rmSync(p, { force: true })
+            } catch {
+              // Best-effort exit cleanup
+            }
+          }
+        }
+      }
+    }
   }
 
   async function resetSession(): Promise<void> {

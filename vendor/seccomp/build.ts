@@ -68,10 +68,14 @@ try {
   ])
 
   const bpf: Record<string, Buffer> = {}
+  const vsockBpf: Record<string, Buffer> = {}
   for (const target of ['x86_64', 'aarch64']) {
     const tmp = join(workDir, target + '.bpf')
     run([gen, tmp, target])
     bpf[target] = readFileSync(tmp)
+    const vsockTmp = join(workDir, target + '-vsock.bpf')
+    run([gen, '--allow-unix', vsockTmp, target])
+    vsockBpf[target] = readFileSync(vsockTmp)
   }
 
   const header = join(workDir, 'unix-block-bpf.h')
@@ -81,9 +85,15 @@ try {
       'static const unsigned char unix_block_bpf[] = {\n' +
       toCArray(bpf.x86_64) +
       '\n};\n' +
+      'static const unsigned char vsock_block_bpf[] = {\n' +
+      toCArray(vsockBpf.x86_64) +
+      '\n};\n' +
       '#elif defined(__aarch64__)\n' +
       'static const unsigned char unix_block_bpf[] = {\n' +
       toCArray(bpf.aarch64) +
+      '\n};\n' +
+      'static const unsigned char vsock_block_bpf[] = {\n' +
+      toCArray(vsockBpf.aarch64) +
       '\n};\n' +
       '#else\n' +
       '#error "unsupported architecture for unix-block BPF filter"\n' +

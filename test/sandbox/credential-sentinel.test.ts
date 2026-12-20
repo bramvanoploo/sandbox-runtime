@@ -1,5 +1,8 @@
 import { describe, test, expect, spyOn } from 'bun:test'
-import { SentinelRegistry } from '../../src/sandbox/credential-sentinel.js'
+import {
+  SentinelRegistry,
+  type CredentialTarget,
+} from '../../src/sandbox/credential-sentinel.js'
 import { mintFakeJwt } from '../../src/sandbox/credential-decode.js'
 
 /**
@@ -8,7 +11,7 @@ import { mintFakeJwt } from '../../src/sandbox/credential-decode.js'
  * (session-teardown entry dropping, including the fast-path flag recompute).
  */
 
-const eq = (h: string, p: string) => h === p
+const eq = (target: CredentialTarget, p: string) => target.host === p
 const REAL_JWT =
   'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.' +
   'eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.' +
@@ -21,9 +24,9 @@ describe('SentinelRegistry.namesInjectableAt', () => {
     reg.register('b', 'real-b', ['other.com', 'api.x.com'])
     reg.register('c', 'real-c', ['evil.com'])
 
-    expect(reg.namesInjectableAt('api.x.com', eq)).toEqual(['a', 'b'])
-    expect(reg.namesInjectableAt('evil.com', eq)).toEqual(['c'])
-    expect(reg.namesInjectableAt('nobody.com', eq)).toEqual([])
+    expect(reg.namesInjectableAt({ host: 'api.x.com' }, eq)).toEqual(['a', 'b'])
+    expect(reg.namesInjectableAt({ host: 'evil.com' }, eq)).toEqual(['c'])
+    expect(reg.namesInjectableAt({ host: 'nobody.com' }, eq)).toEqual([])
   })
 })
 
@@ -50,7 +53,7 @@ describe('SentinelRegistry.prune', () => {
     expect(reg.size).toBe(1)
     expect(reg.lookupReal(keep)).toBe('real-keep')
     expect(reg.lookupReal(drop)).toBeUndefined()
-    expect(reg.namesInjectableAt('api.x.com', eq)).toEqual(['keep'])
+    expect(reg.namesInjectableAt({ host: 'api.x.com' }, eq)).toEqual(['keep'])
   })
 
   test('recomputes the fast-path flag when only a JWT sentinel remains', () => {
@@ -67,7 +70,7 @@ describe('SentinelRegistry.prune', () => {
 
     // …and the slow per-entry path still substitutes it correctly.
     const headers = { authorization: `Bearer ${jwt}` }
-    reg.substituteInHeaders(headers, 'api.x.com', eq)
+    reg.substituteInHeaders(headers, { host: 'api.x.com' }, eq)
     expect(headers.authorization).toBe(`Bearer ${REAL_JWT}`)
   })
 
@@ -83,7 +86,7 @@ describe('SentinelRegistry.prune', () => {
     expect(reg.size).toBe(1)
 
     const headers = { authorization: `Bearer ${plain}` }
-    reg.substituteInHeaders(headers, 'api.x.com', eq)
+    reg.substituteInHeaders(headers, { host: 'api.x.com' }, eq)
     expect(headers.authorization).toBe('Bearer real-plain')
   })
 })

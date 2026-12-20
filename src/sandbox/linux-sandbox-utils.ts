@@ -13,6 +13,8 @@ import {
   encodeSandboxedCommand,
   expandGlobPattern,
   generateProxyEnvVars,
+  isAtOrUnder,
+  isStrictlyUnder,
   isSymlinkOutsideBoundary,
   normalizePathForSandbox,
 } from './sandbox-utils.js'
@@ -157,18 +159,18 @@ export interface LinuxSandboxParams {
   observeSocketPath?: string
 }
 
-/** True if `p` equals `prefix` or is a descendant of `prefix` (handles `'/'`). */
-function isAtOrUnder(p: string, prefix: string): boolean {
-  if (p === prefix) return true
-  const sep = prefix === '/' ? '/' : prefix + '/'
-  return p.startsWith(sep)
-}
-
-/** True if `p` is strictly deeper than `prefix` (handles `'/'`). */
-function isStrictlyUnder(p: string, prefix: string): boolean {
-  if (p === prefix) return false
-  const sep = prefix === '/' ? '/' : prefix + '/'
-  return p.startsWith(sep)
+function expandTmpfsAliases(
+  tmpfsAliases: Map<string, string[]>,
+  dir: string,
+  paths: string[],
+): string[] {
+  const aliases = tmpfsAliases.get(dir) ?? []
+  const translated = aliases.flatMap(alias =>
+    paths
+      .filter(p => isAtOrUnder(p, alias))
+      .map(p => dir + p.slice(alias.length)),
+  )
+  return translated.length ? [...new Set([...paths, ...translated])] : paths
 }
 
 /**
@@ -810,21 +812,26 @@ export async function initializeLinuxNetworkBridge(
     loopbackRelays.push({ port: relay.port, socketPath, process: proc })
   }
 
-  // Wait for both sockets to be ready
+  // Wait for both sockets and all loopback relays to be ready
   const maxAttempts = 5
+  const isProcDead = (p: ChildProcess): boolean =>
+    !p.pid || p.exitCode !== null || p.signalCode !== null
   for (let i = 0; i < maxAttempts; i++) {
-    const httpDead =
-      !httpBridgeProcess.pid ||
-      httpBridgeProcess.exitCode !== null ||
-      httpBridgeProcess.signalCode !== null
-    const socksDead =
-      !socksBridgeProcess.pid ||
-      socksBridgeProcess.exitCode !== null ||
-      socksBridgeProcess.signalCode !== null
-    if (httpDead || socksDead) {
+    const httpDead = isProcDead(httpBridgeProcess)
+    const socksDead = isProcDead(socksBridgeProcess)
+    const relayDead = loopbackRelays.some(relay => isProcDead(relay.process))
+    if (httpDead || socksDead || relayDead) {
       cleanupFailedBridge(
-        [httpBridgeProcess, socksBridgeProcess],
-        [httpSocketPath, socksSockPath],
+        [
+          httpBridgeProcess,
+          socksBridgeProcess,
+          ...loopbackRelays.map(r => r.process),
+        ],
+        [
+          httpSocketPath,
+          socksSockPath,
+          ...loopbackRelays.map(r => r.socketPath),
+        ],
         bridgeDir,
       )
       throw new Error('Linux bridge process died unexpectedly')
@@ -848,8 +855,16 @@ export async function initializeLinuxNetworkBridge(
 
     if (i === maxAttempts - 1) {
       cleanupFailedBridge(
-        [httpBridgeProcess, socksBridgeProcess],
-        [httpSocketPath, socksSockPath],
+        [
+          httpBridgeProcess,
+          socksBridgeProcess,
+          ...loopbackRelays.map(r => r.process),
+        ],
+        [
+          httpSocketPath,
+          socksSockPath,
+          ...loopbackRelays.map(r => r.socketPath),
+        ],
         bridgeDir,
       )
       throw new Error(
@@ -1165,8 +1180,7 @@ export function linuxGetGitMandatoryDenyPaths(
     addPath(path.join(resolved, 'hooks'))
     if (!allowGitConfig) {
       addPath(path.join(resolved, 'config'))
-      const wtConfig = path.join(resolved, 'config.worktree')
-      if (fs.existsSync(wtConfig)) addPath(wtConfig)
+      addPath(path.join(resolved, 'config.worktree'))
     }
 
     // Protect worktree gitdirs under `.git/worktrees/*`
@@ -1256,6 +1270,34 @@ export function linuxGetGitMandatoryDenyPaths(
         } catch {
           // No commondir
         }
+      }
+    } else if (st.isSymbolicLink()) {
+      // Symlinked `.git`: protect the symlink itself and follow it to protect
+      // the target gitdir (or gitdir pointer target + commondir).
+      addPath(dotGit)
+      try {
+        const realTarget = fs.realpathSync(dotGit)
+        const targetSt = fs.statSync(realTarget)
+        if (targetSt.isDirectory()) {
+          addGitDir(realTarget)
+        } else if (targetSt.isFile()) {
+          const gitDir = readGitPointerDir(realTarget)
+          if (gitDir) {
+            addGitDir(gitDir)
+            try {
+              const commonRaw = fs
+                .readFileSync(path.join(gitDir, 'commondir'), 'utf8')
+                .trim()
+              if (commonRaw) {
+                addGitDir(path.resolve(gitDir, commonRaw))
+              }
+            } catch {
+              // No commondir
+            }
+          }
+        }
+      } catch {
+        // Broken symlink: symlink path itself is already protected above.
       }
     }
   }
@@ -1414,6 +1456,23 @@ function collectWriteAndDenyWriteArgs(
     ),
   ]
 
+  const protectSymlinkParent = (symlinkPath: string, rawPath: string): void => {
+    const parentDir = path.dirname(symlinkPath)
+    const parentDeeperThanAllow = allowedWritePaths
+      .filter(ap => isAtOrUnder(symlinkPath, ap))
+      .every(ap => isStrictlyUnder(parentDir, ap))
+    if (parentDeeperThanAllow && !mountedDenyDests.has(parentDir)) {
+      mountedDenyDests.add(parentDir)
+      denyWriteArgs.push('--ro-bind', parentDir, parentDir)
+      denyWriteRawDests.set(parentDir, rawPath)
+      logForDebugging(
+        `[Sandbox Linux] Mounted symlink parent ${parentDir} read-only to prevent symlink replacement at ${symlinkPath}`,
+      )
+    } else if (!parentDeeperThanAllow) {
+      mountDevNullAtSymlink(symlinkPath, rawPath)
+    }
+  }
+
   for (const pathPattern of allDenyPaths) {
     const rawPath = normalizePathForSandbox(pathPattern, { literal: true })
     if (rawPath.startsWith('/dev/')) continue
@@ -1479,53 +1538,40 @@ function collectWriteAndDenyWriteArgs(
 
       if (ancestorIsWithinAllowedPath) {
         const firstNonExistent = findFirstNonExistentComponent(normalizedPath)
-        if (mountedDenyDests.has(firstNonExistent)) {
-          continue
-        }
-        mountedDenyDests.add(firstNonExistent)
+        if (!mountedDenyDests.has(firstNonExistent)) {
+          mountedDenyDests.add(firstNonExistent)
 
-        if (firstNonExistent !== normalizedPath) {
-          state.usedEmptyReadOnlyDir = true
-          denyWriteArgs.push(
-            '--ro-bind',
-            getEmptyReadOnlyDir(),
-            firstNonExistent,
-          )
-          denyWriteRawDests.set(firstNonExistent, rawPath)
-          bwrapMountPoints.add(firstNonExistent)
-          registerExitCleanupHandler()
-          logForDebugging(
-            `[Sandbox Linux] Mounted empty dir at ${firstNonExistent} to block creation of ${normalizedPath}`,
-          )
-        } else {
-          denyWriteArgs.push('--ro-bind', '/dev/null', firstNonExistent)
-          denyWriteRawDests.set(firstNonExistent, rawPath)
-          bwrapMountPoints.add(firstNonExistent)
-          registerExitCleanupHandler()
-          logForDebugging(
-            `[Sandbox Linux] Mounted /dev/null at ${firstNonExistent} to block creation of ${normalizedPath}`,
-          )
+          if (firstNonExistent !== normalizedPath) {
+            state.usedEmptyReadOnlyDir = true
+            denyWriteArgs.push(
+              '--ro-bind',
+              getEmptyReadOnlyDir(),
+              firstNonExistent,
+            )
+            denyWriteRawDests.set(firstNonExistent, rawPath)
+            bwrapMountPoints.add(firstNonExistent)
+            registerExitCleanupHandler()
+            logForDebugging(
+              `[Sandbox Linux] Mounted empty dir at ${firstNonExistent} to block creation of ${normalizedPath}`,
+            )
+          } else {
+            denyWriteArgs.push('--ro-bind', '/dev/null', firstNonExistent)
+            denyWriteRawDests.set(firstNonExistent, rawPath)
+            bwrapMountPoints.add(firstNonExistent)
+            registerExitCleanupHandler()
+            logForDebugging(
+              `[Sandbox Linux] Mounted /dev/null at ${firstNonExistent} to block creation of ${normalizedPath}`,
+            )
+          }
         }
-      } else if (symlinkInRaw) {
-        // Symlink lives inside a writable tree but points outside allowedWritePaths.
-        // Without protection, the sandbox can unlink the symlink and create a
-        // real writable file/dir at the denied path. Protect its parent dir if
-        // strictly below all covering allowWrite roots, else fail closed.
-        const parentDir = path.dirname(symlinkInRaw)
-        const parentDeeperThanAllow = allowedWritePaths
-          .filter(ap => isAtOrUnder(symlinkInRaw, ap))
-          .every(ap => isStrictlyUnder(parentDir, ap))
-        if (parentDeeperThanAllow && !mountedDenyDests.has(parentDir)) {
-          mountedDenyDests.add(parentDir)
-          denyWriteArgs.push('--ro-bind', parentDir, parentDir)
-          denyWriteRawDests.set(parentDir, rawPath)
-          logForDebugging(
-            `[Sandbox Linux] Mounted symlink parent ${parentDir} read-only to prevent symlink replacement at ${symlinkInRaw}`,
-          )
-        } else if (!parentDeeperThanAllow) {
-          mountDevNullAtSymlink(symlinkInRaw, rawPath)
-        }
-      } else {
+      }
+      if (symlinkInRaw) {
+        // Protect the symlink parent even when the resolved target is inside
+        // allowedWritePaths, otherwise the sandbox can unlink and recreate the
+        // symlink as a real directory/file.
+        protectSymlinkParent(symlinkInRaw, rawPath)
+      }
+      if (!ancestorIsWithinAllowedPath && !symlinkInRaw) {
         logForDebugging(
           `[Sandbox Linux] Skipping non-existent deny path not within allowed paths: ${normalizedPath}`,
         )
@@ -1543,24 +1589,13 @@ function collectWriteAndDenyWriteArgs(
         denyWriteArgs.push('--ro-bind', normalizedPath, normalizedPath)
         denyWriteRawDests.set(normalizedPath, rawPath)
       }
-    } else if (symlinkInRaw) {
-      // Existing symlink inside allowedWritePaths resolving to a target outside
-      // allowedWritePaths: prevent unlink-and-recreate bypass at rawPath.
-      const parentDir = path.dirname(symlinkInRaw)
-      const parentDeeperThanAllow = allowedWritePaths
-        .filter(ap => isAtOrUnder(symlinkInRaw, ap))
-        .every(ap => isStrictlyUnder(parentDir, ap))
-      if (parentDeeperThanAllow && !mountedDenyDests.has(parentDir)) {
-        mountedDenyDests.add(parentDir)
-        denyWriteArgs.push('--ro-bind', parentDir, parentDir)
-        denyWriteRawDests.set(parentDir, rawPath)
-        logForDebugging(
-          `[Sandbox Linux] Mounted symlink parent ${parentDir} read-only to prevent symlink replacement at ${symlinkInRaw}`,
-        )
-      } else if (!parentDeeperThanAllow) {
-        mountDevNullAtSymlink(symlinkInRaw, rawPath)
-      }
-    } else {
+    }
+    if (symlinkInRaw) {
+      // Existing symlink inside allowedWritePaths: prevent unlink-and-recreate
+      // bypass at rawPath regardless of whether target is inside allowWrite.
+      protectSymlinkParent(symlinkInRaw, rawPath)
+    }
+    if (!isWithinAllowedPath && !symlinkInRaw) {
       logForDebugging(
         `[Sandbox Linux] Skipping deny path not within allowed paths: ${normalizedPath}`,
       )
@@ -1657,15 +1692,8 @@ function applyReadDenyAndMaskArgs(
     if (target === denyPath || target === '/') continue
     tmpfsAliases.set(target, [...(tmpfsAliases.get(target) ?? []), denyPath])
   }
-  const throughAliases = (dir: string, paths: string[]): string[] => {
-    const aliases = tmpfsAliases.get(dir) ?? []
-    const translated = aliases.flatMap(alias =>
-      paths
-        .filter(p => isAtOrUnder(p, alias))
-        .map(p => dir + p.slice(alias.length)),
-    )
-    return translated.length ? [...new Set([...paths, ...translated])] : paths
-  }
+  const throughAliases = (dir: string, paths: string[]): string[] =>
+    expandTmpfsAliases(tmpfsAliases, dir, paths)
 
   for (const normalizedPath of normalizedDenyPaths) {
     if (!fs.existsSync(normalizedPath)) {
@@ -1726,15 +1754,8 @@ function layerDenyWriteAndRestackArgs(state: FilesystemArgsState): void {
     tmpfsAliases,
   } = state
 
-  const throughAliases = (dir: string, paths: string[]): string[] => {
-    const aliases = tmpfsAliases.get(dir) ?? []
-    const translated = aliases.flatMap(alias =>
-      paths
-        .filter(p => isAtOrUnder(p, alias))
-        .map(p => dir + p.slice(alias.length)),
-    )
-    return translated.length ? [...new Set([...paths, ...translated])] : paths
-  }
+  const throughAliases = (dir: string, paths: string[]): string[] =>
+    expandTmpfsAliases(tmpfsAliases, dir, paths)
 
   const isHiddenByTmpfs = (dest: string): boolean =>
     tmpfsDirs.some(tmpfsDir => {
@@ -2064,31 +2085,32 @@ export async function wrapCommandWithSandboxLinux(
   let applySeccompBinaryPath: string | undefined
 
   try {
-    // ========== SECCOMP FILTER (Unix Socket Blocking) ==========
-    // apply-seccomp wraps the workload and applies the baked-in BPF filter
-    // that blocks socket(AF_UNIX, ...). Skipped when allowAllUnixSockets is true.
-    if (!allowAllUnixSockets) {
-      const resolvedSeccomp = resolveApplySeccompPrefix(
-        seccompConfig?.applyPath,
-        seccompConfig?.argv0,
-      )
-      applySeccompPrefix = resolvedSeccomp?.prefix
-      applySeccompBinaryPath = resolvedSeccomp?.binaryPath
+    // ========== SECCOMP FILTER (Unix / VSOCK / io_uring Blocking) ==========
+    // Always run apply-seccomp when available so AF_VSOCK and io_uring stay
+    // blocked, nested PID isolation hides socat, and violation monitoring stays
+    // active. When allowAllUnixSockets is true, pass SRT_ALLOW_UNIX=1 so the
+    // binary installs the vsock-only BPF filter instead of blocking AF_UNIX.
+    const resolvedSeccomp = resolveApplySeccompPrefix(
+      seccompConfig?.applyPath,
+      seccompConfig?.argv0,
+    )
+    applySeccompPrefix = resolvedSeccomp?.prefix
+    applySeccompBinaryPath = resolvedSeccomp?.binaryPath
 
-      if (!applySeccompPrefix) {
-        logForDebugging(
-          '[Sandbox Linux] apply-seccomp binary not available - unix socket blocking disabled. ' +
-            'Install @bramvanoploo/sandbox-runtime globally for full protection.',
-          { level: 'warn' },
-        )
-      } else {
-        logForDebugging(
-          '[Sandbox Linux] Applying seccomp filter for Unix socket blocking',
-        )
-      }
+    if (!applySeccompPrefix) {
+      logForDebugging(
+        '[Sandbox Linux] apply-seccomp binary not available - seccomp filtering disabled. ' +
+          'Install @bramvanoploo/sandbox-runtime globally for full protection.',
+        { level: 'warn' },
+      )
+    } else if (allowAllUnixSockets) {
+      bwrapArgs.push('--setenv', 'SRT_ALLOW_UNIX', '1')
+      logForDebugging(
+        '[Sandbox Linux] Applying seccomp filter in allow-unix mode (AF_VSOCK and io_uring remain blocked)',
+      )
     } else {
       logForDebugging(
-        '[Sandbox Linux] Skipping seccomp filter - allowAllUnixSockets is enabled',
+        '[Sandbox Linux] Applying seccomp filter for Unix socket blocking',
       )
     }
 

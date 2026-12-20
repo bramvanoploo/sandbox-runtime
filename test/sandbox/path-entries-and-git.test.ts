@@ -26,10 +26,7 @@ import {
   cleanupBwrapMountPoints,
   linuxGetGitMandatoryDenyPaths,
 } from '../../src/sandbox/linux-sandbox-utils.js'
-import {
-  macGetGitMandatoryDenyPaths,
-  wrapCommandWithSandboxMacOS,
-} from '../../src/sandbox/macos-sandbox-utils.js'
+import { wrapCommandWithSandboxMacOS } from '../../src/sandbox/macos-sandbox-utils.js'
 import { createSandboxManager } from '../../src/sandbox/sandbox-manager.js'
 import { resolveCapabilities } from '../../src/sandbox/resolve-capabilities.js'
 import { isLinux } from '../helpers/platform.js'
@@ -468,16 +465,47 @@ describe('Built-in .git protections & git.safeDirectories', () => {
     })
   })
 
-  test('macGetGitMandatoryDenyPaths emits .git/hooks always and .git/config unless allowGitConfig is true', () => {
-    const def = macGetGitMandatoryDenyPaths(false, '/work')
-    expect(def).toEqual([
-      '/work/.git/hooks',
-      '/work/**/.git/hooks',
-      '/work/.git/config',
-      '/work/**/.git/config',
-    ])
-    const allowCfg = macGetGitMandatoryDenyPaths(true, '/work')
-    expect(allowCfg).toEqual(['/work/.git/hooks', '/work/**/.git/hooks'])
+  test('linuxGetGitMandatoryDenyPaths protects symlinked .git and config.worktree unconditionally', () => {
+    const root = makeScratch('srt-symlink-git-')
+    const realGitDir = join(root, 'real-gitdir')
+    const repoDir = join(root, 'repo')
+    mkdirSync(join(realGitDir, 'hooks'), { recursive: true })
+    mkdirSync(repoDir, { recursive: true })
+    fs.symlinkSync(realGitDir, join(repoDir, '.git'))
+
+    const denied = linuxGetGitMandatoryDenyPaths(false, 2, repoDir, [repoDir])
+    const realGitDirCanon = fs.realpathSync(realGitDir)
+    expect(denied).toContain(join(repoDir, '.git'))
+    expect(denied).toContain(join(realGitDirCanon, 'hooks'))
+    expect(denied).toContain(join(realGitDirCanon, 'config'))
+    expect(denied).toContain(join(realGitDirCanon, 'config.worktree'))
+  })
+
+  test('macOS Seatbelt protects symlinked .git, config.worktree, and nested .git under /tmp', () => {
+    const root = makeScratch('srt-mac-symlink-git-')
+    const realGitDir = join(root, 'real-gitdir')
+    const repoDir = join(root, 'repo')
+    mkdirSync(join(realGitDir, 'hooks'), { recursive: true })
+    mkdirSync(repoDir, { recursive: true })
+    fs.symlinkSync(realGitDir, join(repoDir, '.git'))
+
+    const cmd = wrapCommandWithSandboxMacOS({
+      command: 'true',
+      needsNetworkRestriction: false,
+      allowGitConfig: false,
+      readConfig: undefined,
+      writeConfig: {
+        allowOnly: [repoDir, '/tmp'],
+        denyWithinAllow: [],
+      },
+    })
+    expect(cmd).toMatch(
+      /\[cC\]\[oO\]\[nN\]\[fF\]\[iI\]\[gG\]\\\\?\.\[wW\]\[oO\]\[rR\]\[kK\]\[tT\]\[rR\]\[eE\]\[eE\]/,
+    )
+    expect(cmd).toContain(
+      fs.realpathSync(realGitDir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+    )
+    expect(cmd).toContain('/private/tmp')
   })
 
   test('buildPosixGitSafeDirEnv appends past valid contiguous GIT_CONFIG entries without gaps or reviving disabled keys', () => {

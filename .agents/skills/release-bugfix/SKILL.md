@@ -1,23 +1,25 @@
 ---
 name: release-bugfix
-description: Use when the user asks to cut a bugfix release or tag a patch version. First bumps the patch version, then enforces the order docs → feature into development → MR to main → green pipelines → explicit confirmation → tag and release.
+description: Use when the user asks to cut a bugfix release or tag a patch version. Ensures changes are committed and pushed on a feature or bugfix/patch branch, bumps the patch version, then enforces the order branch → docs → merge into development → MR to main → green pipelines → explicit confirmation → tag and release.
 ---
 
 # Bugfix release flow
 
 Run the steps in order. Never reorder, never skip a gate. Step 5 is mandatory even if the user already said "cut the release" earlier. Code review is done manually by the user, not part of this skill.
 
-## 0. Version
+## 0. Branch & Version
+
+First check the current branch (`git branch --show-current`). Never commit directly on `development` or `main`. If you are on `development`, `main`, or a detached HEAD, create and switch to the most appropriate branch for the changes made (`feat/<name>` for features, `fix/<name>` or `bugfix/<name>` for patches/bugfixes) before committing.
 
 This is a bugfix release: bump the patch component (X.Y.Z → X.Y.(Z+1)). Propose the next version and confirm it with the user before editing. Bump `package.json` and `package-lock.json` via `npm version --no-git-tag-version X.Y.(Z+1)`, and verify with `node -p "require('./package.json').version"`.
 
 ## 1. Docs
 
-Update `README.md`, `documentation/`, and `specs/` to match the changes (behavior fixes, config schema, platform notes). Commit bump + docs on the feature branch and push it.
+Update `README.md`, `documentation/`, and `specs/` to match the changes (behavior fixes, config schema, platform notes). Commit all changes (code, version bump, and docs) on that feature or bugfix/patch branch and push it (`git push -u origin <branch>`).
 
 ## 2. Merge into development
 
-Merge the feature branch into `development`. If `main` has diverged, merge `origin/main` into `development`, resolve, and run the full gates (`npm run lint:check && npm run typecheck && npm run build && npm test`) before pushing `development`.
+Merge the pushed feature or bugfix/patch branch into `development`. If `main` has diverged, merge `origin/main` into `development`, resolve, and run the full gates (`npm run lint:check && npm run typecheck && npm run build && npm test`) before pushing `development`.
 
 ## 3. MR to main
 
@@ -37,6 +39,7 @@ Tag the `main` tip, not `development`: `git tag vX.Y.Z && git push origin vX.Y.Z
 
 ## Common mistakes
 
+- Committing directly to `development` or `main` instead of committing and pushing on a feature or bugfix/patch branch first.
 - Tagging `development` before the MR merge — `release.yml` enforces that the tag is an ancestor of `origin/main`.
 - Releasing without the step-5 confirmation question.
 - Bumping without confirming the version number with the user.

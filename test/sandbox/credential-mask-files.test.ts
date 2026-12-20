@@ -26,6 +26,7 @@ import {
   MASKED_FILE_STORE_PREFIX,
 } from '../../src/sandbox/credential-mask-files.js'
 import {
+  type CredentialTarget,
   SentinelRegistry,
   SENTINEL_PREFIX,
 } from '../../src/sandbox/credential-sentinel.js'
@@ -392,14 +393,14 @@ describe('buildMaskedFileBinds', () => {
       store,
     )
     const sentinel = readFileSync(binds[0]!.fakePath, 'utf8')
-    const eq = (h: string, p: string) => h === p
+    const eq = (target: CredentialTarget, p: string) => target.host === p
 
     const toGh = { authorization: `Bearer ${sentinel}` }
-    reg.substituteInHeaders(toGh, 'api.github.com', eq)
+    reg.substituteInHeaders(toGh, { host: 'api.github.com' }, eq)
     expect(toGh.authorization).toBe(`Bearer ${TOKEN_CONTENT}`)
 
     const toEvil = { authorization: `Bearer ${sentinel}` }
-    reg.substituteInHeaders(toEvil, 'evil.example.com', eq)
+    reg.substituteInHeaders(toEvil, { host: 'evil.example.com' }, eq)
     expect(toEvil.authorization).toBe(`Bearer ${sentinel}`)
     store.dispose()
   })
@@ -414,9 +415,9 @@ describe('buildMaskedFileBinds', () => {
       store,
     )
     const sentinel = readFileSync(binds[0]!.fakePath, 'utf8')
-    const eq = (h: string, p: string) => h === p
+    const eq = (target: CredentialTarget, p: string) => target.host === p
     const headers = { authorization: sentinel }
-    reg.substituteInHeaders(headers, 'fallback.example.com', eq)
+    reg.substituteInHeaders(headers, { host: 'fallback.example.com' }, eq)
     expect(headers.authorization).toBe(TOKEN_CONTENT)
     store.dispose()
   })
@@ -478,7 +479,7 @@ describe('buildMaskedFileBinds', () => {
           'api.github.com',
         ])
         const hdrs = { authorization: `Bearer ${s}` }
-        probe.substituteInHeaders(hdrs, 'api.github.com', () => true)
+        probe.substituteInHeaders(hdrs, { host: 'api.github.com' }, () => true)
         return { s, result: hdrs.authorization }
       })()
       expect(crlfSentinel.result).toBe(`Bearer ${crlfSentinel.s}`)

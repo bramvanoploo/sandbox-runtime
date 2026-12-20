@@ -996,3 +996,38 @@ describe('allowWrite glob suffix handling', () => {
     },
   )
 })
+
+describe.if(isSupportedPlatform)(
+  'wrapWithSandbox customConfig validation',
+  () => {
+    beforeAll(async () => {
+      await SandboxManager.initialize(createTestConfig())
+    })
+
+    afterAll(async () => {
+      await SandboxManager.reset()
+    })
+
+    it('rejects invalid credential env var names in customConfig', async () => {
+      // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+      await expect(
+        SandboxManager.wrapWithSandbox('true', undefined, {
+          credentials: {
+            envVars: [{ name: '--ro-bind', mode: 'deny' }],
+          },
+        }),
+      ).rejects.toThrow()
+    })
+
+    it('rejects mode "mask" credentials in per-command customConfig', async () => {
+      // eslint-disable-next-line @typescript-eslint/await-thenable -- bun:test types .rejects.toThrow() as void; the await is required at runtime
+      await expect(
+        SandboxManager.wrapWithSandbox('true', undefined, {
+          credentials: {
+            envVars: [{ name: 'MY_SECRET', mode: 'mask' }],
+          },
+        }),
+      ).rejects.toThrow(/customConfig\.credentials/)
+    })
+  },
+)

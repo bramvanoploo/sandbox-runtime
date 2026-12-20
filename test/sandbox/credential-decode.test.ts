@@ -6,6 +6,7 @@ import {
   verifyJwt,
 } from '../../src/sandbox/credential-decode.js'
 import {
+  type CredentialTarget,
   SentinelRegistry,
   SENTINEL_PREFIX,
 } from '../../src/sandbox/credential-sentinel.js'
@@ -221,7 +222,7 @@ describe('maskJwtClaims', () => {
 })
 
 describe('SentinelRegistry.registerWithSentinel', () => {
-  const eq = (h: string, p: string) => h === p
+  const eq = (target: CredentialTarget, p: string) => target.host === p
 
   test('roundtrip: JWT-shaped sentinel maps back to the real JWT', () => {
     const reg = new SentinelRegistry()
@@ -241,7 +242,7 @@ describe('SentinelRegistry.registerWithSentinel', () => {
     reg.registerWithSentinel('cred', fake, REAL_JWT, ['api.x.com'])
 
     const headers = { authorization: `Bearer ${fake}` }
-    reg.substituteInHeaders(headers, 'api.x.com', eq)
+    reg.substituteInHeaders(headers, { host: 'api.x.com' }, eq)
     expect(headers.authorization).toBe(`Bearer ${REAL_JWT}`)
   })
 
@@ -251,7 +252,7 @@ describe('SentinelRegistry.registerWithSentinel', () => {
     reg.registerWithSentinel('cred', fake, REAL_JWT, ['api.x.com'])
 
     const headers = { authorization: `Bearer ${fake}` }
-    reg.substituteInHeaders(headers, 'evil.example.com', eq)
+    reg.substituteInHeaders(headers, { host: 'evil.example.com' }, eq)
     expect(headers.authorization).toBe(`Bearer ${fake}`)
   })
 
@@ -270,7 +271,7 @@ describe('SentinelRegistry.registerWithSentinel', () => {
     reg.registerWithSentinel('jwt', mintFakeJwt('u'), REAL_JWT, ['api.x.com'])
 
     const headers = { 'x-api-key': plain }
-    reg.substituteInHeaders(headers, 'api.x.com', eq)
+    reg.substituteInHeaders(headers, { host: 'api.x.com' }, eq)
     expect(headers['x-api-key']).toBe('real-plain')
   })
 
@@ -282,7 +283,7 @@ describe('SentinelRegistry.registerWithSentinel', () => {
     // After clear, a fresh prefixed credential still substitutes.
     const plain = reg.register('env', 'real-plain', ['api.x.com'])
     const headers = { authorization: plain }
-    reg.substituteInHeaders(headers, 'api.x.com', eq)
+    reg.substituteInHeaders(headers, { host: 'api.x.com' }, eq)
     expect(headers.authorization).toBe('real-plain')
   })
 })

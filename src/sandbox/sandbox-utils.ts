@@ -28,6 +28,21 @@ export function isAbsenceErrno(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR'
 }
 
+/** True if `p` equals `prefix` or is a descendant of `prefix` (handles `'/'` and trailing slashes). */
+export function isAtOrUnder(p: string, prefix: string): boolean {
+  const base = prefix.endsWith('/') ? prefix.slice(0, -1) || '/' : prefix
+  if (p === base) return true
+  const sep = base === '/' ? '/' : base + '/'
+  return p.startsWith(sep)
+}
+
+/** True if `p` is strictly deeper than `prefix` (handles `'/'`). */
+export function isStrictlyUnder(p: string, prefix: string): boolean {
+  if (p === prefix) return false
+  const sep = prefix === '/' ? '/' : prefix + '/'
+  return p.startsWith(sep)
+}
+
 /**
  * Validate and unwrap a `{ path, literal: true }` filesystem entry at runtime.
  */
@@ -686,10 +701,14 @@ export function globToRegex(globPattern: string): string {
       ) {
         const rawBody = globPattern.slice(i + 1, closeIdx)
         // Negated character classes must also exclude '/' so a single-segment
-        // class never crosses directory boundaries.
+        // class never crosses directory boundaries. Keep a leading '-' right
+        // after '^' so it stays literal instead of forming a range with '/'.
+        const rest = rawBody.slice(1)
         const neg =
           rawBody[0] === '!' || rawBody[0] === '^'
-            ? '^/' + rawBody.slice(1)
+            ? rest.startsWith('-')
+              ? '^-/' + rest.slice(1)
+              : '^/' + rest
             : rawBody
         out += `[${neg.replace(/\\/g, '\\\\')}]`
         i = closeIdx

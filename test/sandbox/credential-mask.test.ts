@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import {
+  type CredentialTarget,
   SentinelRegistry,
   SENTINEL_PREFIX,
 } from '../../src/sandbox/credential-sentinel.js'
@@ -30,7 +31,7 @@ const CA_PEM = readFileSync(CA_CERT, 'utf8')
 const REAL_TOKEN = 'ghp_realsecret_abcdef0123456789'
 
 /** Host matcher for unit tests: exact equality. */
-const eq = (h: string, p: string) => h === p
+const eq = (target: CredentialTarget, p: string) => target.host === p
 /** Host matcher that always allows — for tests of the substitution itself. */
 const any = () => true
 
@@ -59,7 +60,7 @@ describe('SentinelRegistry', () => {
     expect(b).toBe(a)
     expect(reg.lookupReal(a)).toBe('new')
     const headers: IncomingHttpHeaders = { authorization: a }
-    reg.substituteInHeaders(headers, 'new.example.com', eq)
+    reg.substituteInHeaders(headers, { host: 'new.example.com' }, eq)
     expect(headers.authorization).toBe('new')
   })
 
@@ -104,7 +105,7 @@ describe('SentinelRegistry', () => {
       'set-cookie': [`token=${s}; Path=/`, 'unrelated=1'],
       'user-agent': 'curl/8',
     }
-    reg.substituteInHeaders(headers, 'api.github.com', any)
+    reg.substituteInHeaders(headers, { host: 'api.github.com' }, any)
     expect(headers.authorization).toBe(`Bearer ${REAL_TOKEN}`)
     expect(headers['x-api-key']).toBe(REAL_TOKEN)
     expect(headers['set-cookie']).toEqual([
@@ -118,7 +119,7 @@ describe('SentinelRegistry', () => {
     const reg = new SentinelRegistry()
     reg.register('GH_TOKEN', REAL_TOKEN, ['api.github.com'])
     const headers: IncomingHttpHeaders = { authorization: 'Bearer plain' }
-    reg.substituteInHeaders(headers, 'api.github.com', any)
+    reg.substituteInHeaders(headers, { host: 'api.github.com' }, any)
     expect(headers.authorization).toBe('Bearer plain')
   })
 
@@ -130,20 +131,20 @@ describe('SentinelRegistry', () => {
     const npm = reg.register('NPM_TOKEN', 'npm-secret', ['registry.npmjs.org'])
 
     const toNpm: IncomingHttpHeaders = { authorization: `Bearer ${gh}` }
-    reg.substituteInHeaders(toNpm, 'registry.npmjs.org', eq)
+    reg.substituteInHeaders(toNpm, { host: 'registry.npmjs.org' }, eq)
     expect(toNpm.authorization).toBe(`Bearer ${gh}`)
 
     const toGh: IncomingHttpHeaders = { authorization: `Bearer ${npm}` }
-    reg.substituteInHeaders(toGh, 'api.github.com', eq)
+    reg.substituteInHeaders(toGh, { host: 'api.github.com' }, eq)
     expect(toGh.authorization).toBe(`Bearer ${npm}`)
 
     // Each credential does swap at its own host.
     const ghOwn: IncomingHttpHeaders = { authorization: `Bearer ${gh}` }
-    reg.substituteInHeaders(ghOwn, 'api.github.com', eq)
+    reg.substituteInHeaders(ghOwn, { host: 'api.github.com' }, eq)
     expect(ghOwn.authorization).toBe('Bearer gh-secret')
 
     const npmOwn: IncomingHttpHeaders = { authorization: `Bearer ${npm}` }
-    reg.substituteInHeaders(npmOwn, 'registry.npmjs.org', eq)
+    reg.substituteInHeaders(npmOwn, { host: 'registry.npmjs.org' }, eq)
     expect(npmOwn.authorization).toBe('Bearer npm-secret')
   })
 
@@ -155,7 +156,7 @@ describe('SentinelRegistry', () => {
       authorization: `Bearer ${gh}`,
       'x-npm-token': npm,
     }
-    reg.substituteInHeaders(headers, 'api.github.com', eq)
+    reg.substituteInHeaders(headers, { host: 'api.github.com' }, eq)
     expect(headers.authorization).toBe('Bearer gh-secret')
     expect(headers['x-npm-token']).toBe(npm)
   })
@@ -226,9 +227,9 @@ describe('header injection through the TLS-terminating proxy', () => {
       mitmCA: ca,
       tlsTerminateUpstreamCA: CA_PEM,
       // Per-sentinel host gating lives in the registry now; the closure
-      // just forwards destHost.
-      getMutateHeaders: () => (headers, destHost) =>
-        reg.substituteInHeaders(headers, destHost, eq),
+      // just forwards the target.
+      getMutateHeaders: () => (headers, target) =>
+        reg.substituteInHeaders(headers, target, eq),
     })
     await new Promise<void>(r => proxy.listen(0, '127.0.0.1', () => r()))
     proxyPort = (proxy.address() as AddressInfo).port
@@ -302,8 +303,8 @@ describe('header injection through the TLS-terminating proxy', () => {
 describe('header injection on the plain-HTTP path', () => {
   const reg = new SentinelRegistry()
   const sentinel = reg.register('GH_TOKEN', REAL_TOKEN, ['127.0.0.1'])
-  const mutate = (headers: IncomingHttpHeaders, destHost: string) =>
-    reg.substituteInHeaders(headers, destHost, eq)
+  const mutate = (headers: IncomingHttpHeaders, target: CredentialTarget) =>
+    reg.substituteInHeaders(headers, target, eq)
 
   let upstream: Server
   let upstreamPort: number
@@ -610,7 +611,7 @@ describe.if(isLinux)('per-credential injectHosts via SandboxManager', () => {
 
   // Two upstreams, two hostnames that both resolve to 127.0.0.1: the
   // proxy distinguishes them by the absolute-URI host on the plain-HTTP
-  // path, which is what destHost gating sees.
+  // path, which is what the target gating sees.
   const GH_HOST = 'localhost'
   const NPM_HOST = '127.0.0.1'
 
