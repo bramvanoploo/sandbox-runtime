@@ -75,6 +75,7 @@ export interface MacOSSandboxParams {
   allowAudioCapture?: boolean
   allowVideoCapture?: boolean
   allowGpu?: boolean
+  allowAllMach?: boolean
   allowBrowserProcess?: boolean
   allowProcessSignals?: boolean
   enableWeakerNetworkIsolation?: boolean
@@ -987,6 +988,7 @@ function generateSandboxProfile({
   allowAudioCapture = false,
   allowVideoCapture = false,
   allowGpu = false,
+  allowAllMach = false,
   allowBrowserProcess = false,
   allowProcessSignals = false,
   allowGitConfig = false,
@@ -1008,6 +1010,7 @@ function generateSandboxProfile({
   allowAudioCapture?: boolean
   allowVideoCapture?: boolean
   allowGpu?: boolean
+  allowAllMach?: boolean
   allowBrowserProcess?: boolean
   allowProcessSignals?: boolean
   allowGitConfig?: boolean
@@ -1083,6 +1086,14 @@ function generateSandboxProfile({
           ),
         ]
       : []),
+    ...(allowAllMach
+      ? [
+          '',
+          '; GUI app: all Mach operations — window server, window manager, dock,',
+          '; input methods, etc. vary by macOS version and hardware',
+          '(allow mach*)',
+        ]
+      : []),
     '',
     '; POSIX IPC - shared memory',
     '(allow ipc-posix-shm)',
@@ -1134,6 +1145,9 @@ function generateSandboxProfile({
     '  (sysctl-name "kern.argmax")',
     '  (sysctl-name "kern.bootargs")',
     '  (sysctl-name "kern.hostname")',
+    // Chromium's IsVirtualMachine() PCHECKs this sysctl at startup; denying it
+    // aborts the browser outright.
+    '  (sysctl-name "kern.hv_vmm_present")',
     '  (sysctl-name "kern.maxfiles")',
     '  (sysctl-name "kern.maxfilesperproc")',
     '  (sysctl-name "kern.maxproc")',
@@ -1329,14 +1343,15 @@ function generateSandboxProfile({
   }
 
   if (allowGpu) {
+    // GPU user-client classes are vendor/generation-specific (AMDRadeonX4000_*,
+    // AGX*, Intel*, NVIDIA*) and Seatbelt matches them exactly — no allowlist can
+    // cover unknown hardware (that is why AMD/Intel GPUs were denied). Grant the
+    // IOKit domain wholesale so any GPU works; scoped to the gpu capability.
     profile.push('')
-    profile.push('; Hardware GPU / Metal acceleration')
-    profile.push('(allow iokit-open')
-    profile.push('  (iokit-user-client-class "IOAccelerator")')
-    profile.push('  (iokit-user-client-class "AGXDeviceUserClient")')
-    profile.push('  (iokit-registry-entry-class "AGXAccelerator")')
-    profile.push('  (iokit-registry-entry-class "IOGraphicsAccelerator2")')
-    profile.push(')')
+    profile.push(
+      '; Hardware GPU / Metal acceleration (IOKit domain, all GPU vendors)',
+    )
+    profile.push('(allow iokit-open)')
   }
 
   // Browser process support (Chrome/Chromium)
@@ -1444,6 +1459,7 @@ export function wrapCommandWithSandboxMacOS(
     allowAudioCapture = false,
     allowVideoCapture = false,
     allowGpu = false,
+    allowAllMach = false,
     allowBrowserProcess = false,
     allowProcessSignals = false,
     enableWeakerNetworkIsolation = false,
@@ -1515,6 +1531,7 @@ export function wrapCommandWithSandboxMacOS(
     allowAudioCapture,
     allowVideoCapture,
     allowGpu,
+    allowAllMach,
     allowBrowserProcess,
     allowProcessSignals,
     allowGitConfig,

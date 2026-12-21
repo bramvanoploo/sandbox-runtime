@@ -1668,6 +1668,7 @@ export function createSandboxManager(): ISandboxManager {
       allowAudioCapture: false,
       allowVideoCapture: false,
       allowGpu: false,
+      allowAllMach: false,
     }
 
     const needsCapOrGuardrailResolution =
@@ -1855,6 +1856,7 @@ export function createSandboxManager(): ISandboxManager {
           allowAudioCapture: macosDevices.allowAudioCapture,
           allowVideoCapture: macosDevices.allowVideoCapture,
           allowGpu: macosDevices.allowGpu,
+          allowAllMach: macosDevices.allowAllMach,
           allowBrowserProcess,
           allowProcessSignals:
             customConfig?.allowProcessSignals ?? config?.allowProcessSignals,

@@ -313,7 +313,9 @@ describe('macOS Seatbelt generation with network.disabled semantics', () => {
     expect(wrapped).toContain('/tmp/work/readonly')
     expect(wrapped).toContain('com.apple.windowserver.active')
     expect(wrapped).toContain('(allow device-microphone)')
-    expect(wrapped).toContain('IOAccelerator')
+    // GPU is granted as a blanket iokit-open domain (vendor-specific classes
+    // broke AMD/Intel), so assert the domain rule rather than a class name.
+    expect(wrapped).toContain('(allow iokit-open)')
     expect(wrapped).toContain('-u SECRET_API_KEY')
     expect(wrapped).toContain('SANDBOX_RUNTIME=1')
     expect(wrapped).toContain('TMPDIR=')

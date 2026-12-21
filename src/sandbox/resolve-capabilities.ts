@@ -57,6 +57,8 @@ export interface MacOSDeviceFlags {
   allowAudioCapture: boolean
   allowVideoCapture: boolean
   allowGpu: boolean
+  /** GUI app (display): grant all Mach ops — services vary by OS/hardware. */
+  allowAllMach: boolean
 }
 
 export interface ResolvedCapabilities {
@@ -344,6 +346,14 @@ const MACOS_DISPLAY_MACH_SERVICES = [
   'com.apple.iohideventsystem',
 ] as const
 
+// Metal shader compilation + GPU services. Every Metal app on macOS talks to
+// these; without them shader compilation fails (XPC_ERROR_CONNECTION_INVALID)
+// and GPU-accelerated apps exit. Generic — not vendor/app specific.
+const MACOS_GPU_MACH_SERVICES = [
+  'com.apple.MTLCompilerService',
+  'com.apple.hiservices-xpcservice',
+] as const
+
 const MACOS_AUDIO_PLAYBACK_MACH_SERVICES = [
   'com.apple.audio.coreaudiod',
   'com.apple.audio.audiohald',
@@ -381,6 +391,7 @@ export function resolveCapabilities(
     allowAudioCapture: false,
     allowVideoCapture: false,
     allowGpu: false,
+    allowAllMach: false,
   }
 
   const caps = config.capabilities
@@ -639,10 +650,19 @@ export function resolveCapabilities(
       for (const svc of MACOS_DISPLAY_MACH_SERVICES) {
         addUnique(allowMachLookup, svc)
       }
+      for (const svc of MACOS_GPU_MACH_SERVICES) {
+        addUnique(allowMachLookup, svc)
+      }
+      // GUI apps need window server, window manager, dock, input methods, etc.
+      // These vary by macOS version/hardware — blanket mach, as for browsers.
+      macosDevices.allowAllMach = true
       macosDevices.allowGpu = true
     }
 
     if (caps.gpu) {
+      for (const svc of MACOS_GPU_MACH_SERVICES) {
+        addUnique(allowMachLookup, svc)
+      }
       macosDevices.allowGpu = true
     }
 

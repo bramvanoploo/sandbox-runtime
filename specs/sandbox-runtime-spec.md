@@ -140,6 +140,8 @@ Optional boolean toggles (all default `false`):
   - **Warning codes:** `linux-audio-capture-not-separable`, `linux-dbus-broad-ipc`, `missing-display-server`, `missing-audio-daemon`, `missing-video-devices`, `missing-gpu-devices`, `missing-dbus-session`.
   - **macOS:**
     - Maps `display`, `gpu`, `audioPlayback`, `audioCapture`, `videoCapture`, `clipboard`, and `pty` to `allowMachLookup` services, `allowPty`, and Seatbelt directives (`device-microphone`, `device-camera`, Metal/IOKit GPU rules). `display` does not grant `com.apple.pasteboard.1` (gated solely by `clipboard`), while `audioCapture` and `videoCapture` include `com.apple.tccd` (and CoreAudio includes `com.apple.audio.audiohald`) so headless capture works without `display`.
+    - **GUI render grants:** `display` adds `MACOS_DISPLAY_MACH_SERVICES` + `MACOS_GPU_MACH_SERVICES`, then grants blanket `(allow mach*)` and `(allow iokit-open)` — the window server, window manager, dock, and input-method services vary by macOS version/hardware, so an exhaustive allowlist can't cover them (same rationale as `allowBrowserProcess`). `gpu` alone adds `MACOS_GPU_MACH_SERVICES` + `(allow iokit-open)` (GPU user-client classes are vendor/generation-specific — `AMDRadeonX4000_*`, `AGX*`, `Intel*`, `NVIDIA*` — so the IOKit domain is granted wholesale; scoped to the `gpu` capability). Without these, sandboxed GUI apps (e.g. Zed) launch but render no window.
+    - **Browser sysctl:** `kern.hv_vmm_present` is in the sysctl allowlist — Chromium's `IsVirtualMachine()` PCHECKs it at startup and aborts the browser outright when denied.
 
 ---
 
