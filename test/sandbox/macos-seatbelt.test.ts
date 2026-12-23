@@ -1079,4 +1079,33 @@ describe.if(isMacOS)('macOS Seatbelt Capability Directives', () => {
     expect(result.status).toBe(0)
     expect(result.stdout.trim()).toBe('macos-caps-ok')
   })
+
+  it('emits (allow mach*) for GUI apps only when allowAllMach is set', () => {
+    const base = wrapCommandWithSandboxMacOS({
+      command: 'echo hi',
+      needsNetworkRestriction: true,
+      readConfig: { denyOnly: [] },
+      writeConfig: { allowOnly: [], denyWithinAllow: [] },
+    })
+    expect(base).not.toContain('(allow mach*)')
+
+    const gui = wrapCommandWithSandboxMacOS({
+      command: 'echo hi',
+      needsNetworkRestriction: true,
+      readConfig: { denyOnly: [] },
+      writeConfig: { allowOnly: [], denyWithinAllow: [] },
+      allowAllMach: true,
+    })
+    expect(gui).toContain('(allow mach*)')
+  })
+
+  it('allows Chromium IsVirtualMachine sysctl so browsers do not PCHECK-abort', () => {
+    const wrapped = wrapCommandWithSandboxMacOS({
+      command: 'echo hi',
+      needsNetworkRestriction: true,
+      readConfig: { denyOnly: [] },
+      writeConfig: { allowOnly: [], denyWithinAllow: [] },
+    })
+    expect(wrapped).toContain('(sysctl-name "kern.hv_vmm_present")')
+  })
 })

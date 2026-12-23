@@ -19,7 +19,7 @@ Update `README.md`, `documentation/`, and `specs/` to match the changes (behavio
 
 ## 2. Merge into development
 
-Merge the pushed feature or bugfix/patch branch into `development`. If `main` has diverged, merge `origin/main` into `development`, resolve, and run the full gates (`npm run lint:check && npm run typecheck && npm run build && npm test`) before pushing `development`.
+Merge the pushed feature or bugfix/patch branch into `development`. If `main` has diverged, merge `origin/main` into `development`, resolve, and run the full gates (`npm run lint:check && npm run typecheck && npm run build && npm test`) before pushing `development`. After the merge, remove the feature/bugfix/patch branch locally and on origin (`git branch -d <branch> && git push origin --delete <branch>`) — the work lives on in `development`.
 
 ## 3. MR to main
 

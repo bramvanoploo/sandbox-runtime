@@ -436,6 +436,7 @@ describe('resolveCapabilities', () => {
       allowAudioCapture: true,
       allowVideoCapture: true,
       allowGpu: true,
+      allowAllMach: true,
     })
     expect(fullMac.config.allowPty).toBe(true)
     expect(fullMac.config.network.allowMachLookup).toEqual(
@@ -551,6 +552,7 @@ describe('resolveCapabilities', () => {
       allowAudioCapture: false,
       allowVideoCapture: false,
       allowGpu: true,
+      allowAllMach: true,
     })
     expect(res.config.network.allowMachLookup).toContain(
       'com.apple.windowserver.active',
@@ -984,6 +986,6 @@ describe('macOS Seatbelt device directives', () => {
     })
     expect(enabledWrapped).toContain('(allow device-microphone)')
     expect(enabledWrapped).toContain('(allow device-camera)')
-    expect(enabledWrapped).toContain('AGXDeviceUserClient')
+    expect(enabledWrapped).toContain('(allow iokit-open)')
   })
 })
