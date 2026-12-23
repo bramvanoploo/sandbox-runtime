@@ -1,6 +1,6 @@
 ---
 name: release-minor
-description: Use when the user asks to cut a minor release or tag a minor version. Ensures changes are committed and pushed on a feature or bugfix/patch branch, bumps the minor version, then enforces the order branch → docs → merge into development → MR to main → green pipelines → explicit confirmation → tag and release.
+description: Use when the user asks to cut a minor release or tag a minor version. Ensures changes are committed and pushed on a feature or bugfix/patch branch, bumps the minor version, then enforces the order branch → docs → merge into development → MR to main → green pipelines → explicit confirmation → tag and release with complete notes. Every release must have full release notes; the body is verified after the pipeline publishes.
 ---
 
 # Minor release flow
@@ -35,7 +35,7 @@ Ask the user explicitly (using your question tool if available): release vX.Y.Z 
 
 ## 6. Tag and release
 
-Tag the `main` tip, not `development`: `git tag vX.Y.Z && git push origin vX.Y.Z`. Create the GitHub release right after (`gh release create vX.Y.Z --title vX.Y.Z --notes ...`), which triggers `release.yml` (`release: [published]`) to wait for green tests on that commit, build `apply-seccomp` (`x64`/`arm64`), verify the tag is on `main` and matches `package.json`, pack and verify the tarball, and publish `@bramvanoploo/sandbox-runtime` to npm with provenance. Watch it finish with `gh run watch`. Remind the user if downstream `sandbox-it` needs its pinned runtime version updated.
+Tag the `main` tip, not `development`: `git tag vX.Y.Z && git push origin vX.Y.Z`. Create the GitHub release right after (`gh release create vX.Y.Z --title vX.Y.Z --notes-file <notes>`), which triggers `release.yml` (`release: [published]`) to wait for green tests on that commit, build `apply-seccomp` (`x64`/`arm64`), verify the tag is on `main` and matches `package.json`, pack and verify the tarball, and publish `@bramvanoploo/sandbox-runtime` to npm with provenance. Every release must carry complete release notes — summarize what changed (`git log <prev-tag>..<tag>`), never ship an empty body. Watch it finish with `gh run watch`, then verify the body survived: `gh release view vX.Y.Z --json body --jq .body` — if empty, restore with `gh release edit vX.Y.Z --notes-file <notes>`. Remind the user if downstream `sandbox-it` needs its pinned runtime version updated.
 
 ## Common mistakes
 
@@ -43,4 +43,5 @@ Tag the `main` tip, not `development`: `git tag vX.Y.Z && git push origin vX.Y.Z
 - Tagging `development` before the MR merge — `release.yml` enforces that the tag is an ancestor of `origin/main`.
 - Releasing without the step-5 confirmation question.
 - Bumping without confirming the version number with the user.
+- Shipping a release with an empty body — verify the notes after the pipeline finishes and restore them if empty.
 - Forgetting that `release.yml` triggers on `release: [published]`, not on a tag push alone.
