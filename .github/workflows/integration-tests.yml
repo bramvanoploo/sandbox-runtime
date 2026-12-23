@@ -72,7 +72,8 @@ jobs:
       - name: Install system dependencies (macOS)
         if: matrix.os == 'macos'
         run: |
-          brew install zsh
+          # self-hosted runners rely on the system zsh (5.9) — equivalent to brew's
+          zsh --version
 
       - name: Install Node dependencies
         run: npm install
