@@ -21,9 +21,9 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             os: linux
-          # Switch runner to self-hosted if hosted macOS queue timeouts recur.
+          # Self-hosted runner: the hosted macOS queue kept timing out (Dec 2026).
           - arch: x86-64
-            runner: macos-15-intel
+            runner: self-hosted
             os: macos
             label: macos-15
           # - arch: arm64
