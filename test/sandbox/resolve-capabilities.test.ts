@@ -768,6 +768,64 @@ describe('resolveCapabilities', () => {
   )
 
   test.if(isLinux)(
+    'telemetry.filesystem: false suppresses file events while the default emits them',
+    async () => {
+      const filesystem = { denyRead: [], allowWrite: ['/tmp'], denyWrite: [] }
+      // /dev/zero is not a default-allowed write path, so an O_RDWR open is a
+      // filesystem violation when the observer is wired.
+      const writeCmd = `node -e "const f=require('fs'); f.closeSync(f.openSync('/dev/zero','r+'))"`
+
+      const on = createSandboxManager()
+      await on.initialize(
+        { network: { allowedDomains: [], deniedDomains: [] }, filesystem },
+        undefined,
+        true,
+      )
+      try {
+        const res = await spawnAsync(await on.wrapWithSandbox(writeCmd), {
+          shell: true,
+          encoding: 'utf8',
+          timeout: 10_000,
+        })
+        expect(res.status).toBe(0)
+        const onFs = on
+          .getSandboxViolationStore()
+          .getViolations()
+          .filter(v => v.kind === 'filesystem')
+        expect(onFs.length).toBeGreaterThan(0)
+      } finally {
+        await on.reset()
+      }
+
+      const off = createSandboxManager()
+      await off.initialize(
+        {
+          network: { allowedDomains: [], deniedDomains: [] },
+          filesystem,
+          telemetry: { filesystem: false },
+        },
+        undefined,
+        true,
+      )
+      try {
+        const res = await spawnAsync(await off.wrapWithSandbox(writeCmd), {
+          shell: true,
+          encoding: 'utf8',
+          timeout: 10_000,
+        })
+        expect(res.status).toBe(0)
+        const offFs = off
+          .getSandboxViolationStore()
+          .getViolations()
+          .filter(v => v.kind === 'filesystem')
+        expect(offFs).toEqual([])
+      } finally {
+        await off.reset()
+      }
+    },
+  )
+
+  test.if(isLinux)(
     'bwrap allows AF_UNIX connect over a WSLg-style symlinked socket path under denyRead',
     async () => {
       const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'srt-wslg-sim-'))
