@@ -1036,19 +1036,23 @@ describe.if(isLinux)('Linux bwrap hardening regression tests', () => {
     expect(wrapped).toContain('--cap-add CAP_SETFCAP')
   })
 
-  it('does not add --cap-add in secure mode when apply-seccomp is skipped', async () => {
-    // Without the prefix the command runs directly under bwrap and would
-    // keep the cap for its whole lifetime — the secure path must not grant
-    // it. allowAllUnixSockets skips apply-seccomp deterministically on any
-    // host, unlike a missing binary which depends on the build.
+  it('adds CAP_SETFCAP in secure mode when allowAllUnixSockets runs apply-seccomp', async () => {
+    // allowAllUnixSockets no longer skips apply-seccomp: it runs in observer
+    // mode (SRT_ALLOW_UNIX_SOCKETS=1). apply-seccomp needs CAP_SETFCAP for its
+    // nested-userns trick on gated kernels and strips every cap before exec, so
+    // the workload still runs cap-free — no real capability grant.
     const wrapped = await wrapCommandWithSandboxLinux({
       command: 'true',
       needsNetworkRestriction: false,
       allowAllUnixSockets: true,
       readConfig: { denyOnly: [] },
       writeConfig: { allowOnly: [], denyWithinAllow: [] },
+      // argv0 route: no binary existence check, so this assertion does not
+      // depend on a built apply-seccomp on the host.
+      seccompConfig: { argv0: 'apply-seccomp', applyPath: '/usr/bin/true' },
     })
-    expect(wrapped).not.toContain('--cap-add')
+    expect(wrapped).toContain('SRT_ALLOW_UNIX_SOCKETS')
+    expect(wrapped).toContain('--cap-add CAP_SETFCAP')
   })
 
   it('places proxy socket --bind after fsArgs when denyRead masks /tmp and cleans empty ro dir', async () => {

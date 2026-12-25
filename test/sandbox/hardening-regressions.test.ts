@@ -501,7 +501,7 @@ describe('Linux bwrap hardening regressions', () => {
   )
 
   test.if(isLinux)(
-    'enableWeakerNestedSandbox does not add CAP_SETFCAP or rw /proc when seccomp is disabled',
+    'enableWeakerNestedSandbox adds CAP_SETFCAP and rw /proc when apply-seccomp runs (stripped before exec)',
     async () => {
       const wrapped = await wrapCommandWithSandboxLinux({
         command: 'echo ok',
@@ -510,9 +510,16 @@ describe('Linux bwrap hardening regressions', () => {
         enableWeakerNestedSandbox: true,
         readConfig: { denyOnly: [] },
         writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
+        // argv0 route: no binary existence check, so this assertion does not
+        // depend on a built apply-seccomp on the host.
+        seccompConfig: { argv0: 'apply-seccomp', applyPath: '/usr/bin/true' },
       })
-      expect(wrapped).not.toContain('CAP_SETFCAP')
-      expect(wrapped).not.toContain('--bind /proc /proc')
+      // apply-seccomp now runs even under allowAllUnixSockets (observer mode);
+      // weaker mode must pass CAP_SETFCAP + rw /proc through for its nested
+      // userns. apply-seccomp drops every cap before exec, so the workload runs
+      // cap-free — no real capability grant.
+      expect(wrapped).toContain('CAP_SETFCAP')
+      expect(wrapped).toContain('--bind /proc /proc')
     },
   )
 })

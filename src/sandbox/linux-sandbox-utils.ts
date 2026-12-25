@@ -2066,29 +2066,30 @@ export async function wrapCommandWithSandboxLinux(
   try {
     // ========== SECCOMP FILTER (Unix Socket Blocking) ==========
     // apply-seccomp wraps the workload and applies the baked-in BPF filter
-    // that blocks socket(AF_UNIX, ...). Skipped when allowAllUnixSockets is true.
-    if (!allowAllUnixSockets) {
-      const resolvedSeccomp = resolveApplySeccompPrefix(
-        seccompConfig?.applyPath,
-        seccompConfig?.argv0,
-      )
-      applySeccompPrefix = resolvedSeccomp?.prefix
-      applySeccompBinaryPath = resolvedSeccomp?.binaryPath
+    // that blocks socket(AF_UNIX, ...). When allowAllUnixSockets is true the
+    // unix-block filter is omitted (SRT_ALLOW_UNIX_SOCKETS=1) but the binary
+    // still runs so the USER_NOTIF file observer stays active.
+    const resolvedSeccomp = resolveApplySeccompPrefix(
+      seccompConfig?.applyPath,
+      seccompConfig?.argv0,
+    )
+    applySeccompPrefix = resolvedSeccomp?.prefix
+    applySeccompBinaryPath = resolvedSeccomp?.binaryPath
 
-      if (!applySeccompPrefix) {
-        logForDebugging(
-          '[Sandbox Linux] apply-seccomp binary not available - unix socket blocking disabled. ' +
-            'Install @bramvanoploo/sandbox-runtime globally for full protection.',
-          { level: 'warn' },
-        )
-      } else {
-        logForDebugging(
-          '[Sandbox Linux] Applying seccomp filter for Unix socket blocking',
-        )
-      }
+    if (!applySeccompPrefix) {
+      logForDebugging(
+        '[Sandbox Linux] apply-seccomp binary not available - unix socket blocking disabled. ' +
+          'Install @bramvanoploo/sandbox-runtime globally for full protection.',
+        { level: 'warn' },
+      )
+    } else if (allowAllUnixSockets) {
+      bwrapArgs.push('--setenv', 'SRT_ALLOW_UNIX_SOCKETS', '1')
+      logForDebugging(
+        '[Sandbox Linux] apply-seccomp: unix-block omitted (allowAllUnixSockets), observer retained',
+      )
     } else {
       logForDebugging(
-        '[Sandbox Linux] Skipping seccomp filter - allowAllUnixSockets is enabled',
+        '[Sandbox Linux] Applying seccomp filter for Unix socket blocking',
       )
     }
 
@@ -2350,7 +2351,11 @@ export async function wrapCommandWithSandboxLinux(
     if (hasReadRestrictions || hasWriteRestrictions)
       restrictions.push('filesystem')
     if (hasEnvRestrictions) restrictions.push('env')
-    if (applySeccompPrefix) restrictions.push('seccomp(unix-block)')
+    if (applySeccompPrefix) {
+      restrictions.push(
+        allowAllUnixSockets ? 'seccomp(observer)' : 'seccomp(unix-block)',
+      )
+    }
 
     logForDebugging(
       `[Sandbox Linux] Wrapped command with bwrap (${restrictions.join(', ')} restrictions)`,

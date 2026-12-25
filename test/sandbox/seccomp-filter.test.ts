@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { whichSync } from '../../src/utils/which.js'
 import { getApplySeccompBinaryPath } from '../../src/sandbox/generate-seccomp-filter.js'
 import {
@@ -171,6 +173,37 @@ describe.if(isLinux)('AF_UNIX socketpair Filtering', () => {
 })
 
 describe.if(isLinux)('allowAllUnixSockets observer mode', () => {
+  it('runs apply-seccomp with SRT_ALLOW_UNIX_SOCKETS and binds the observe socket', async () => {
+    if (checkLinuxDependencies().errors.length > 0) return
+    const applySeccomp = getApplySeccompBinaryPath()
+    if (!applySeccomp) return
+
+    // The observe bind only needs the path to exist at wrap time; the
+    // connection happens at run time. A plain temp file is enough.
+    const observePath = join(tmpdir(), `srt-observe-test-${Date.now()}.sock`)
+    writeFileSync(observePath, '')
+    try {
+      const wrappedCommand = await wrapCommandWithSandboxLinux({
+        command: 'echo test',
+        needsNetworkRestriction: false,
+        writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
+        allowAllUnixSockets: true,
+        observeSocketPath: observePath,
+      })
+
+      // apply-seccomp must run even with AF_UNIX allowed...
+      expect(wrappedCommand).toContain(applySeccomp)
+      // ...with the unix-block omitted...
+      expect(wrappedCommand).toContain('SRT_ALLOW_UNIX_SOCKETS')
+      // ...and the observer wired to the violation monitor.
+      expect(wrappedCommand).toContain('SRT_OBSERVE_SOCK')
+    } finally {
+      unlinkSync(observePath)
+    }
+  })
+})
+
+describe.if(isLinux)('allowAllUnixSockets observer mode (binary)', () => {
   const script = [
     'import errno, socket',
     'try:',
