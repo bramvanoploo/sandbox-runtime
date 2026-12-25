@@ -922,7 +922,11 @@ int main(int argc, char *argv[]) {
      * NO_NEW_PRIVS (required) and before the unix-block filter / exec so only
      * the workload is observed. */
     install_observe_filter(sp[1]);
-    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0) {
+    /* SRT_ALLOW_UNIX_SOCKETS=1 omits the unix-block filter so the workload may
+     * use AF_UNIX (display/audio/portals); the observer above still runs. */
+    const char *allow_unix = getenv("SRT_ALLOW_UNIX_SOCKETS");
+    if (!(allow_unix && *allow_unix) &&
+        prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) < 0) {
         die("apply-seccomp: prctl(PR_SET_SECCOMP)");
     }
 

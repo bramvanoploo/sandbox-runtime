@@ -169,3 +169,34 @@ describe.if(isLinux)('AF_UNIX socketpair Filtering', () => {
     expect(r.stdout).toContain('SEQPACKET=OK')
   })
 })
+
+describe.if(isLinux)('allowAllUnixSockets observer mode', () => {
+  const script = [
+    'import errno, socket',
+    'try:',
+    '    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)',
+    '    a.close(); b.close()',
+    '    print("DGRAM=OK")',
+    'except OSError as e:',
+    '    print("DGRAM=" + errno.errorcode.get(e.errno, str(e.errno)))',
+  ].join('\n')
+
+  it('SRT_ALLOW_UNIX_SOCKETS=1 lifts the AF_UNIX block; unset keeps it blocked', () => {
+    const applySeccomp = getApplySeccompBinaryPath()
+    expect(applySeccomp).toBeTruthy()
+
+    const withFlag = spawnSync(applySeccomp!, ['python3', '-c', script], {
+      encoding: 'utf8',
+      timeout: 10000,
+      env: { ...process.env, SRT_ALLOW_UNIX_SOCKETS: '1' },
+    })
+    expect(withFlag.status).toBe(0)
+    expect(withFlag.stdout).toContain('DGRAM=OK')
+
+    const withoutFlag = spawnSync(applySeccomp!, ['python3', '-c', script], {
+      encoding: 'utf8',
+      timeout: 10000,
+    })
+    expect(withoutFlag.stdout).toContain('DGRAM=EPERM')
+  })
+})
