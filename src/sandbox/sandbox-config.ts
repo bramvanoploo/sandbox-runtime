@@ -1035,6 +1035,24 @@ const SeccompConfigSchema = z
   .strict()
 
 /**
+ * Telemetry configuration schema
+ */
+export const TelemetryConfigSchema = z
+  .object({
+    filesystem: z
+      .boolean()
+      .optional()
+      .describe(
+        'Emit filesystem violation telemetry events (default: true). ' +
+          'When false, filesystem violation events are suppressed on both ' +
+          'Linux (the seccomp file observer is not started) and macOS ' +
+          '(`file-*` Seatbelt log events are dropped); network and session ' +
+          'events are unaffected. Fixed at initialize().',
+      ),
+  })
+  .strict()
+
+/**
  * Main configuration schema for Sandbox Runtime validation
  */
 export const SandboxRuntimeConfigSchema = z
@@ -1050,20 +1068,9 @@ export const SandboxRuntimeConfigSchema = z
     ignoreViolations: IgnoreViolationsConfigSchema.optional().describe(
       'Optional configuration for ignoring specific violations',
     ),
-    telemetry: z
-      .object({
-        filesystem: z
-          .boolean()
-          .optional()
-          .describe(
-            'Emit filesystem (file-block) telemetry events on Linux (default: true). ' +
-              'When false the seccomp file observer is not started and file events are ' +
-              'hidden from the activity log; network and session events are unaffected.',
-          ),
-      })
-      .strict()
-      .optional()
-      .describe('Telemetry configuration (currently Linux file-block events).'),
+    telemetry: TelemetryConfigSchema.optional().describe(
+      'Telemetry configuration (fixed at initialize()).',
+    ),
     enableWeakerNestedSandbox: z
       .boolean()
       .optional()
@@ -1404,6 +1411,7 @@ export type CredentialsConfig = z.infer<typeof CredentialsConfigSchema>
 export type IgnoreViolationsConfig = z.infer<
   typeof IgnoreViolationsConfigSchema
 >
+export type TelemetryConfig = z.infer<typeof TelemetryConfigSchema>
 export type SeccompConfig = z.infer<typeof SeccompConfigSchema>
 export type CapabilitiesConfig = z.infer<typeof CapabilitiesConfigSchema>
 export type SandboxRuntimeConfig = z.infer<typeof SandboxRuntimeConfigSchema>

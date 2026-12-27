@@ -1,4 +1,5 @@
 import { describe, test, expect } from 'bun:test'
+import { TelemetryConfigSchema } from '../src/index.js'
 import { SandboxRuntimeConfigSchema } from '../src/sandbox/sandbox-config.js'
 
 describe('Config Validation', () => {
@@ -2389,6 +2390,52 @@ describe('Config Validation', () => {
               },
             ],
           },
+        }).success,
+      ).toBe(false)
+    })
+
+    test('validates telemetry configuration and enforces strict schema', () => {
+      const base = {
+        network: { allowedDomains: [], deniedDomains: [] },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+      }
+
+      expect(SandboxRuntimeConfigSchema.safeParse(base).success).toBe(true)
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({ ...base, telemetry: {} })
+          .success,
+      ).toBe(true)
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          telemetry: { filesystem: true },
+        }).success,
+      ).toBe(true)
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          telemetry: { filesystem: false },
+        }).success,
+      ).toBe(true)
+
+      expect(TelemetryConfigSchema.safeParse({}).success).toBe(true)
+      expect(
+        TelemetryConfigSchema.safeParse({ filesystem: true }).success,
+      ).toBe(true)
+
+      for (const badValue of ['false', 0, null]) {
+        expect(
+          SandboxRuntimeConfigSchema.safeParse({
+            ...base,
+            telemetry: { filesystem: badValue },
+          }).success,
+        ).toBe(false)
+      }
+
+      expect(
+        SandboxRuntimeConfigSchema.safeParse({
+          ...base,
+          telemetry: { filesystem: true, network: false },
         }).success,
       ).toBe(false)
     })

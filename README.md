@@ -12,7 +12,7 @@ Lightweight OS-level sandboxing for enforcing filesystem, device, IPC, credentia
 - **Hardware & desktop capabilities:** platform-agnostic `capabilities` toggles (`display`, `gpu`, `audioPlayback`, `audioCapture`, `videoCapture`, `desktopPortals`, `clipboard`, `pty`) resolved into OS-specific socket, device, and Mach IPC rules
 - **Credential protection:** deny or mask declared secret files and env vars with proxy-side header & streaming body sentinel substitution, plus AWS SigV4 (`credentials.awsPairs` / `credentials.sigv4`) re-signing
 - **Unix socket restrictions:** block `AF_UNIX` / `AF_VSOCK` / `io_uring_*` via Linux `seccomp` (or Seatbelt on macOS) or selectively allow IPC sockets with the Linux sensitive-socket guardrail
-- **Violation monitoring & sidecar protocol:** real-time blocked-access alerts on macOS and Linux (`SandboxViolationStore`, including live `.onViolation()` streaming), allowed-connection telemetry (`onNetworkAllowed`), interactive network prompts (`--ask-network`), and CLI sidecar integration (`--control-fd`, `--events-fd`, `--check-env`)
+- **Violation monitoring & sidecar protocol:** real-time blocked-access alerts on macOS and Linux (`SandboxViolationStore`, including live `.onViolation()` streaming and optional `telemetry.filesystem: false` opt-out for filesystem violation events on both platforms), allowed-connection telemetry (`onNetworkAllowed`), interactive network prompts (`--ask-network`), and CLI sidecar integration (`--control-fd`, `--events-fd`, `--check-env`)
 
 ## Prerequisites
 

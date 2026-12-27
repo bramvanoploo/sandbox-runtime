@@ -212,9 +212,15 @@ describe.if(isLinux)('allowAllUnixSockets allow-unix mode (binary)', () => {
     '    print("DGRAM=OK")',
     'except OSError as e:',
     '    print("DGRAM=" + errno.errorcode.get(e.errno, str(e.errno)))',
+    'try:',
+    '    s = socket.socket(getattr(socket, "AF_VSOCK", 40), socket.SOCK_STREAM)',
+    '    s.close()',
+    '    print("VSOCK=OK")',
+    'except OSError as e:',
+    '    print("VSOCK=" + errno.errorcode.get(e.errno, str(e.errno)))',
   ].join('\n')
 
-  it('SRT_ALLOW_UNIX=1 installs the vsock-only filter so AF_UNIX works; unset blocks it', () => {
+  it('SRT_ALLOW_UNIX=1 installs the vsock-only filter so AF_UNIX works and AF_VSOCK is blocked; unset blocks both', () => {
     const applySeccomp = getApplySeccompBinaryPath()
     expect(applySeccomp).toBeTruthy()
 
@@ -225,11 +231,17 @@ describe.if(isLinux)('allowAllUnixSockets allow-unix mode (binary)', () => {
     })
     expect(withFlag.status).toBe(0)
     expect(withFlag.stdout).toContain('DGRAM=OK')
+    expect(withFlag.stdout).toContain('VSOCK=EPERM')
 
+    const cleanEnv = { ...process.env }
+    delete cleanEnv.SRT_ALLOW_UNIX
     const withoutFlag = spawnSync(applySeccomp!, ['python3', '-c', script], {
       encoding: 'utf8',
       timeout: 10000,
+      env: cleanEnv,
     })
+    expect(withoutFlag.status).toBe(0)
     expect(withoutFlag.stdout).toContain('DGRAM=EPERM')
+    expect(withoutFlag.stdout).toContain('VSOCK=EPERM')
   })
 })

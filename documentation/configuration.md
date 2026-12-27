@@ -159,6 +159,7 @@ Declare sensitive files and environment variables under `credentials` (`files` a
 - `mandatoryDenySearchDepth` — *(Linux)* Maximum directory depth below `cwd` to scan for nested `.git` directories (integer `0–10`, default `3`).
 
 - `ignoreViolations` — Map of command patterns to path arrays whose violations should be ignored.
+- `telemetry.filesystem` — Emit `kind: "filesystem"` violation events (boolean, default `true`). When `false`, filesystem violation events are suppressed on both Linux (the seccomp file observer is not started and no observe socket is bound) and macOS (`file-*` Seatbelt log events are dropped); network and non-filesystem/session telemetry remain active. Fixed at `initialize()` (changing it via `updateConfig()` throws, and per-call `customConfig.telemetry` in `wrapWithSandbox()` is ignored).
 - `enableWeakerNestedSandbox` — Weaker Linux mode for running inside Docker without privileged namespaces (boolean, default `false`).
 - `bwrapPath` / `socatPath` — *(Linux)* Absolute paths to `bwrap` and `socat` binaries instead of resolving via `PATH`. Explicit overrides fail closed in `checkDependencies()` when missing or non-executable rather than falling back to `PATH`.
 - `seccomp` — *(Linux)* Custom `{ applyPath?, argv0? }` for `apply-seccomp` (supports multicall binaries dispatching on `ARGV0`). When `applyPath` is set without `argv0`, `checkDependencies()` fails closed if the binary is missing or non-executable rather than falling back to bundled binaries.
