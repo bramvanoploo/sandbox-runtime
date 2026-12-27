@@ -1050,6 +1050,20 @@ export const SandboxRuntimeConfigSchema = z
     ignoreViolations: IgnoreViolationsConfigSchema.optional().describe(
       'Optional configuration for ignoring specific violations',
     ),
+    telemetry: z
+      .object({
+        filesystem: z
+          .boolean()
+          .optional()
+          .describe(
+            'Emit filesystem (file-block) telemetry events on Linux (default: true). ' +
+              'When false the seccomp file observer is not started and file events are ' +
+              'hidden from the activity log; network and session events are unaffected.',
+          ),
+      })
+      .strict()
+      .optional()
+      .describe('Telemetry configuration (currently Linux file-block events).'),
     enableWeakerNestedSandbox: z
       .boolean()
       .optional()

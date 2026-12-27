@@ -1055,7 +1055,15 @@ export function createSandboxManager(): ISandboxManager {
           )
           logForDebugging('Started macOS sandbox log monitor')
         }
-        if (enableLogMonitor && getPlatform() === 'linux') {
+        // telemetry.filesystem: false opts out of Linux file-block telemetry:
+        // the observer is not started, so observeSocketPath stays undefined and
+        // linux-sandbox-utils binds no observe socket. Network/session telemetry
+        // (recordNetworkViolation / NetworkAllowedCallback) is unaffected.
+        if (
+          enableLogMonitor &&
+          getPlatform() === 'linux' &&
+          config.telemetry?.filesystem !== false
+        ) {
           monitorAllowDevicePaths = computeLinuxMonitorDevicePaths(config)
           const buildLinuxMonitorPolicy = (
             cfg: SandboxRuntimeConfig | undefined,
