@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'bun:test'
 import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, unlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { whichSync } from '../../src/utils/which.js'
 import { getApplySeccompBinaryPath } from '../../src/sandbox/generate-seccomp-filter.js'
 import {
@@ -167,5 +169,79 @@ describe.if(isLinux)('AF_UNIX socketpair Filtering', () => {
     expect(r.stdout).toContain('STREAM=OK')
     expect(r.stdout).toContain('STREAM_FLAGS=OK')
     expect(r.stdout).toContain('SEQPACKET=OK')
+  })
+})
+
+describe.if(isLinux)('allowAllUnixSockets allow-unix mode', () => {
+  it('runs apply-seccomp with SRT_ALLOW_UNIX and binds the observe socket', async () => {
+    if (checkLinuxDependencies().errors.length > 0) return
+    const applySeccomp = getApplySeccompBinaryPath()
+    if (!applySeccomp) return
+
+    // The observe bind only needs the path to exist at wrap time; the
+    // connection happens at run time. A plain temp file is enough.
+    const observePath = join(tmpdir(), `srt-observe-test-${Date.now()}.sock`)
+    writeFileSync(observePath, '')
+    try {
+      const wrappedCommand = await wrapCommandWithSandboxLinux({
+        command: 'echo test',
+        needsNetworkRestriction: false,
+        writeConfig: { allowOnly: ['/tmp'], denyWithinAllow: [] },
+        allowAllUnixSockets: true,
+        observeSocketPath: observePath,
+      })
+
+      // apply-seccomp must run even with AF_UNIX allowed...
+      expect(wrappedCommand).toContain(applySeccomp)
+      // ...with the vsock-only filter selected (AF_UNIX allowed)...
+      expect(wrappedCommand).toContain('SRT_ALLOW_UNIX')
+      // ...and the observer wired to the violation monitor.
+      expect(wrappedCommand).toContain('SRT_OBSERVE_SOCK')
+    } finally {
+      unlinkSync(observePath)
+    }
+  })
+})
+
+describe.if(isLinux)('allowAllUnixSockets allow-unix mode (binary)', () => {
+  const script = [
+    'import errno, socket',
+    'try:',
+    '    a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)',
+    '    a.close(); b.close()',
+    '    print("DGRAM=OK")',
+    'except OSError as e:',
+    '    print("DGRAM=" + errno.errorcode.get(e.errno, str(e.errno)))',
+    'try:',
+    '    s = socket.socket(getattr(socket, "AF_VSOCK", 40), socket.SOCK_STREAM)',
+    '    s.close()',
+    '    print("VSOCK=OK")',
+    'except OSError as e:',
+    '    print("VSOCK=" + errno.errorcode.get(e.errno, str(e.errno)))',
+  ].join('\n')
+
+  it('SRT_ALLOW_UNIX=1 installs the vsock-only filter so AF_UNIX works and AF_VSOCK is blocked; unset blocks both', () => {
+    const applySeccomp = getApplySeccompBinaryPath()
+    expect(applySeccomp).toBeTruthy()
+
+    const withFlag = spawnSync(applySeccomp!, ['python3', '-c', script], {
+      encoding: 'utf8',
+      timeout: 10000,
+      env: { ...process.env, SRT_ALLOW_UNIX: '1' },
+    })
+    expect(withFlag.status).toBe(0)
+    expect(withFlag.stdout).toContain('DGRAM=OK')
+    expect(withFlag.stdout).toContain('VSOCK=EPERM')
+
+    const cleanEnv = { ...process.env }
+    delete cleanEnv.SRT_ALLOW_UNIX
+    const withoutFlag = spawnSync(applySeccomp!, ['python3', '-c', script], {
+      encoding: 'utf8',
+      timeout: 10000,
+      env: cleanEnv,
+    })
+    expect(withoutFlag.status).toBe(0)
+    expect(withoutFlag.stdout).toContain('DGRAM=EPERM')
+    expect(withoutFlag.stdout).toContain('VSOCK=EPERM')
   })
 })

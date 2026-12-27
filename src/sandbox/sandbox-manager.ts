@@ -299,6 +299,10 @@ function stableConfigKey(cfg: SandboxRuntimeConfig): string {
   return canonicalJson({ ...cfg, network: restNetwork })
 }
 
+function isFilesystemTelemetryEnabled(cfg: SandboxRuntimeConfig): boolean {
+  return cfg.telemetry?.filesystem !== false
+}
+
 export interface InitializeOptions {
   /**
    * Register process-level SIGINT/SIGTERM handlers that reset this manager
@@ -1046,16 +1050,29 @@ export function createSandboxManager(): ISandboxManager {
         const resolveCommandText = (cmd: string): string =>
           commandTextByKey.get(cmd) ?? cmd
 
+        // telemetry.filesystem: false opts out of filesystem violation
+        // telemetry on both platforms: on macOS `file-*` Seatbelt log events
+        // are dropped, and on Linux the seccomp file observer is not started
+        // (so observeSocketPath stays undefined and linux-sandbox-utils binds
+        // no observe socket). Network and session telemetry
+        // (recordNetworkViolation / NetworkAllowedCallback) are unaffected.
+        const includeFilesystemTelemetry = isFilesystemTelemetryEnabled(config)
+
         if (enableLogMonitor && getPlatform() === 'macos') {
           logMonitorShutdown = startMacOSSandboxLogMonitor(
             sandboxViolationStore.addViolation.bind(sandboxViolationStore),
             config.ignoreViolations,
             macosSessionSuffix,
             resolveCommandText,
+            { includeFilesystem: includeFilesystemTelemetry },
           )
           logForDebugging('Started macOS sandbox log monitor')
         }
-        if (enableLogMonitor && getPlatform() === 'linux') {
+        if (
+          enableLogMonitor &&
+          getPlatform() === 'linux' &&
+          includeFilesystemTelemetry
+        ) {
           monitorAllowDevicePaths = computeLinuxMonitorDevicePaths(config)
           const buildLinuxMonitorPolicy = (
             cfg: SandboxRuntimeConfig | undefined,
@@ -1941,8 +1958,9 @@ export function createSandboxManager(): ISandboxManager {
    * enable/deny domains for already-running sandboxed children.
    * `network.parentProxy` changes are live too: the proxies re-read
    * the re-resolved parent per request through a getter. Changing
-   * `network.httpProxyPort`/`socksProxyPort` throws: topology is fixed
-   * at initialize() — call reset() + initialize() to change it.
+   * `network.httpProxyPort`/`socksProxyPort`, `network.disabled`, or
+   * `telemetry.filesystem` throws: topology and telemetry opt-out are fixed
+   * at initialize() — call reset() + initialize() to change them.
    *
    * On macOS/Linux, new commands pick up filesystem changes when
    * their seatbelt profile / bwrap argv is generated. Already-running
@@ -1961,6 +1979,16 @@ export function createSandboxManager(): ISandboxManager {
     ) {
       throw new Error(
         'updateConfig: network.disabled cannot change after initialize() — ' +
+          'call reset() then initialize() to apply.',
+      )
+    }
+    if (
+      config &&
+      isFilesystemTelemetryEnabled(config) !==
+        isFilesystemTelemetryEnabled(parsed)
+    ) {
+      throw new Error(
+        'updateConfig: telemetry.filesystem cannot change after initialize() — ' +
           'call reset() then initialize() to apply.',
       )
     }

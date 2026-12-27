@@ -36,11 +36,11 @@ The nested PID namespace prevents the sandboxed command from inspecting or `ptra
 
 Denied operations return `EPERM` at the OS level.
 
-- **macOS:** `SandboxViolationStore` taps into the macOS system sandbox violation log store for real-time alerts. You can also stream logs manually:
+- **macOS:** `SandboxViolationStore` taps into the macOS system sandbox violation log store for real-time alerts (when `telemetry.filesystem: false`, `file-*` / `kind: 'filesystem'` events are dropped while network and other Seatbelt denials remain active). You can also stream logs manually:
   ```bash
   log stream --predicate 'process == "sandbox-exec"' --style syslog
   ```
-- **Linux:** `apply-seccomp`'s `USER_NOTIF` observer reports write-intent filesystem syscalls over a Unix observe socket and classifies them against `allowWrite`/`denyWrite`/`ignoreViolations` to emit `kind: 'filesystem'` violations in `SandboxViolationStore` (`allowDevices` paths are included in allowed write paths so `O_RDWR` opens on allowed `/dev` nodes do not emit false positives). Linux filesystem violation monitoring stays active in every configuration: `apply-seccomp` always runs, and `allowAllUnixSockets: true` (including when elevated by Linux `display`, PipeWire/PulseAudio, or `desktopPortals` capabilities) only swaps in a vsock-only BPF filter that keeps `AF_VSOCK` and `io_uring_*` blocked. Network proxy violations (`malformed`, `port`, `denied`, `allowlist`, `dns-rebinding`) remain active on both platforms. For manual syscall debugging, use `strace`:
+- **Linux:** `apply-seccomp`'s `USER_NOTIF` observer reports write-intent filesystem syscalls over a Unix observe socket and classifies them against `allowWrite`/`denyWrite`/`ignoreViolations` to emit `kind: 'filesystem'` violations in `SandboxViolationStore` (`allowDevices` paths are included in allowed write paths so `O_RDWR` opens on allowed `/dev` nodes do not emit false positives). Linux filesystem violation monitoring stays active in every configuration unless `telemetry.filesystem: false` is set (which skips starting the observer and observe socket altogether): `apply-seccomp` always runs, and `allowAllUnixSockets: true` (including when elevated by Linux `display`, PipeWire/PulseAudio, or `desktopPortals` capabilities) only swaps in a vsock-only BPF filter that keeps `AF_VSOCK` and `io_uring_*` blocked. Network proxy violations (`malformed`, `port`, `denied`, `allowlist`, `dns-rebinding`) remain active on both platforms. For manual syscall debugging, use `strace`:
   ```bash
   strace -f srt <your-command> 2>&1 | grep EPERM
   ```

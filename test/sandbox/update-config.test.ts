@@ -698,4 +698,40 @@ describe('SandboxManager.initialize lifecycle', () => {
     ])
     expect(SandboxManager.getProxyPort()).toBeDefined()
   })
+
+  it('rejects changing telemetry.filesystem after initialize() and allows unchanged effective values', async () => {
+    await SandboxManager.initialize(config)
+    expect(() =>
+      SandboxManager.updateConfig({
+        ...config,
+        telemetry: { filesystem: false },
+      }),
+    ).toThrow(/telemetry\.filesystem cannot change after initialize/i)
+
+    // Equivalent default values (undefined / {} / { filesystem: true }) pass.
+    SandboxManager.updateConfig({ ...config, telemetry: {} })
+    SandboxManager.updateConfig({
+      ...config,
+      telemetry: { filesystem: true },
+    })
+
+    await SandboxManager.reset()
+    await SandboxManager.initialize({
+      ...config,
+      telemetry: { filesystem: false },
+    })
+    expect(() =>
+      SandboxManager.updateConfig({
+        ...config,
+        telemetry: { filesystem: true },
+      }),
+    ).toThrow(/telemetry\.filesystem cannot change after initialize/i)
+    expect(() => SandboxManager.updateConfig(config)).toThrow(
+      /telemetry\.filesystem cannot change after initialize/i,
+    )
+    SandboxManager.updateConfig({
+      ...config,
+      telemetry: { filesystem: false },
+    })
+  })
 })

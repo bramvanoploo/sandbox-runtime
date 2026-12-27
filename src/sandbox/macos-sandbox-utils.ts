@@ -20,6 +20,7 @@ import {
 } from './sandbox-utils.js'
 import type {
   SandboxViolationCallback,
+  SandboxViolationEvent,
   SandboxViolationKind,
 } from './sandbox-violation-store.js'
 
@@ -1652,49 +1653,42 @@ export function extractMacOSViolationPath(
   return m[1].replace(/\s+CMD64_\S+$/, '').trim() || undefined
 }
 
-/**
- * Start monitoring macOS system logs for sandbox violations
- * Look for sandbox-related kernel deny events ending in {logTag}
- */
-export function startMacOSSandboxLogMonitor(
-  callback: SandboxViolationCallback,
-  ignoreViolations?: IgnoreViolationsConfig,
-  sessionSuffix = defaultSessionSuffix,
-  resolveCommandText?: (command: string) => string,
-): () => void {
-  const safeSuffix = validateSessionSuffix(sessionSuffix)
-  // Pre-compile regex patterns for better performance
-  const cmdExtractRegex = /CMD64_(.+?)_END/
-  const sandboxExtractRegex = /Sandbox:\s+(.+)$/
+const MACOS_CMD_EXTRACT_REGEX = /CMD64_(.+?)_END/
+const MACOS_SANDBOX_EXTRACT_REGEX = /Sandbox:\s+(.+)$/
 
-  // Pre-process ignore patterns for faster lookup
+/**
+ * Create a parser/filter for macOS Seatbelt log lines that pre-computes ignore
+ * patterns once. Returns `undefined` for filtered lines.
+ */
+export function createMacOSViolationParser(options?: {
+  ignoreViolations?: IgnoreViolationsConfig
+  resolveCommandText?: (command: string) => string
+  includeFilesystem?: boolean
+}): (
+  violationLine: string,
+  commandLine?: string,
+) => SandboxViolationEvent | undefined {
+  const ignoreViolations = options?.ignoreViolations
+  const resolveCommandText = options?.resolveCommandText
+  const includeFilesystem = options?.includeFilesystem ?? true
   const wildcardPaths = ignoreViolations?.['*'] || []
   const commandPatterns = ignoreViolations
     ? Object.entries(ignoreViolations).filter(([pattern]) => pattern !== '*')
     : []
 
-  // Stream and filter kernel logs for all sandbox violations
-  // Use SIP-protected /usr/bin/log and ignore unused stdin.
-  const logProcess = spawn(
-    '/usr/bin/log',
-    [
-      'stream',
-      '--predicate',
-      `(eventMessage ENDSWITH "${safeSuffix}")`,
-      '--style',
-      'compact',
-    ],
-    { stdio: ['ignore', 'pipe', 'pipe'] },
-  )
-
-  const emitViolation = (violationLine: string, commandLine?: string): void => {
-    const sandboxMatch = violationLine.match(sandboxExtractRegex)
-    if (!sandboxMatch?.[1]) return
+  return (violationLine, commandLine) => {
+    const sandboxMatch = violationLine.match(MACOS_SANDBOX_EXTRACT_REGEX)
+    if (!sandboxMatch?.[1]) return undefined
     const violationDetails = sandboxMatch[1]
+
+    const kind = classifyMacOSViolationKind(violationDetails)
+    if (kind === 'filesystem' && !includeFilesystem) {
+      return undefined
+    }
 
     let command: string | undefined
     const cmdSource = commandLine ?? violationLine
-    const cmdMatch = cmdSource.match(cmdExtractRegex)
+    const cmdMatch = cmdSource.match(MACOS_CMD_EXTRACT_REGEX)
     const encodedCommand = cmdMatch?.[1]
     if (encodedCommand) {
       try {
@@ -1711,7 +1705,7 @@ export function startMacOSSandboxLogMonitor(
       violationDetails.includes('mach-lookup com.apple.diagnosticd') ||
       violationDetails.includes('mach-lookup com.apple.analyticsd')
     ) {
-      return
+      return undefined
     }
 
     // Wildcard ignores apply regardless of whether command was decoded
@@ -1719,7 +1713,7 @@ export function startMacOSSandboxLogMonitor(
       wildcardPaths.length > 0 &&
       wildcardPaths.some(p => violationDetails.includes(p))
     ) {
-      return
+      return undefined
     }
 
     if (command) {
@@ -1728,24 +1722,63 @@ export function startMacOSSandboxLogMonitor(
           command.includes(pattern) &&
           paths.some(p => violationDetails.includes(p))
         ) {
-          return
+          return undefined
         }
       }
     }
 
-    const kind = classifyMacOSViolationKind(violationDetails)
     const violationPath =
       kind === 'filesystem'
         ? extractMacOSViolationPath(violationDetails)
         : undefined
-    callback({
+    return {
       line: violationDetails,
       command,
       encodedCommand,
       timestamp: new Date(),
       ...(kind ? { kind } : {}),
       ...(violationPath ? { path: violationPath } : {}),
-    })
+    }
+  }
+}
+
+/**
+ * Start monitoring macOS system logs for sandbox violations
+ * Look for sandbox-related kernel deny events ending in {logTag}
+ */
+export function startMacOSSandboxLogMonitor(
+  callback: SandboxViolationCallback,
+  ignoreViolations?: IgnoreViolationsConfig,
+  sessionSuffix = defaultSessionSuffix,
+  resolveCommandText?: (command: string) => string,
+  options?: { includeFilesystem?: boolean },
+): () => void {
+  const safeSuffix = validateSessionSuffix(sessionSuffix)
+  const parseViolation = createMacOSViolationParser({
+    ignoreViolations,
+    resolveCommandText,
+    includeFilesystem: options?.includeFilesystem ?? true,
+  })
+
+  // Stream and filter kernel logs for all sandbox violations
+  // Use SIP-protected /usr/bin/log and ignore unused stdin.
+  const logProcess = spawn(
+    '/usr/bin/log',
+    [
+      'stream',
+      '--predicate',
+      `(eventMessage ENDSWITH "${safeSuffix}")`,
+      '--style',
+      'compact',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] },
+  )
+
+  const emitViolation = (violationLine: string, commandLine?: string): void => {
+    const event = parseViolation(violationLine, commandLine)
+    if (event) {
+      callback(event)
+    }
   }
 
   let pendingViolation: string | undefined
@@ -1767,7 +1800,7 @@ export function startMacOSSandboxLogMonitor(
   rl?.on('line', line => {
     if (line.includes('Sandbox:') && line.includes('deny')) {
       flushPending()
-      if (cmdExtractRegex.test(line)) {
+      if (MACOS_CMD_EXTRACT_REGEX.test(line)) {
         emitViolation(line)
       } else {
         pendingViolation = line

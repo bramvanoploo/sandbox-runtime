@@ -36,6 +36,7 @@ export type {
   Sigv4Config,
   CredentialMode,
   IgnoreViolationsConfig,
+  TelemetryConfig,
 } from './sandbox/sandbox-config.js'
 
 export {
@@ -49,6 +50,7 @@ export {
   AwsPairConfigSchema,
   Sigv4ConfigSchema,
   IgnoreViolationsConfigSchema,
+  TelemetryConfigSchema,
 } from './sandbox/sandbox-config.js'
 
 // Capability resolution & host environment detection
