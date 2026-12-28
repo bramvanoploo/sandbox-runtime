@@ -186,7 +186,11 @@ export function getApplySeccompBinaryPath(
   }
 
   const result = findApplySeccompPath(seccompBinaryPath)
-  applySeccompPathCache.set(cacheKey, result)
+  // Cache only hits: a miss may become a hit once the vendor binaries are
+  // built or the package is installed later in the process.
+  if (result !== null) {
+    applySeccompPathCache.set(cacheKey, result)
+  }
   return result
 }
 

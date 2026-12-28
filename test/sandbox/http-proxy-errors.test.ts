@@ -77,6 +77,17 @@ describe('http proxy rejection contracts', () => {
     expect(res).toContain('407')
   })
 
+  test('origin-form request is resolved against Host instead of 400', async () => {
+    // 127.0.0.1:1 is unroutable: a parsed request reaches dialDirect and
+    // gets 502, whereas a parse failure would be 400.
+    const res = await rawResponse(
+      port(openProxy),
+      'GET / HTTP/1.1\r\nHost: 127.0.0.1:1\r\nConnection: close\r\n\r\n',
+    )
+    expect(res).toContain('502')
+    expect(res).not.toContain('400')
+  })
+
   test('malformed CONNECT target gets 400', async () => {
     const res = await rawResponse(
       port(openProxy),

@@ -14,6 +14,9 @@ import { logForDebugging } from '../utils/debug.js'
 
 export const SENTINEL_PREFIX = 'fake_value_'
 
+/** Upper bound on distinct sentinels per session; fail loud rather than grow memory without bound. */
+export const MAX_SENTINELS_PER_SESSION = 8192
+
 /** Canonical destination a forwarded request is headed to. */
 export interface CredentialTarget {
   readonly host: string
@@ -125,6 +128,12 @@ export class SentinelRegistry {
         `SentinelRegistry: sentinel collision when registering "${name}"`,
       )
     }
+    if (this.size >= MAX_SENTINELS_PER_SESSION) {
+      throw new Error(
+        `SentinelRegistry: session sentinel cap (${MAX_SENTINELS_PER_SESSION}) reached; ` +
+          'refusing to grow unbounded. Restart the session or reduce distinct credentials.',
+      )
+    }
     const hasPrefix = sentinel.startsWith(SENTINEL_PREFIX)
     const headerSafe = !HEADER_UNSAFE_RE.test(realValue)
     const entry: SentinelEntry = {
@@ -169,6 +178,11 @@ export class SentinelRegistry {
         entry.injectHosts = next
       }
     }
+  }
+
+  /** Whether `name` has a registered entry (used by the file-build cache). */
+  hasName(name: string): boolean {
+    return this.byName.has(name)
   }
 
   /** Real value for `sentinel`, or undefined if not registered. */

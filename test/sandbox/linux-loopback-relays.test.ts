@@ -47,6 +47,17 @@ describe('enumerateLoopbackListeners', () => {
     fs.rmSync(dir, { recursive: true, force: true })
   })
 
+  test('UDP tables are ignored (TCP-only loopback parity)', () => {
+    const dir = fs.mkdtempSync(join(tmpdir(), 'srt-loopback-udp-'))
+    fs.mkdirSync(`${dir}/net`, { recursive: true })
+    fs.writeFileSync(
+      `${dir}/net/udp`,
+      'sl local_address rem_address st\n0: 0100007F:0050 00000000:0000 07 0 0 0:0 0 0 4242 1 0\n',
+    )
+    expect(enumerateLoopbackListeners(dir)).toEqual([])
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
   test('missing tables yield nothing instead of throwing', () => {
     const dir = fs.mkdtempSync(join(tmpdir(), 'srt-loopback-empty-'))
     expect(enumerateLoopbackListeners(dir)).toEqual([])

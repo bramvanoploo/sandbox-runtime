@@ -65,6 +65,11 @@ export function enumerateLoopbackListeners(
   procRoot = '/proc',
   excludePorts: ReadonlyArray<number> = [],
 ): LoopbackListener[] {
+  // TCP only, by design: a UDP relay would need a datagram unix socket
+  // between the in-sandbox listener and the host relay, and socat's
+  // stream-oriented UNIX-CONNECT does not preserve datagram boundaries
+  // reliably. UDP loopback services therefore do not get macOS parity;
+  // TCP loopback (the common case for local dev servers) does.
   const v4 = new Set<number>()
   const v6 = new Set<number>()
   for (const table of ['tcp', 'tcp6']) {
@@ -593,7 +598,22 @@ export function checkLinuxDependencies(
         )
       }
     } else if (getApplySeccompBinaryPath() === null) {
-      warnings.push('seccomp not available - unix socket access not restricted')
+      // Fail closed in secure mode: silently running without the AF_UNIX
+      // block would let a workload that believes it is sandboxed escape
+      // via Unix sockets. The weaker-nested-sandbox opt-in is the explicit
+      // way to run without the seccomp filter.
+      if (opts?.enableWeakerNestedSandbox) {
+        warnings.push(
+          'seccomp not available - unix socket access not restricted',
+        )
+      } else {
+        errors.push(
+          'apply-seccomp binary not found - unix socket access cannot be ' +
+            'restricted. Build it with `npm run build:seccomp`, install the ' +
+            'published package (which bundles it), or set ' +
+            '"enableWeakerNestedSandbox": true to run without it.',
+        )
+      }
     }
   }
 
@@ -2099,6 +2119,18 @@ export async function wrapCommandWithSandboxLinux(
     applySeccompBinaryPath = resolvedSeccomp?.binaryPath
 
     if (!applySeccompPrefix) {
+      // Fail closed in secure mode (mirrors checkLinuxDependencies): running
+      // without the filter silently re-opens AF_UNIX. The explicit opt-outs
+      // are enableWeakerNestedSandbox and allowAllUnixSockets.
+      if (!enableWeakerNestedSandbox && !allowAllUnixSockets) {
+        throw new Error(
+          'apply-seccomp binary not found - unix socket access cannot be ' +
+            'restricted. Build it with `npm run build:seccomp`, install the ' +
+            'published package (which bundles it), or set ' +
+            '"enableWeakerNestedSandbox": true (or "allowAllUnixSockets": true) ' +
+            'to run without it.',
+        )
+      }
       logForDebugging(
         '[Sandbox Linux] apply-seccomp binary not available - seccomp filtering disabled. ' +
           'Install @bramvanoploo/sandbox-runtime globally for full protection.',

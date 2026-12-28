@@ -63,13 +63,24 @@ describe('checkLinuxDependencies', () => {
     expect(result.errors.length).toBe(2)
   })
 
-  test('returns warning when apply-seccomp missing', () => {
+  test('returns warning when apply-seccomp missing in weaker mode', () => {
+    applySpy.mockReturnValue(null)
+
+    const result = checkLinuxDependencies({ enableWeakerNestedSandbox: true })
+
+    expect(result.warnings).toContain(
+      'seccomp not available - unix socket access not restricted',
+    )
+    expect(result.errors).toEqual([])
+  })
+
+  test('returns error when apply-seccomp missing in secure mode', () => {
     applySpy.mockReturnValue(null)
 
     const result = checkLinuxDependencies()
 
-    expect(result.warnings).toContain(
-      'seccomp not available - unix socket access not restricted',
+    expect(result.errors).toContain(
+      'apply-seccomp binary not found - unix socket access cannot be restricted. Build it with `npm run build:seccomp`, install the published package (which bundles it), or set "enableWeakerNestedSandbox": true to run without it.',
     )
   })
 

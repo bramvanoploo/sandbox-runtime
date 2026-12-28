@@ -110,20 +110,25 @@ export function startLinuxSandboxViolationMonitor(
   callback: SandboxViolationCallback,
   opts: LinuxViolationMonitorOptions,
 ): LinuxViolationMonitor {
-  const normalizePrefix = (p: string): string => {
-    const norm = normalizePathForSandbox(removeTrailingGlobSuffix(p)).replace(
-      /\/+$/,
-      '',
-    )
-    return norm || '/'
+  // Memoize normalization: currentPolicy() runs per kernel event (up to
+  // 5000/s), and the same prefixes recur constantly. Pure function of the
+  // raw string, so a cache cannot go stale.
+  const normalizeCache = new Map<string, string>()
+  const normalizeCached = (p: string, literal: boolean): string => {
+    const key = `${literal ? 'L' : 'G'}:${p}`
+    let cached = normalizeCache.get(key)
+    if (cached === undefined) {
+      const norm = normalizePathForSandbox(
+        literal ? p : removeTrailingGlobSuffix(p),
+        { literal },
+      ).replace(/\/+$/, '')
+      cached = norm || '/'
+      normalizeCache.set(key, cached)
+    }
+    return cached
   }
-  const normalizeLiteralPrefix = (p: string): string => {
-    const norm = normalizePathForSandbox(p, { literal: true }).replace(
-      /\/+$/,
-      '',
-    )
-    return norm || '/'
-  }
+  const normalizePrefix = (p: string): string => normalizeCached(p, false)
+  const normalizeLiteralPrefix = (p: string): string => normalizeCached(p, true)
   const staticAllow = [
     ...opts.allowWritePaths.map(normalizePrefix),
     ...(opts.literalAllowWritePaths ?? []).map(normalizeLiteralPrefix),

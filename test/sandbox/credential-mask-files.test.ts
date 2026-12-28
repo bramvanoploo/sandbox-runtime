@@ -361,6 +361,39 @@ describe('buildMaskedFileBinds', () => {
     store.dispose()
   })
 
+  test('unchanged file reuses the cached bind across wraps', () => {
+    const reg = new SentinelRegistry()
+    const store = new MaskedFileStore()
+    const first = buildMaskedFileBinds(
+      [{ path: TOKEN_FILE, mode: 'mask' }],
+      ['api.github.com'],
+      reg,
+      store,
+    )
+    const second = buildMaskedFileBinds(
+      [{ path: TOKEN_FILE, mode: 'mask' }],
+      ['api.github.com'],
+      reg,
+      store,
+    )
+    expect(second.binds).toHaveLength(1)
+    expect(second.binds[0]!.fakePath).toBe(first.binds[0]!.fakePath)
+    expect(readFileSync(second.binds[0]!.fakePath, 'utf8')).toBe(
+      readFileSync(first.binds[0]!.fakePath, 'utf8'),
+    )
+    // After dispose, the cache must not hand back a deleted fake.
+    store.dispose()
+    const third = buildMaskedFileBinds(
+      [{ path: TOKEN_FILE, mode: 'mask' }],
+      ['api.github.com'],
+      new SentinelRegistry(),
+      store,
+    )
+    expect(third.binds).toHaveLength(1)
+    expect(existsSync(third.binds[0]!.fakePath)).toBe(true)
+    store.dispose()
+  })
+
   test('whole-file mask of a newline-only file registers the raw content', () => {
     // A file whose entire content is line endings has an empty body after
     // the trailing-newline split: there is nothing to sentinel-ize, so the
