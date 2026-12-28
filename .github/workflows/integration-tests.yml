@@ -21,9 +21,11 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             os: linux
-          # Self-hosted runner: the hosted macOS queue kept timing out (Dec 2026).
-          - arch: x86-64
-            runner: self-hosted
+          # Hosted runner: the self-hosted Intel MacBook (the only x86-64
+          # macOS runner) is offline; hosted macos-15 is arm64. Restore the
+          # self-hosted x86-64 leg when the MacBook is back online.
+          - arch: arm64
+            runner: macos-15
             os: macos
             label: macos-15
           # - arch: arm64
@@ -72,7 +74,7 @@ jobs:
       - name: Install system dependencies (macOS)
         if: matrix.os == 'macos'
         run: |
-          # self-hosted runners rely on the system zsh (5.9) — equivalent to brew's
+          # hosted and self-hosted runners rely on the system zsh (5.9) — equivalent to brew's
           zsh --version
 
       - name: Install Node dependencies
