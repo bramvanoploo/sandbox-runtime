@@ -21,15 +21,17 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
             os: linux
-          # Hosted runner: the self-hosted Intel MacBook (the only x86-64
-          # macOS runner) is offline; hosted macOS is arm64. macos-15's pool
-          # failed to acquire a runner (Dec 2026 arm64 capacity constraints),
-          # so try the macos-26 pool. Restore the self-hosted x86-64 leg when
-          # the MacBook is back online.
-          - arch: arm64
-            runner: macos-26
-            os: macos
-            label: macos-26
+          # macOS leg deferred (Dec 2026): the self-hosted Intel MacBook (the
+          # only x86-64 macOS runner) is offline, and both hosted arm64 pools
+          # (macos-15, macos-26) failed to acquire a runner within the queue
+          # window ("capacity constraints"). Restore the self-hosted x86-64
+          # leg below when the MacBook is back online — that also restores the
+          # "Tests (macos-15 / x86-64)" required-check context in the
+          # "Protect main" ruleset.
+          # - arch: x86-64
+          #   runner: self-hosted
+          #   os: macos
+          #   label: macos-15
 
     steps:
       - name: Checkout code
