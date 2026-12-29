@@ -97,6 +97,41 @@ describe('proxy auth + network deny semantics', () => {
     expect((await proxyRequest(port, 'other.net')).allowed).toBe(false)
   })
 
+  it('re-checks the port gate after an ask resolves, so a tightening updateConfig wins', async () => {
+    let resolveAsk: ((v: boolean) => void) | undefined
+    let asked = false
+    await SandboxManager.initialize(
+      {
+        network: {
+          allowedDomains: ['example.com'],
+          deniedDomains: [],
+          allowedPorts: [443],
+        },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+      },
+      async () => {
+        asked = true
+        return new Promise<boolean>(r => (resolveAsk = r))
+      },
+    )
+    const port = SandboxManager.getProxyPort()!
+    const pending = proxyRequest(port, 'nope.net')
+    for (let i = 0; i < 100 && !asked; i++) {
+      await new Promise(r => setTimeout(r, 10))
+    }
+    expect(asked).toBe(true)
+    SandboxManager.updateConfig({
+      network: {
+        allowedDomains: ['example.com'],
+        deniedDomains: [],
+        allowedPorts: [80],
+      },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    })
+    resolveAsk!(true)
+    expect((await pending).allowed).toBe(false)
+  })
+
   it('strictAllowlist denies off-allowlist hosts without consulting the callback', async () => {
     let asked = false
     await SandboxManager.initialize(
@@ -281,6 +316,29 @@ describe('SandboxManager.updateConfig', () => {
     })
     expect(SandboxManager.getConfig()?.network.filterRequest).toBe(
       filterRequest,
+    )
+  })
+
+  it('rejects parentProxy combined with deniedResolvedAddresses', async () => {
+    const base = {
+      network: {
+        allowedDomains: ['example.com'],
+        deniedDomains: [],
+        parentProxy: { http: 'http://127.0.0.1:3128' },
+        deniedResolvedAddresses: ['10.0.0.0/8'],
+      },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    }
+    await expect(SandboxManager.initialize(base)).rejects.toThrow(
+      /deniedResolvedAddresses cannot be combined with network\.parentProxy/,
+    )
+    await SandboxManager.reset()
+    await SandboxManager.initialize({
+      network: { allowedDomains: ['example.com'], deniedDomains: [] },
+      filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+    })
+    expect(() => SandboxManager.updateConfig(base)).toThrow(
+      /deniedResolvedAddresses cannot be combined with network\.parentProxy/,
     )
   })
 })

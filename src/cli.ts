@@ -688,6 +688,10 @@ async function main(): Promise<void> {
           // Set when the force timer owns teardown: the child's SIGKILL exit
           // event must not run a second teardown or exit with a different code.
           let escalating = false
+          // Set when the parent itself received SIGINT/SIGTERM and forwarded
+          // it to the child; distinguishes a graceful shutdown from the
+          // child dying by signal on its own (see child 'exit' handler).
+          let parentSignal: NodeJS.Signals | null = null
           const clearForceExitTimer = () => {
             if (forceExitTimer) {
               clearTimeout(forceExitTimer)
@@ -701,7 +705,19 @@ async function main(): Promise<void> {
             clearForceExitTimer()
 
             const graceful = signal === 'SIGINT' || signal === 'SIGTERM'
-            const exitCode = signal ? (graceful ? 0 : 1) : (code ?? 0)
+            // A signal we forwarded in response to the parent's own
+            // SIGINT/SIGTERM is a graceful parent shutdown (exit 0). A
+            // signal the child died from on its own must not look like
+            // success: use the conventional 128+signum codes.
+            const exitCode = signal
+              ? parentSignal
+                ? 0
+                : signal === 'SIGINT'
+                  ? 130
+                  : signal === 'SIGTERM'
+                    ? 143
+                    : 1
+              : (code ?? 0)
 
             const teardownGuard = setTimeout(() => {
               process.exit(exitCode)
@@ -746,6 +762,7 @@ async function main(): Promise<void> {
           })
 
           const handleShutdownSignal = (sig: 'SIGINT' | 'SIGTERM') => {
+            parentSignal = sig
             denyAllPendingAsks(ASK_CHANNEL_CLOSED)
             try {
               child.kill(sig)

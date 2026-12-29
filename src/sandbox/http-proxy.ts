@@ -450,8 +450,22 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       }
       let url: URL
       try {
-        url = new URL(req.url!)
+        // Proxies normally receive absolute-form, but tolerate origin-form
+        // (`GET /path HTTP/1.1`) by resolving against the Host header —
+        // otherwise such clients get a bare 400 even for allow-listed hosts.
+        // The Host is only used to locate the origin; requireHostMatch
+        // (below) still gates disagreements on the forwarded request.
+        const rawTarget = req.url!
+        url =
+          rawTarget.startsWith('http://') || rawTarget.startsWith('https://')
+            ? new URL(rawTarget)
+            : new URL(rawTarget, `http://${req.headers.host ?? ''}`)
       } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain' })
+        res.end('Bad Request')
+        return
+      }
+      if (!url.hostname) {
         res.writeHead(400, { 'Content-Type': 'text/plain' })
         res.end('Bad Request')
         return

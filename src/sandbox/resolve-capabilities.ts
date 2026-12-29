@@ -200,7 +200,34 @@ function readUsernsRestricted(): boolean | undefined {
  * Inspect the active host environment (display server, audio daemon, desktop
  * sockets, GPU/video devices, and Ubuntu AppArmor userns state on Linux).
  */
+// Cache keyed on the environment inputs that affect detection, so repeated
+// manager initializations don't re-probe the filesystem while tests (and
+// callers) that change those variables still get a fresh probe.
+let hostEnvCache: { key: string; info: HostEnvironmentInfo } | undefined
+
 export function detectHostEnvironment(): HostEnvironmentInfo {
+  const platform = getPlatform()
+  if (platform !== 'linux') {
+    return { platform }
+  }
+  const cacheKey = JSON.stringify([
+    process.env.HOME ?? '',
+    process.env.XDG_RUNTIME_DIR ?? '',
+    process.env.WAYLAND_DISPLAY ?? '',
+    process.env.PULSE_SERVER ?? '',
+    process.env.DBUS_SESSION_BUS_ADDRESS ?? '',
+    process.env.WSL_INTEROP ?? '',
+    process.env.SSH_AUTH_SOCK ?? '',
+  ])
+  if (hostEnvCache?.key === cacheKey) {
+    return hostEnvCache.info
+  }
+  const info = detectHostEnvironmentUncached()
+  hostEnvCache = { key: cacheKey, info }
+  return info
+}
+
+function detectHostEnvironmentUncached(): HostEnvironmentInfo {
   const platform = getPlatform()
   if (platform !== 'linux') {
     return { platform }

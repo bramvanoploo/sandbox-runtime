@@ -664,7 +664,7 @@ export const NetworkConfigSchema = z
       .array(addressRangeSchema)
       .optional()
       .describe(
-        'Additional IP addresses or CIDR ranges (e.g., ["10.0.0.0/8", "fc00::/7"]) that allow-listed hostnames may not resolve to. Loopback, link-local, multicast, broadcast, unspecified, cloud metadata, and local interface addresses are always guarded unless explicitly allow-listed as IP literals.',
+        'Additional IP addresses or CIDR ranges (e.g., ["10.0.0.0/8", "fc00::/7"]) that allow-listed hostnames may not resolve to. Loopback, link-local, multicast, broadcast, unspecified, cloud metadata, and local interface addresses are always guarded unless explicitly allow-listed as IP literals. Not enforceable when `parentProxy` is set (the parent resolves names); combining the two is rejected at initialize/update time.',
       ),
     allowedPorts: z
       .array(z.number().int().min(1).max(65535))

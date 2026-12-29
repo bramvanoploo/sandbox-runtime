@@ -694,8 +694,29 @@ export function createSandboxManager(): ISandboxManager {
       if (userAllowed) {
         // Re-check config after awaiting the host callback: a live updateConfig()
         // or reset() may have revoked or denied this destination while pending.
+        // The port gate is a hard cap, so it must be re-checked here too —
+        // an approval granted before a tightening updateConfig() must not
+        // admit a now-denied port. strictAllowlist likewise turns the
+        // ask-callback off, so a pending ask must not survive it either.
         if (!config) {
           return { allowed: false, reason: 'allowlist' }
+        }
+        if (
+          config.network.strictAllowlist ||
+          !isPortAllowed(
+            config.network.allowedPorts,
+            config.network.deniedPorts,
+            port,
+          )
+        ) {
+          recordNetworkViolation(
+            canonicalHost,
+            port,
+            'denied',
+            undefined,
+            commandId,
+          )
+          return { allowed: false, reason: 'denied' }
         }
         const postDenied = config.network.deniedDomains.find(p =>
           matchesNetworkRule(canonicalHost, port, p),
@@ -963,6 +984,27 @@ export function createSandboxManager(): ISandboxManager {
     return resolveAllowedDevicePaths(allowDevices)
   }
 
+  /**
+   * The resolved-address guard only runs on the direct-dial path. Behind a
+   * parent proxy the parent resolves the name, so `deniedResolvedAddresses`
+   * entries can never be enforced — fail closed instead of silently ignoring
+   * them.
+   */
+  function assertParentProxyCompatible(cfg: SandboxRuntimeConfig): void {
+    if (
+      !cfg.network.disabled &&
+      cfg.network.parentProxy &&
+      cfg.network.deniedResolvedAddresses?.length
+    ) {
+      throw new Error(
+        'network.deniedResolvedAddresses cannot be combined with ' +
+          'network.parentProxy: the parent proxy resolves destinations, so the ' +
+          'resolved-address guard cannot be enforced on parent-routed traffic. ' +
+          'Drop deniedResolvedAddresses or the parentProxy.',
+      )
+    }
+  }
+
   async function initialize(
     runtimeConfig: SandboxRuntimeConfig,
     sandboxAskCallback?: SandboxAskCallback,
@@ -983,6 +1025,7 @@ export function createSandboxManager(): ISandboxManager {
     // Validate at the trust boundary before reading nested config fields so
     // malformed inputs throw ZodError (never TypeError).
     const parsed = SandboxRuntimeConfigSchema.parse(runtimeConfig)
+    assertParentProxyCompatible(parsed)
     const callerFingerprint = {
       configKey: stableConfigKey(parsed),
       filterRequest: parsed.network.filterRequest,
@@ -1973,6 +2016,7 @@ export function createSandboxManager(): ISandboxManager {
     // Validate the full config at the trust boundary before inspecting nested
     // fields so malformed inputs throw ZodError instead of TypeError.
     const parsed = SandboxRuntimeConfigSchema.parse(newConfig)
+    assertParentProxyCompatible(parsed)
     if (
       config &&
       Boolean(config.network.disabled) !== Boolean(parsed.network.disabled)

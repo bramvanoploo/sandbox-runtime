@@ -67,6 +67,8 @@ export interface MaskedFileBind {
 export class MaskedFileStore {
   private dir: string | undefined
   private readonly byKey = new Map<string, string>()
+  /** Bumped on dispose() so buildMaskedFileBinds' cache can tell its entries are stale. */
+  private generation = 0
 
   /**
    * Write `sentinel` to a fake file for `key` and return its path.
@@ -107,6 +109,17 @@ export class MaskedFileStore {
     }
     this.dir = undefined
     this.byKey.clear()
+    this.generation++
+  }
+
+  /** Monotonic counter bumped by dispose(); used to invalidate the build cache. */
+  get storeGeneration(): number {
+    return this.generation
+  }
+
+  /** Whether a fake for `key` is currently stored (used by the build cache). */
+  has(key: string): boolean {
+    return this.byKey.has(key)
   }
 
   /** Temp dir path, or undefined if no fake has been written yet. */
@@ -176,6 +189,38 @@ export interface MaskedFileBuildResult {
  * The directory check is the authoritative one (the schema only catches a
  * trailing slash); whole-file masking has no meaning for a directory.
  */
+interface FileBuildCacheEntry {
+  generation: number
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+  fingerprint: string
+  bind: MaskedFileBind
+}
+
+// Per-store cache so repeated wraps (getCredentialRestrictions runs per
+// wrapWithSandbox) skip re-reading/re-extracting unchanged files. Keyed by
+// the store so dispose() (generation bump) invalidates every entry.
+const buildCache = new WeakMap<
+  MaskedFileStore,
+  Map<string, FileBuildCacheEntry>
+>()
+
+function fileFingerprint(
+  f: CredentialFileConfig,
+  hosts: readonly string[],
+): string {
+  return JSON.stringify([
+    f.mode,
+    f.extract ?? null,
+    f.decode ?? null,
+    f.maskClaims ?? null,
+    f.maskDuplicates ?? false,
+    f.onExtractNoMatch ?? null,
+    hosts,
+  ])
+}
+
 export function buildMaskedFileBinds(
   files: readonly CredentialFileConfig[],
   allowedDomains: readonly string[],
@@ -189,13 +234,34 @@ export function buildMaskedFileBinds(
     const realPath = normalizePathForSandbox(f.path)
 
     let content: string
+    let stat: ReturnType<typeof fs.statSync> | undefined
     try {
-      const stat = fs.statSync(realPath)
+      stat = fs.statSync(realPath)
       if (!stat.isFile()) {
         logForDebugging(
           `[credential-mask] Skipping masked file entry that is not a regular file: ${f.path} — use mode "deny" for directories or special files.`,
           { level: 'warn' },
         )
+        continue
+      }
+      // Cache hit: file unchanged since a previous wrap and the sentinel is
+      // still registered — reuse the bind without re-reading or re-extracting.
+      const hosts = f.injectHosts ?? allowedDomains
+      const fingerprint = fileFingerprint(f, hosts)
+      const perStore = buildCache.get(store)
+      const cached = perStore?.get(realPath)
+      if (
+        cached &&
+        cached.generation === store.storeGeneration &&
+        cached.mtimeMs === stat.mtimeMs &&
+        cached.ctimeMs === stat.ctimeMs &&
+        cached.size === stat.size &&
+        cached.fingerprint === fingerprint &&
+        store.has(FILE_KEY_PREFIX + realPath) &&
+        registry.hasName(FILE_KEY_PREFIX + realPath) &&
+        fs.existsSync(cached.bind.fakePath)
+      ) {
+        binds.push(cached.bind)
         continue
       }
       // Read as bytes first: a utf8 read silently maps invalid sequences
@@ -353,7 +419,23 @@ export function buildMaskedFileBinds(
     }
 
     const fakePath = store.write(key, fakeContent)
-    binds.push({ realPath, fakePath })
+    const bind = { realPath, fakePath }
+    binds.push(bind)
+    if (stat) {
+      let perStore = buildCache.get(store)
+      if (!perStore) {
+        perStore = new Map()
+        buildCache.set(store, perStore)
+      }
+      perStore.set(realPath, {
+        generation: store.storeGeneration,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+        size: stat.size,
+        fingerprint: fileFingerprint(f, f.injectHosts ?? allowedDomains),
+        bind,
+      })
+    }
   }
   return { binds, degradeToDenyPaths }
 }
