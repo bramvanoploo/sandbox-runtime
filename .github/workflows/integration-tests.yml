@@ -22,16 +22,14 @@ jobs:
             runner: ubuntu-24.04-arm
             os: linux
           # Hosted runner: the self-hosted Intel MacBook (the only x86-64
-          # macOS runner) is offline; hosted macos-15 is arm64. Restore the
-          # self-hosted x86-64 leg when the MacBook is back online.
+          # macOS runner) is offline; hosted macOS is arm64. macos-15's pool
+          # failed to acquire a runner (Dec 2026 arm64 capacity constraints),
+          # so try the macos-26 pool. Restore the self-hosted x86-64 leg when
+          # the MacBook is back online.
           - arch: arm64
-            runner: macos-15
+            runner: macos-26
             os: macos
-            label: macos-15
-          # - arch: arm64
-          #   runner: macos-26
-          #   os: macos
-          #   label: macos-26
+            label: macos-26
 
     steps:
       - name: Checkout code
