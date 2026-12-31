@@ -5,7 +5,7 @@ on:
     types: [published]
 
 permissions:
-  contents: read
+  contents: write
   actions: read
   id-token: write
 
@@ -145,3 +145,12 @@ jobs:
         # tarball (vs the directory) skips prepublishOnly, so no
         # rebuild happens between verify and publish.
         run: npm publish "$PKG" --provenance --access public
+
+      - name: Upload release assets
+        # Attach the seccomp binaries and tarball to the GitHub release
+        # so users can download them without installing from npm.
+        run: |
+          gh release upload "$GITHUB_REF_NAME" \
+            vendor/seccomp/x64/apply-seccomp#apply-seccomp-linux-x64 \
+            vendor/seccomp/arm64/apply-seccomp#apply-seccomp-linux-arm64 \
+            "$PKG"
