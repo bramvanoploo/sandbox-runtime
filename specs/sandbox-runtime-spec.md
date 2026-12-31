@@ -38,6 +38,7 @@ All schemas use `zod/v3` and `.strict()` validation so typos or unknown keys fai
 - `seccomp`: `{ applyPath?, argv0? }` (optional; Linux `apply-seccomp` binary/multicall override; `applyPath` must be absolute)
 - `bwrapPath` / `socatPath`: absolute binary path overrides (optional; Linux)
 - `windows`: `z.unknown().optional()` (deprecated legacy key; stripped with a console warning)
+- Legacy environment variables: `CLAUDE_CODE_TMPDIR` and `CLAUDE_TMPDIR` (legacy names for `SRT_TMPDIR`), and `~/.claude/debug` (legacy log directory). These are supported for backward compatibility but are undocumented in the main config schema.
 
 ### 2.2 `NetworkConfigSchema`
 - `disabled`: `boolean` (optional, default `false`; disables outbound network isolation and proxy routing so TCP/UDP/WebRTC connect directly — omits local proxies, Linux `socat` bridges, `--unshare-net`, and proxy env vars, and emits `(allow network*)` in macOS Seatbelt. Domain/port allow/deny rules and `parentProxy` are still syntactically validated and ignored at runtime; filesystem, device, credential `deny`, capability, and Unix-socket/seccomp restrictions still apply).
