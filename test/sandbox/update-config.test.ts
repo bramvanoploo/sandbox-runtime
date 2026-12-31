@@ -341,6 +341,42 @@ describe('SandboxManager.updateConfig', () => {
       /deniedResolvedAddresses cannot be combined with network\.parentProxy/,
     )
   })
+
+  it('rejects an env-derived parent proxy combined with deniedResolvedAddresses', async () => {
+    const proxyVars = ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy']
+    const saved: Record<string, string | undefined> = {}
+    for (const v of proxyVars) {
+      saved[v] = process.env[v]
+      delete process.env[v]
+    }
+    process.env.HTTP_PROXY = 'http://127.0.0.1:3128'
+    try {
+      const base = {
+        network: {
+          allowedDomains: ['example.com'],
+          deniedDomains: [],
+          deniedResolvedAddresses: ['10.0.0.0/8'],
+        },
+        filesystem: { denyRead: [], allowWrite: [], denyWrite: [] },
+      }
+      await expect(SandboxManager.initialize(base)).rejects.toThrow(
+        /deniedResolvedAddresses cannot be combined with network\.parentProxy/,
+      )
+      await SandboxManager.reset()
+      // network.disabled never routes through a parent proxy, so the guard
+      // must not fire there even with the env var set.
+      await SandboxManager.initialize({
+        network: { ...base.network, disabled: true },
+        filesystem: base.filesystem,
+      })
+      await SandboxManager.reset()
+    } finally {
+      for (const v of proxyVars) {
+        if (saved[v] === undefined) delete process.env[v]
+        else process.env[v] = saved[v]
+      }
+    }
+  })
 })
 
 describe('SandboxManager.updateConfig proxy filtering', () => {

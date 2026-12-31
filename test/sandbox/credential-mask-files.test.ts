@@ -378,9 +378,8 @@ describe('buildMaskedFileBinds', () => {
     )
     expect(second.binds).toHaveLength(1)
     expect(second.binds[0]!.fakePath).toBe(first.binds[0]!.fakePath)
-    expect(readFileSync(second.binds[0]!.fakePath, 'utf8')).toBe(
-      readFileSync(first.binds[0]!.fakePath, 'utf8'),
-    )
+    const firstContent = readFileSync(first.binds[0]!.fakePath, 'utf8')
+    expect(readFileSync(second.binds[0]!.fakePath, 'utf8')).toBe(firstContent)
     // After dispose, the cache must not hand back a deleted fake.
     store.dispose()
     const third = buildMaskedFileBinds(
@@ -391,6 +390,35 @@ describe('buildMaskedFileBinds', () => {
     )
     expect(third.binds).toHaveLength(1)
     expect(existsSync(third.binds[0]!.fakePath)).toBe(true)
+    // A fresh fake in a fresh temp dir (dispose cleared byKey/dir), not the
+    // stale cached path — and a freshly minted sentinel, not a stale reuse
+    // of the first build's value.
+    expect(third.binds[0]!.fakePath).not.toBe(first.binds[0]!.fakePath)
+    const thirdContent = readFileSync(third.binds[0]!.fakePath, 'utf8')
+    expect(thirdContent.startsWith(SENTINEL_PREFIX)).toBe(true)
+    expect(thirdContent).not.toBe(firstContent)
+    store.dispose()
+  })
+
+  test('structured (extract) mask hits the cache on an unchanged file', () => {
+    // Structured entries register sentinels as "file:<path>#<i>", never the
+    // plain file key — the cache must track the names it actually registered,
+    // or every structured entry re-reads and re-extracts on each wrap.
+    const reg = new SentinelRegistry()
+    const store = new MaskedFileStore()
+    const entry = {
+      path: HOSTS_YML,
+      mode: 'mask' as const,
+      extract: 'oauth_token: (\\S+)',
+    }
+    const registerSpy = spyOn(reg, 'register')
+    const first = buildMaskedFileBinds([entry], ['api.github.com'], reg, store)
+    expect(first.binds).toHaveLength(1)
+    expect(registerSpy).toHaveBeenCalledTimes(1)
+    const second = buildMaskedFileBinds([entry], ['api.github.com'], reg, store)
+    expect(second.binds[0]!.fakePath).toBe(first.binds[0]!.fakePath)
+    // Cache hit: the second build reuses the bind without re-registering.
+    expect(registerSpy).toHaveBeenCalledTimes(1)
     store.dispose()
   })
 

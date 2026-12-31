@@ -141,6 +141,41 @@ export interface MaskedFileBuildResult {
   degradeToDenyPaths: string[]
 }
 
+interface FileBuildCacheEntry {
+  generation: number
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+  fingerprint: string
+  /** Registry names this entry registered (structured entries use
+   * "file:<path>#<i>", never the plain file key). */
+  names: string[]
+  bind: MaskedFileBind
+}
+
+// Per-store cache so repeated wraps (getCredentialRestrictions runs per
+// wrapWithSandbox) skip re-reading/re-extracting unchanged files. Keyed by
+// the store so dispose() (generation bump) invalidates every entry.
+const buildCache = new WeakMap<
+  MaskedFileStore,
+  Map<string, FileBuildCacheEntry>
+>()
+
+function fileFingerprint(
+  f: CredentialFileConfig,
+  hosts: readonly string[],
+): string {
+  return JSON.stringify([
+    f.mode,
+    f.extract ?? null,
+    f.decode ?? null,
+    f.maskClaims ?? null,
+    f.maskDuplicates ?? false,
+    f.onExtractNoMatch ?? null,
+    hosts,
+  ])
+}
+
 /**
  * For each `mode: "mask"` file entry: resolve the path, read the real
  * content, build the fake content (whole-file or structured per `extract`),
@@ -189,37 +224,6 @@ export interface MaskedFileBuildResult {
  * The directory check is the authoritative one (the schema only catches a
  * trailing slash); whole-file masking has no meaning for a directory.
  */
-interface FileBuildCacheEntry {
-  generation: number
-  mtimeMs: number
-  ctimeMs: number
-  size: number
-  fingerprint: string
-  bind: MaskedFileBind
-}
-
-// Per-store cache so repeated wraps (getCredentialRestrictions runs per
-// wrapWithSandbox) skip re-reading/re-extracting unchanged files. Keyed by
-// the store so dispose() (generation bump) invalidates every entry.
-const buildCache = new WeakMap<
-  MaskedFileStore,
-  Map<string, FileBuildCacheEntry>
->()
-
-function fileFingerprint(
-  f: CredentialFileConfig,
-  hosts: readonly string[],
-): string {
-  return JSON.stringify([
-    f.mode,
-    f.extract ?? null,
-    f.decode ?? null,
-    f.maskClaims ?? null,
-    f.maskDuplicates ?? false,
-    f.onExtractNoMatch ?? null,
-    hosts,
-  ])
-}
 
 export function buildMaskedFileBinds(
   files: readonly CredentialFileConfig[],
@@ -232,9 +236,17 @@ export function buildMaskedFileBinds(
   for (const f of files) {
     if (f.mode !== 'mask') continue
     const realPath = normalizePathForSandbox(f.path)
+    // Registry names this entry registers; cached so the hit check can
+    // verify they are all still registered (structured entries never use
+    // the plain file key).
+    const registeredNames: string[] = []
 
     let content: string
-    let stat: ReturnType<typeof fs.statSync> | undefined
+    // Any failure in the try below `continue`s, so stat is assigned by the
+    // time control reaches the cache-store at the end of the loop body.
+    let stat: ReturnType<typeof fs.statSync>
+    const injectHosts = f.injectHosts ?? allowedDomains
+    const fingerprint = fileFingerprint(f, injectHosts)
     try {
       stat = fs.statSync(realPath)
       if (!stat.isFile()) {
@@ -246,8 +258,6 @@ export function buildMaskedFileBinds(
       }
       // Cache hit: file unchanged since a previous wrap and the sentinel is
       // still registered — reuse the bind without re-reading or re-extracting.
-      const hosts = f.injectHosts ?? allowedDomains
-      const fingerprint = fileFingerprint(f, hosts)
       const perStore = buildCache.get(store)
       const cached = perStore?.get(realPath)
       if (
@@ -258,7 +268,7 @@ export function buildMaskedFileBinds(
         cached.size === stat.size &&
         cached.fingerprint === fingerprint &&
         store.has(FILE_KEY_PREFIX + realPath) &&
-        registry.hasName(FILE_KEY_PREFIX + realPath) &&
+        cached.names.every(name => registry.hasName(name)) &&
         fs.existsSync(cached.bind.fakePath)
       ) {
         binds.push(cached.bind)
@@ -290,7 +300,6 @@ export function buildMaskedFileBinds(
       continue
     }
 
-    const injectHosts = f.injectHosts ?? allowedDomains
     const key = FILE_KEY_PREFIX + realPath
 
     let fakeContent: string
@@ -302,8 +311,10 @@ export function buildMaskedFileBinds(
       const trailing = trailingMatch ? trailingMatch[0] : ''
       const body = trailing ? content.slice(0, -trailing.length) : content
       if (body.length > 0) {
+        registeredNames.push(key)
         fakeContent = registry.register(key, body, injectHosts) + trailing
       } else {
+        registeredNames.push(key)
         fakeContent = registry.register(key, content, injectHosts)
       }
     } else {
@@ -332,9 +343,11 @@ export function buildMaskedFileBinds(
             // rebuilt fake token is itself registered as a sentinel for
             // the whole real token, so both the bearer path (token sent
             // verbatim) and the extracted-claim path substitute on egress.
-            const masked = maskJwtClaims(cap, f.maskClaims, (claim, real) =>
-              registry.register(`${key}#jwt${i}.${claim}`, real, injectHosts),
-            )
+            const masked = maskJwtClaims(cap, f.maskClaims, (claim, real) => {
+              const claimName = `${key}#jwt${i}.${claim}`
+              registeredNames.push(claimName)
+              return registry.register(claimName, real, injectHosts)
+            })
             if (masked === null) {
               // A verified JWT none of whose named claims are present as
               // strings: nothing to mask in THIS token — leave it as-is;
@@ -358,6 +371,7 @@ export function buildMaskedFileBinds(
               )
             }
             maskedCount++
+            registeredNames.push(name)
             return registry.registerWithSentinel(
               name,
               masked.fakeToken,
@@ -366,6 +380,7 @@ export function buildMaskedFileBinds(
             )
           }
           maskedCount++
+          registeredNames.push(name)
           // For decode the fake must keep the token's shape: a JWT-shaped
           // sentinel keeps client-side parsers (segment count, payload
           // decode, exp checks) working inside the sandbox.
@@ -421,21 +436,20 @@ export function buildMaskedFileBinds(
     const fakePath = store.write(key, fakeContent)
     const bind = { realPath, fakePath }
     binds.push(bind)
-    if (stat) {
-      let perStore = buildCache.get(store)
-      if (!perStore) {
-        perStore = new Map()
-        buildCache.set(store, perStore)
-      }
-      perStore.set(realPath, {
-        generation: store.storeGeneration,
-        mtimeMs: stat.mtimeMs,
-        ctimeMs: stat.ctimeMs,
-        size: stat.size,
-        fingerprint: fileFingerprint(f, f.injectHosts ?? allowedDomains),
-        bind,
-      })
+    let perStore = buildCache.get(store)
+    if (!perStore) {
+      perStore = new Map()
+      buildCache.set(store, perStore)
     }
+    perStore.set(realPath, {
+      generation: store.storeGeneration,
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      size: stat.size,
+      fingerprint,
+      names: registeredNames,
+      bind,
+    })
   }
   return { binds, degradeToDenyPaths }
 }

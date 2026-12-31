@@ -563,6 +563,20 @@ function isExecutable(p: string): boolean {
 }
 
 /**
+ * Message for a missing `apply-seccomp` binary in secure mode. Shared by
+ * checkLinuxDependencies and the wrap guard so the two gates cannot drift.
+ * `allowAllUnixSockets` is deliberately not an opt-out here: it only swaps
+ * in the vsock-only filter when the binary is present; without the binary
+ * there is no filtering at all. Only `enableWeakerNestedSandbox` permits
+ * running unfiltered.
+ */
+const MISSING_APPLY_SECCOMP_MESSAGE =
+  'apply-seccomp binary not found - unix socket access cannot be ' +
+  'restricted. Build it with `npm run build:seccomp`, install the ' +
+  'published package (which bundles it), or set ' +
+  '"enableWeakerNestedSandbox": true to run without it.'
+
+/**
  * Check sandbox dependencies and return structured result
  */
 export function checkLinuxDependencies(
@@ -607,12 +621,7 @@ export function checkLinuxDependencies(
           'seccomp not available - unix socket access not restricted',
         )
       } else {
-        errors.push(
-          'apply-seccomp binary not found - unix socket access cannot be ' +
-            'restricted. Build it with `npm run build:seccomp`, install the ' +
-            'published package (which bundles it), or set ' +
-            '"enableWeakerNestedSandbox": true to run without it.',
-        )
+        errors.push(MISSING_APPLY_SECCOMP_MESSAGE)
       }
     }
   }
@@ -2120,16 +2129,11 @@ export async function wrapCommandWithSandboxLinux(
 
     if (!applySeccompPrefix) {
       // Fail closed in secure mode (mirrors checkLinuxDependencies): running
-      // without the filter silently re-opens AF_UNIX. The explicit opt-outs
-      // are enableWeakerNestedSandbox and allowAllUnixSockets.
-      if (!enableWeakerNestedSandbox && !allowAllUnixSockets) {
-        throw new Error(
-          'apply-seccomp binary not found - unix socket access cannot be ' +
-            'restricted. Build it with `npm run build:seccomp`, install the ' +
-            'published package (which bundles it), or set ' +
-            '"enableWeakerNestedSandbox": true (or "allowAllUnixSockets": true) ' +
-            'to run without it.',
-        )
+      // without the filter silently re-opens AF_UNIX. Only
+      // enableWeakerNestedSandbox is an opt-out — allowAllUnixSockets merely
+      // selects the vsock-only filter when the binary is present.
+      if (!enableWeakerNestedSandbox) {
+        throw new Error(MISSING_APPLY_SECCOMP_MESSAGE)
       }
       logForDebugging(
         '[Sandbox Linux] apply-seccomp binary not available - seccomp filtering disabled. ' +

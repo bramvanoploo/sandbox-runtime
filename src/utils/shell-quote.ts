@@ -1,3 +1,22 @@
+const SHELL_RESERVED_WORDS = new Set([
+  'if',
+  'then',
+  'else',
+  'elif',
+  'fi',
+  'do',
+  'done',
+  'case',
+  'esac',
+  'while',
+  'until',
+  'for',
+  'in',
+  'time',
+  'coproc',
+  'select',
+])
+
 /**
  * Shell-escape an array of arguments into a single string that, when parsed
  * by a POSIX shell (`sh -c`, `bash -c`, `zsh -c`), yields exactly the
@@ -23,25 +42,6 @@
  * @param args - The argument list to escape
  * @returns A single space-joined string safe to pass to `<shell> -c`
  */
-const SHELL_RESERVED_WORDS = new Set([
-  'if',
-  'then',
-  'else',
-  'elif',
-  'fi',
-  'do',
-  'done',
-  'case',
-  'esac',
-  'while',
-  'until',
-  'for',
-  'in',
-  'time',
-  'coproc',
-  'select',
-])
-
 export function quote(args: readonly string[]): string {
   return args
     .map((arg, index) => {

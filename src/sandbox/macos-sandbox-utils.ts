@@ -1416,6 +1416,10 @@ function generateSandboxProfile({
 /**
  * Escape path for sandbox profile using JSON.stringify, rejecting control
  * bytes that TinyScheme SBPL does not understand (`\uXXXX` / `\b` / `\f`).
+ * Paths containing control characters are rejected as they cannot be
+ * safely represented in the profile.
+ *
+ * @throws {Error} If the path contains control characters.
  */
 function escapePath(pathStr: string): string {
   // eslint-disable-next-line no-control-regex

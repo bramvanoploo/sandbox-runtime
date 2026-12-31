@@ -2,6 +2,7 @@ import { describe, test, expect, spyOn } from 'bun:test'
 import {
   SentinelRegistry,
   type CredentialTarget,
+  MAX_SENTINELS_PER_SESSION,
 } from '../../src/sandbox/credential-sentinel.js'
 import { mintFakeJwt } from '../../src/sandbox/credential-decode.js'
 
@@ -88,6 +89,23 @@ describe('SentinelRegistry.prune', () => {
     const headers = { authorization: `Bearer ${plain}` }
     reg.substituteInHeaders(headers, { host: 'api.x.com' }, eq)
     expect(headers.authorization).toBe('Bearer real-plain')
+  })
+})
+
+describe('SentinelRegistry session cap', () => {
+  test('refuses to grow past MAX_SENTINELS_PER_SESSION', () => {
+    const reg = new SentinelRegistry()
+    for (let i = 0; i < MAX_SENTINELS_PER_SESSION; i++) {
+      reg.register(`cred-${i}`, `real-${i}`, [])
+    }
+    expect(reg.size).toBe(MAX_SENTINELS_PER_SESSION)
+    expect(() => reg.register('one-too-many', 'real', [])).toThrow(
+      /session sentinel cap/,
+    )
+    // Idempotent re-register of an existing name still works at the cap:
+    // the early return runs before the cap check, so no entry is added.
+    expect(reg.size).toBe(MAX_SENTINELS_PER_SESSION)
+    expect(reg.lookupReal(reg.register('cred-0', 'real-0', []))).toBe('real-0')
   })
 })
 
