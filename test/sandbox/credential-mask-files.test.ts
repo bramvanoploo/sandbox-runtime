@@ -394,6 +394,28 @@ describe('buildMaskedFileBinds', () => {
     store.dispose()
   })
 
+  test('structured (extract) mask hits the cache on an unchanged file', () => {
+    // Structured entries register sentinels as "file:<path>#<i>", never the
+    // plain file key — the cache must track the names it actually registered,
+    // or every structured entry re-reads and re-extracts on each wrap.
+    const reg = new SentinelRegistry()
+    const store = new MaskedFileStore()
+    const entry = {
+      path: HOSTS_YML,
+      mode: 'mask' as const,
+      extract: 'oauth_token: (\\S+)',
+    }
+    const registerSpy = spyOn(reg, 'register')
+    const first = buildMaskedFileBinds([entry], ['api.github.com'], reg, store)
+    expect(first.binds).toHaveLength(1)
+    expect(registerSpy).toHaveBeenCalledTimes(1)
+    const second = buildMaskedFileBinds([entry], ['api.github.com'], reg, store)
+    expect(second.binds[0]!.fakePath).toBe(first.binds[0]!.fakePath)
+    // Cache hit: the second build reuses the bind without re-registering.
+    expect(registerSpy).toHaveBeenCalledTimes(1)
+    store.dispose()
+  })
+
   test('whole-file mask of a newline-only file registers the raw content', () => {
     // A file whose entire content is line endings has an empty body after
     // the trailing-newline split: there is nothing to sentinel-ize, so the

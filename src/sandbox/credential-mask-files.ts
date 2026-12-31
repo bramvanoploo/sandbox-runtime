@@ -195,6 +195,9 @@ interface FileBuildCacheEntry {
   ctimeMs: number
   size: number
   fingerprint: string
+  /** Registry names this entry registered (structured entries use
+   * "file:<path>#<i>", never the plain file key). */
+  names: string[]
   bind: MaskedFileBind
 }
 
@@ -232,6 +235,10 @@ export function buildMaskedFileBinds(
   for (const f of files) {
     if (f.mode !== 'mask') continue
     const realPath = normalizePathForSandbox(f.path)
+    // Registry names this entry registers; cached so the hit check can
+    // verify they are all still registered (structured entries never use
+    // the plain file key).
+    const registeredNames: string[] = []
 
     let content: string
     let stat: ReturnType<typeof fs.statSync> | undefined
@@ -258,7 +265,7 @@ export function buildMaskedFileBinds(
         cached.size === stat.size &&
         cached.fingerprint === fingerprint &&
         store.has(FILE_KEY_PREFIX + realPath) &&
-        registry.hasName(FILE_KEY_PREFIX + realPath) &&
+        cached.names.every(name => registry.hasName(name)) &&
         fs.existsSync(cached.bind.fakePath)
       ) {
         binds.push(cached.bind)
@@ -302,8 +309,10 @@ export function buildMaskedFileBinds(
       const trailing = trailingMatch ? trailingMatch[0] : ''
       const body = trailing ? content.slice(0, -trailing.length) : content
       if (body.length > 0) {
+        registeredNames.push(key)
         fakeContent = registry.register(key, body, injectHosts) + trailing
       } else {
+        registeredNames.push(key)
         fakeContent = registry.register(key, content, injectHosts)
       }
     } else {
@@ -332,9 +341,11 @@ export function buildMaskedFileBinds(
             // rebuilt fake token is itself registered as a sentinel for
             // the whole real token, so both the bearer path (token sent
             // verbatim) and the extracted-claim path substitute on egress.
-            const masked = maskJwtClaims(cap, f.maskClaims, (claim, real) =>
-              registry.register(`${key}#jwt${i}.${claim}`, real, injectHosts),
-            )
+            const masked = maskJwtClaims(cap, f.maskClaims, (claim, real) => {
+              const claimName = `${key}#jwt${i}.${claim}`
+              registeredNames.push(claimName)
+              return registry.register(claimName, real, injectHosts)
+            })
             if (masked === null) {
               // A verified JWT none of whose named claims are present as
               // strings: nothing to mask in THIS token — leave it as-is;
@@ -358,6 +369,7 @@ export function buildMaskedFileBinds(
               )
             }
             maskedCount++
+            registeredNames.push(name)
             return registry.registerWithSentinel(
               name,
               masked.fakeToken,
@@ -366,6 +378,7 @@ export function buildMaskedFileBinds(
             )
           }
           maskedCount++
+          registeredNames.push(name)
           // For decode the fake must keep the token's shape: a JWT-shaped
           // sentinel keeps client-side parsers (segment count, payload
           // decode, exp checks) working inside the sandbox.
@@ -433,6 +446,7 @@ export function buildMaskedFileBinds(
         ctimeMs: stat.ctimeMs,
         size: stat.size,
         fingerprint: fileFingerprint(f, f.injectHosts ?? allowedDomains),
+        names: registeredNames,
         bind,
       })
     }
