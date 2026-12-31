@@ -314,8 +314,7 @@ export function getDefaultWritePaths(): string[] {
     '/dev/stderr',
     '/dev/null',
     '/dev/tty',
-    '/dev/dtracehelper',
-    '/dev/autofs_nowait',
+    ...(isMac ? ['/dev/dtracehelper', '/dev/autofs_nowait'] : []),
     DEFAULT_SANDBOX_TMPDIR,
     ...macPrivateAlias(DEFAULT_SANDBOX_TMPDIR),
     ...(activeTmpdir !== DEFAULT_SANDBOX_TMPDIR
@@ -516,6 +515,13 @@ export function generateProxyEnvVars(
       // macOS: use BSD nc SOCKS5 proxy support (-X 5 -x). nc has no SOCKS5
       // auth, so when proxyAuthToken is set, git-over-ssh fails at the SOCKS
       // handshake — use git-over-https (HTTP_PROXY carries the credential).
+      if (proxyAuthToken) {
+        logForDebugging(
+          'macOS git-over-ssh via SOCKS5 proxy does not support authentication; ' +
+            'use git-over-https instead',
+          { level: 'warn' },
+        )
+      }
       envVars.push(
         `GIT_SSH_COMMAND=ssh ${sshMuxOverride} -o ProxyCommand='nc -X 5 -x localhost:${socksProxyPort} %h %p'`,
       )

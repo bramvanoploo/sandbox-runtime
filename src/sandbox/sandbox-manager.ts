@@ -571,6 +571,14 @@ export function createSandboxManager(): ISandboxManager {
 
     const canonicalHost = canonicalizeHost(host) ?? host
 
+    // Port-gate denial, shared by the initial check and the post-ask
+    // re-check so both record the same violation kind and reason.
+    const denyPortGate = (): NetworkFilterVerdict => {
+      logForDebugging(`Denied by port rule: ${host}:${port}`)
+      recordNetworkViolation(canonicalHost, port, 'port', undefined, commandId)
+      return { allowed: false, reason: 'port' }
+    }
+
     if (
       !isPortAllowed(
         config.network.allowedPorts,
@@ -578,9 +586,7 @@ export function createSandboxManager(): ISandboxManager {
         port,
       )
     ) {
-      logForDebugging(`Denied by port rule: ${host}:${port}`)
-      recordNetworkViolation(canonicalHost, port, 'port', undefined, commandId)
-      return { allowed: false, reason: 'port' }
+      return denyPortGate()
     }
 
     // Check denied domains first
@@ -701,14 +707,7 @@ export function createSandboxManager(): ISandboxManager {
         if (!config) {
           return { allowed: false, reason: 'allowlist' }
         }
-        if (
-          config.network.strictAllowlist ||
-          !isPortAllowed(
-            config.network.allowedPorts,
-            config.network.deniedPorts,
-            port,
-          )
-        ) {
+        if (config.network.strictAllowlist) {
           recordNetworkViolation(
             canonicalHost,
             port,
@@ -717,6 +716,15 @@ export function createSandboxManager(): ISandboxManager {
             commandId,
           )
           return { allowed: false, reason: 'denied' }
+        }
+        if (
+          !isPortAllowed(
+            config.network.allowedPorts,
+            config.network.deniedPorts,
+            port,
+          )
+        ) {
+          return denyPortGate()
         }
         const postDenied = config.network.deniedDomains.find(p =>
           matchesNetworkRule(canonicalHost, port, p),
@@ -991,16 +999,19 @@ export function createSandboxManager(): ISandboxManager {
    * them.
    */
   function assertParentProxyCompatible(cfg: SandboxRuntimeConfig): void {
-    if (
-      !cfg.network.disabled &&
-      cfg.network.parentProxy &&
-      cfg.network.deniedResolvedAddresses?.length
-    ) {
+    if (cfg.network.disabled || !cfg.network.deniedResolvedAddresses?.length) {
+      return
+    }
+    // Resolve through resolveParentProxy, not just cfg.network.parentProxy:
+    // HTTP_PROXY/HTTPS_PROXY/ALL_PROXY in SRT's own environment also selects
+    // a parent proxy, and the guard must fail closed for that path too.
+    if (resolveParentProxy(cfg.network.parentProxy)) {
       throw new Error(
         'network.deniedResolvedAddresses cannot be combined with ' +
           'network.parentProxy: the parent proxy resolves destinations, so the ' +
           'resolved-address guard cannot be enforced on parent-routed traffic. ' +
-          'Drop deniedResolvedAddresses or the parentProxy.',
+          'Drop deniedResolvedAddresses or the parentProxy (including any ' +
+          'HTTP_PROXY/HTTPS_PROXY environment fallback).',
       )
     }
   }
