@@ -26,6 +26,7 @@ import type {
 } from './sandbox/sandbox-schemas.js'
 import { spawn } from 'child_process'
 import { logForDebugging, redactSecrets } from './utils/debug.js'
+import { mapChildExitToProcessExit } from './utils/exit-code.js'
 import {
   loadConfigFromString,
   loadConfigWithStatus,
@@ -706,18 +707,15 @@ async function main(): Promise<void> {
 
             const graceful = signal === 'SIGINT' || signal === 'SIGTERM'
             // A signal we forwarded in response to the parent's own
-            // SIGINT/SIGTERM is a graceful parent shutdown (exit 0). A
-            // signal the child died from on its own must not look like
-            // success: use the conventional 128+signum codes.
-            const exitCode = signal
-              ? parentSignal
-                ? 0
-                : signal === 'SIGINT'
-                  ? 130
-                  : signal === 'SIGTERM'
-                    ? 143
-                    : 1
-              : (code ?? 0)
+            // SIGINT/SIGTERM is a graceful parent shutdown (exit 0) only
+            // when the child died from that exact signal. A signal the
+            // child died from on its own, or a different signal after a
+            // forwarded one, must not look like success.
+            const exitCode = mapChildExitToProcessExit(
+              code,
+              signal as NodeJS.Signals | null,
+              parentSignal,
+            )
 
             const teardownGuard = setTimeout(() => {
               process.exit(exitCode)

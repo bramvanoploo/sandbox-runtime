@@ -441,6 +441,10 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
 
   // Handle regular HTTP requests
   server.on('request', async (req, res) => {
+    const badRequest = () => {
+      res.writeHead(400, { 'Content-Type': 'text/plain' })
+      res.end('Bad Request')
+    }
     try {
       const authResult = checkAuth(req.headers['proxy-authorization'])
       if (!authResult.ok) {
@@ -461,18 +465,15 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
             ? new URL(rawTarget)
             : new URL(rawTarget, `http://${req.headers.host ?? ''}`)
       } catch {
-        res.writeHead(400, { 'Content-Type': 'text/plain' })
-        res.end('Bad Request')
+        badRequest()
         return
       }
       if (!url.hostname) {
-        res.writeHead(400, { 'Content-Type': 'text/plain' })
-        res.end('Bad Request')
+        badRequest()
         return
       }
       if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-        res.writeHead(400, { 'Content-Type': 'text/plain' })
-        res.end('Bad Request')
+        badRequest()
         return
       }
       const rawHostname = stripBrackets(url.hostname)
@@ -480,8 +481,7 @@ export function createHttpProxyServer(options: HttpProxyServerOptions): Server {
       const defaultPort = url.protocol === 'https:' ? 443 : 80
       const port = url.port ? parseInt(url.port, 10) : defaultPort
       if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        res.writeHead(400, { 'Content-Type': 'text/plain' })
-        res.end('Bad Request')
+        badRequest()
         return
       }
       const hostBracketed = hostname.includes(':') ? `[${hostname}]` : hostname

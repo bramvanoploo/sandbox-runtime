@@ -200,9 +200,33 @@ function readUsernsRestricted(): boolean | undefined {
  * Inspect the active host environment (display server, audio daemon, desktop
  * sockets, GPU/video devices, and Ubuntu AppArmor userns state on Linux).
  */
+// Environment variables that affect detection. The cache key is a snapshot
+// of exactly these, so changing any of them forces a fresh probe.
+const HOST_ENV_VARS = [
+  'HOME',
+  'XDG_RUNTIME_DIR',
+  'WAYLAND_DISPLAY',
+  'PULSE_SERVER',
+  'DBUS_SESSION_BUS_ADDRESS',
+  'WSL_INTEROP',
+  'SSH_AUTH_SOCK',
+  'DISPLAY',
+  'XAUTHORITY',
+  'XDG_SESSION_TYPE',
+] as const
+
+function hostEnvSnapshot(): Record<string, string | undefined> {
+  const snapshot: Record<string, string | undefined> = {}
+  for (const name of HOST_ENV_VARS) snapshot[name] = process.env[name]
+  return snapshot
+}
+
 // Cache keyed on the environment inputs that affect detection, so repeated
 // manager initializations don't re-probe the filesystem while tests (and
-// callers) that change those variables still get a fresh probe.
+// callers) that change those variables still get a fresh probe. Note this
+// only accounts for environment inputs: filesystem state (sockets, devices)
+// is not part of the key, so a probe can go stale if the host environment
+// changes underneath an unchanged environment.
 let hostEnvCache: { key: string; info: HostEnvironmentInfo } | undefined
 
 export function detectHostEnvironment(): HostEnvironmentInfo {
@@ -210,15 +234,7 @@ export function detectHostEnvironment(): HostEnvironmentInfo {
   if (platform !== 'linux') {
     return { platform }
   }
-  const cacheKey = JSON.stringify([
-    process.env.HOME ?? '',
-    process.env.XDG_RUNTIME_DIR ?? '',
-    process.env.WAYLAND_DISPLAY ?? '',
-    process.env.PULSE_SERVER ?? '',
-    process.env.DBUS_SESSION_BUS_ADDRESS ?? '',
-    process.env.WSL_INTEROP ?? '',
-    process.env.SSH_AUTH_SOCK ?? '',
-  ])
+  const cacheKey = JSON.stringify(hostEnvSnapshot())
   if (hostEnvCache?.key === cacheKey) {
     return hostEnvCache.info
   }
@@ -228,10 +244,9 @@ export function detectHostEnvironment(): HostEnvironmentInfo {
 }
 
 function detectHostEnvironmentUncached(): HostEnvironmentInfo {
+  // Only called from detectHostEnvironment, which has already established
+  // the platform is linux.
   const platform = getPlatform()
-  if (platform !== 'linux') {
-    return { platform }
-  }
 
   const home = process.env.HOME || os.homedir()
   const xdgRuntimeDir = process.env.XDG_RUNTIME_DIR || undefined

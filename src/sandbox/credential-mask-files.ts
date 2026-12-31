@@ -141,6 +141,41 @@ export interface MaskedFileBuildResult {
   degradeToDenyPaths: string[]
 }
 
+interface FileBuildCacheEntry {
+  generation: number
+  mtimeMs: number
+  ctimeMs: number
+  size: number
+  fingerprint: string
+  /** Registry names this entry registered (structured entries use
+   * "file:<path>#<i>", never the plain file key). */
+  names: string[]
+  bind: MaskedFileBind
+}
+
+// Per-store cache so repeated wraps (getCredentialRestrictions runs per
+// wrapWithSandbox) skip re-reading/re-extracting unchanged files. Keyed by
+// the store so dispose() (generation bump) invalidates every entry.
+const buildCache = new WeakMap<
+  MaskedFileStore,
+  Map<string, FileBuildCacheEntry>
+>()
+
+function fileFingerprint(
+  f: CredentialFileConfig,
+  hosts: readonly string[],
+): string {
+  return JSON.stringify([
+    f.mode,
+    f.extract ?? null,
+    f.decode ?? null,
+    f.maskClaims ?? null,
+    f.maskDuplicates ?? false,
+    f.onExtractNoMatch ?? null,
+    hosts,
+  ])
+}
+
 /**
  * For each `mode: "mask"` file entry: resolve the path, read the real
  * content, build the fake content (whole-file or structured per `extract`),
@@ -189,40 +224,6 @@ export interface MaskedFileBuildResult {
  * The directory check is the authoritative one (the schema only catches a
  * trailing slash); whole-file masking has no meaning for a directory.
  */
-interface FileBuildCacheEntry {
-  generation: number
-  mtimeMs: number
-  ctimeMs: number
-  size: number
-  fingerprint: string
-  /** Registry names this entry registered (structured entries use
-   * "file:<path>#<i>", never the plain file key). */
-  names: string[]
-  bind: MaskedFileBind
-}
-
-// Per-store cache so repeated wraps (getCredentialRestrictions runs per
-// wrapWithSandbox) skip re-reading/re-extracting unchanged files. Keyed by
-// the store so dispose() (generation bump) invalidates every entry.
-const buildCache = new WeakMap<
-  MaskedFileStore,
-  Map<string, FileBuildCacheEntry>
->()
-
-function fileFingerprint(
-  f: CredentialFileConfig,
-  hosts: readonly string[],
-): string {
-  return JSON.stringify([
-    f.mode,
-    f.extract ?? null,
-    f.decode ?? null,
-    f.maskClaims ?? null,
-    f.maskDuplicates ?? false,
-    f.onExtractNoMatch ?? null,
-    hosts,
-  ])
-}
 
 export function buildMaskedFileBinds(
   files: readonly CredentialFileConfig[],
@@ -241,7 +242,11 @@ export function buildMaskedFileBinds(
     const registeredNames: string[] = []
 
     let content: string
-    let stat: ReturnType<typeof fs.statSync> | undefined
+    // Any failure in the try below `continue`s, so stat is assigned by the
+    // time control reaches the cache-store at the end of the loop body.
+    let stat: ReturnType<typeof fs.statSync>
+    const injectHosts = f.injectHosts ?? allowedDomains
+    const fingerprint = fileFingerprint(f, injectHosts)
     try {
       stat = fs.statSync(realPath)
       if (!stat.isFile()) {
@@ -253,8 +258,6 @@ export function buildMaskedFileBinds(
       }
       // Cache hit: file unchanged since a previous wrap and the sentinel is
       // still registered — reuse the bind without re-reading or re-extracting.
-      const hosts = f.injectHosts ?? allowedDomains
-      const fingerprint = fileFingerprint(f, hosts)
       const perStore = buildCache.get(store)
       const cached = perStore?.get(realPath)
       if (
@@ -297,7 +300,6 @@ export function buildMaskedFileBinds(
       continue
     }
 
-    const injectHosts = f.injectHosts ?? allowedDomains
     const key = FILE_KEY_PREFIX + realPath
 
     let fakeContent: string
@@ -434,22 +436,20 @@ export function buildMaskedFileBinds(
     const fakePath = store.write(key, fakeContent)
     const bind = { realPath, fakePath }
     binds.push(bind)
-    if (stat) {
-      let perStore = buildCache.get(store)
-      if (!perStore) {
-        perStore = new Map()
-        buildCache.set(store, perStore)
-      }
-      perStore.set(realPath, {
-        generation: store.storeGeneration,
-        mtimeMs: stat.mtimeMs,
-        ctimeMs: stat.ctimeMs,
-        size: stat.size,
-        fingerprint: fileFingerprint(f, f.injectHosts ?? allowedDomains),
-        names: registeredNames,
-        bind,
-      })
+    let perStore = buildCache.get(store)
+    if (!perStore) {
+      perStore = new Map()
+      buildCache.set(store, perStore)
     }
+    perStore.set(realPath, {
+      generation: store.storeGeneration,
+      mtimeMs: stat.mtimeMs,
+      ctimeMs: stat.ctimeMs,
+      size: stat.size,
+      fingerprint,
+      names: registeredNames,
+      bind,
+    })
   }
   return { binds, degradeToDenyPaths }
 }

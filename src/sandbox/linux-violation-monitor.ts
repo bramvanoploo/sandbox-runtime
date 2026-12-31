@@ -116,16 +116,15 @@ export function startLinuxSandboxViolationMonitor(
   const normalizeCache = new Map<string, string>()
   const normalizeCached = (p: string, literal: boolean): string => {
     const key = `${literal ? 'L' : 'G'}:${p}`
-    let cached = normalizeCache.get(key)
-    if (cached === undefined) {
-      const norm = normalizePathForSandbox(
-        literal ? p : removeTrailingGlobSuffix(p),
-        { literal },
-      ).replace(/\/+$/, '')
-      cached = norm || '/'
-      normalizeCache.set(key, cached)
-    }
-    return cached
+    const cached = normalizeCache.get(key)
+    if (cached !== undefined) return cached
+    const norm = normalizePathForSandbox(
+      literal ? p : removeTrailingGlobSuffix(p),
+      { literal },
+    ).replace(/\/+$/, '')
+    const result = norm || '/'
+    normalizeCache.set(key, result)
+    return result
   }
   const normalizePrefix = (p: string): string => normalizeCached(p, false)
   const normalizeLiteralPrefix = (p: string): string => normalizeCached(p, true)

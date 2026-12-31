@@ -378,9 +378,8 @@ describe('buildMaskedFileBinds', () => {
     )
     expect(second.binds).toHaveLength(1)
     expect(second.binds[0]!.fakePath).toBe(first.binds[0]!.fakePath)
-    expect(readFileSync(second.binds[0]!.fakePath, 'utf8')).toBe(
-      readFileSync(first.binds[0]!.fakePath, 'utf8'),
-    )
+    const firstContent = readFileSync(first.binds[0]!.fakePath, 'utf8')
+    expect(readFileSync(second.binds[0]!.fakePath, 'utf8')).toBe(firstContent)
     // After dispose, the cache must not hand back a deleted fake.
     store.dispose()
     const third = buildMaskedFileBinds(
@@ -391,6 +390,13 @@ describe('buildMaskedFileBinds', () => {
     )
     expect(third.binds).toHaveLength(1)
     expect(existsSync(third.binds[0]!.fakePath)).toBe(true)
+    // A fresh fake in a fresh temp dir (dispose cleared byKey/dir), not the
+    // stale cached path — and a freshly minted sentinel, not a stale reuse
+    // of the first build's value.
+    expect(third.binds[0]!.fakePath).not.toBe(first.binds[0]!.fakePath)
+    const thirdContent = readFileSync(third.binds[0]!.fakePath, 'utf8')
+    expect(thirdContent.startsWith(SENTINEL_PREFIX)).toBe(true)
+    expect(thirdContent).not.toBe(firstContent)
     store.dispose()
   })
 
