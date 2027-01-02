@@ -10,7 +10,7 @@ import {
 } from './credential-aws-pairs.js'
 import type { SentinelRegistry } from './credential-sentinel.js'
 import type { CredentialsConfig } from './sandbox-config.js'
-import { isWholeValueMask } from './credential-mask-env.js'
+import { isWholeValueMask } from './credential-entry.js'
 import { normalizePathForSandbox } from './sandbox-utils.js'
 
 /**

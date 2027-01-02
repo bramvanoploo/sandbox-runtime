@@ -28,7 +28,7 @@ import { join } from 'node:path'
 import { logForDebugging } from '../utils/debug.js'
 import { extractAndSubstitute } from './credential-extract.js'
 import { handleCredentialExtractionFailure } from './credential-extraction-failure.js'
-import { isWholeValueMask } from './credential-mask-env.js'
+import { isWholeValueMask } from './credential-entry.js'
 import { normalizePathForSandbox } from './sandbox-utils.js'
 import {
   JWT_DEFAULT_EXTRACT_PATTERN,

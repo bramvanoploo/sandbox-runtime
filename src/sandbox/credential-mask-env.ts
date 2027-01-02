@@ -20,6 +20,7 @@ import { logForDebugging } from '../utils/debug.js'
 import { maskJwtClaims, mintFakeJwt, verifyJwt } from './credential-decode.js'
 import { handleCredentialExtractionFailure } from './credential-extraction-failure.js'
 import { extractAndSubstitute } from './credential-extract.js'
+import { isWholeValueMask } from './credential-entry.js'
 import type { CredentialEnvVarConfig } from './sandbox-config.js'
 import type { SentinelRegistry } from './credential-sentinel.js'
 
@@ -30,24 +31,6 @@ import type { SentinelRegistry } from './credential-sentinel.js'
  * `file:<path>` — can never collide (env var names cannot contain `:`).
  */
 const ENV_EXTRACT_KEY_PREFIX = 'env:'
-
-/**
- * True when a credential entry is masked whole-value: `mode: "mask"` with
- * neither `extract` nor `decode` set (one sentinel replaces the entire
- * value). Shared by env masking, file masking, AWS pair detection, and
- * credential sync so all four agree on what "whole-value" means.
- */
-export function isWholeValueMask(entry: {
-  mode: string
-  extract?: unknown
-  decode?: unknown
-}): boolean {
-  return (
-    entry.mode === 'mask' &&
-    entry.extract === undefined &&
-    entry.decode === undefined
-  )
-}
 
 /** Result of {@link buildMaskedEnvVars}. */
 export interface MaskedEnvBuildResult {

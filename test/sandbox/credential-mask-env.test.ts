@@ -5,10 +5,8 @@ import {
   type IncomingHttpHeaders,
 } from 'node:http'
 import type { Server, AddressInfo } from 'node:net'
-import {
-  buildMaskedEnvVars,
-  isWholeValueMask,
-} from '../../src/sandbox/credential-mask-env.js'
+import { buildMaskedEnvVars } from '../../src/sandbox/credential-mask-env.js'
+import { isWholeValueMask } from '../../src/sandbox/credential-entry.js'
 import {
   type CredentialTarget,
   SentinelRegistry,
