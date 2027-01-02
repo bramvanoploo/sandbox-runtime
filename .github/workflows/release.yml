@@ -149,8 +149,10 @@ jobs:
       - name: Upload release assets
         # Attach the seccomp binaries and tarball to the GitHub release
         # so users can download them without installing from npm.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload "$GITHUB_REF_NAME" \
+          gh release upload "$GITHUB_REF_NAME" --clobber \
             vendor/seccomp/x64/apply-seccomp#apply-seccomp-linux-x64 \
             vendor/seccomp/arm64/apply-seccomp#apply-seccomp-linux-arm64 \
             "$PKG"
