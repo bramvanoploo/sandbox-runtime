@@ -10,6 +10,7 @@ import {
   singleHeader,
   UNSIGNED_PAYLOAD,
 } from './aws-sigv4.js'
+import { isWholeValueMask } from './credential-mask-env.js'
 import type {
   CredentialTarget,
   HostMatcher,
@@ -25,6 +26,31 @@ import type {
 export const AWS_ACCESS_KEY_ID_VAR = 'AWS_ACCESS_KEY_ID'
 export const AWS_SECRET_ACCESS_KEY_VAR = 'AWS_SECRET_ACCESS_KEY'
 export const AWS_SESSION_TOKEN_VAR = 'AWS_SESSION_TOKEN'
+
+const CONVENTIONAL_PAIR_VARS = [
+  AWS_ACCESS_KEY_ID_VAR,
+  AWS_SECRET_ACCESS_KEY_VAR,
+  AWS_SESSION_TOKEN_VAR,
+]
+
+/**
+ * True when any explicit `awsPairs` entry claims one of the conventional
+ * `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` / `AWS_SESSION_TOKEN` names
+ * (per-name, not per-pair). Shared by {@link registerAwsPairs} and
+ * credential-sync so auto-detection and live sync agree.
+ */
+export function isConventionalPairClaimed(
+  explicitPairs: readonly AwsPairConfig[],
+): boolean {
+  const names = new Set(
+    explicitPairs.flatMap(p => [
+      p.accessKeyIdVar,
+      p.secretAccessKeyVar,
+      ...(p.sessionTokenVar ? [p.sessionTokenVar] : []),
+    ]),
+  )
+  return CONVENTIONAL_PAIR_VARS.some(n => names.has(n))
+}
 
 export interface AwsPairEntry {
   /** Env var the access-key-id sentinel came from. */
@@ -150,19 +176,7 @@ export function registerAwsPairs(
   const specs: Array<{ spec: AwsPairConfig; explicit: boolean }> = (
     awsPairs ?? []
   ).map(spec => ({ spec, explicit: true }))
-  const explicitNames = new Set(
-    specs.flatMap(({ spec }) => [
-      spec.accessKeyIdVar,
-      spec.secretAccessKeyVar,
-      ...(spec.sessionTokenVar ? [spec.sessionTokenVar] : []),
-    ]),
-  )
-  const conventional = [
-    AWS_ACCESS_KEY_ID_VAR,
-    AWS_SECRET_ACCESS_KEY_VAR,
-    AWS_SESSION_TOKEN_VAR,
-  ]
-  if (!conventional.some(n => explicitNames.has(n))) {
+  if (!isConventionalPairClaimed(awsPairs ?? [])) {
     specs.push({
       spec: {
         accessKeyIdVar: AWS_ACCESS_KEY_ID_VAR,
@@ -174,13 +188,7 @@ export function registerAwsPairs(
   }
 
   const wholeValueEntry = (name: string): CredentialEnvVarConfig | undefined =>
-    envVars.find(
-      v =>
-        v.name === name &&
-        v.mode === 'mask' &&
-        v.extract === undefined &&
-        v.decode === undefined,
-    )
+    envVars.find(v => v.name === name && isWholeValueMask(v))
   const maskedSentinel = (name: string): string | undefined =>
     wholeValueEntry(name) !== undefined ? setEnvVars[name] : undefined
 

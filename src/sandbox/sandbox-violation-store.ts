@@ -42,8 +42,10 @@ export class SandboxViolationStore {
   addViolation(violation: SandboxViolationEvent): void {
     this.violations.push(violation)
     this.totalCount++
-    if (this.violations.length > this.maxSize) {
-      this.violations = this.violations.slice(-this.maxSize)
+    // Shift-based tail trim: O(1) per overflowing add instead of re-slicing
+    // the whole array. Keeps the most recent maxSize entries in order.
+    while (this.violations.length > this.maxSize) {
+      this.violations.shift()
     }
     this.notifyViolationListeners(violation)
     this.notifyListeners()

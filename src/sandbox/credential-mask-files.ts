@@ -28,6 +28,7 @@ import { join } from 'node:path'
 import { logForDebugging } from '../utils/debug.js'
 import { extractAndSubstitute } from './credential-extract.js'
 import { handleCredentialExtractionFailure } from './credential-extraction-failure.js'
+import { isWholeValueMask } from './credential-mask-env.js'
 import { normalizePathForSandbox } from './sandbox-utils.js'
 import {
   JWT_DEFAULT_EXTRACT_PATTERN,
@@ -303,7 +304,7 @@ export function buildMaskedFileBinds(
     const key = FILE_KEY_PREFIX + realPath
 
     let fakeContent: string
-    if (f.extract === undefined && f.decode === undefined) {
+    if (isWholeValueMask(f)) {
       // Whole-file: keep trailing line endings outside the sentinel so tools
       // doing `$(cat file)` or HTTP header injection do not embed \r/\n into
       // outgoing HTTP header values.
