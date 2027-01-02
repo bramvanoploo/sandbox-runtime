@@ -20,6 +20,7 @@ import { logForDebugging } from '../utils/debug.js'
 import { maskJwtClaims, mintFakeJwt, verifyJwt } from './credential-decode.js'
 import { handleCredentialExtractionFailure } from './credential-extraction-failure.js'
 import { extractAndSubstitute } from './credential-extract.js'
+import { isWholeValueMask } from './credential-entry.js'
 import type { CredentialEnvVarConfig } from './sandbox-config.js'
 import type { SentinelRegistry } from './credential-sentinel.js'
 
@@ -162,7 +163,7 @@ export function buildMaskedEnvVars(
 
     const injectHosts = v.injectHosts ?? allowedDomains
 
-    if (v.extract === undefined && v.decode === undefined) {
+    if (isWholeValueMask(v)) {
       // Whole-value: one sentinel for the entire value.
       setEnvVars[v.name] = registry.register(v.name, real, injectHosts)
       continue

@@ -6,6 +6,7 @@ import {
 } from 'node:http'
 import type { Server, AddressInfo } from 'node:net'
 import { buildMaskedEnvVars } from '../../src/sandbox/credential-mask-env.js'
+import { isWholeValueMask } from '../../src/sandbox/credential-entry.js'
 import {
   type CredentialTarget,
   SentinelRegistry,
@@ -27,6 +28,24 @@ const DB_EXTRACT = '://[^:]+:([^@]+)@'
 
 /** Host matcher for unit tests: exact equality. */
 const eq = (target: CredentialTarget, p: string) => target.host === p
+
+describe('isWholeValueMask', () => {
+  test('mask without extract or decode is whole-value', () => {
+    expect(isWholeValueMask({ mode: 'mask' })).toBe(true)
+  })
+
+  test('extract or decode set is not whole-value', () => {
+    expect(isWholeValueMask({ mode: 'mask', extract: 'pw=(\\S+)' })).toBe(false)
+    expect(isWholeValueMask({ mode: 'mask', decode: 'jwt' })).toBe(false)
+    expect(
+      isWholeValueMask({ mode: 'mask', extract: 'pw=(\\S+)', decode: 'jwt' }),
+    ).toBe(false)
+  })
+
+  test('deny mode is never whole-value', () => {
+    expect(isWholeValueMask({ mode: 'deny' })).toBe(false)
+  })
+})
 
 describe('buildMaskedEnvVars', () => {
   test('whole-value (no extract): fake value is exactly one sentinel', () => {

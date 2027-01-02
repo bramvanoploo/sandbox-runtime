@@ -5,11 +5,12 @@
 import {
   AWS_ACCESS_KEY_ID_VAR,
   AWS_SECRET_ACCESS_KEY_VAR,
-  AWS_SESSION_TOKEN_VAR,
+  isConventionalPairClaimed,
   type AwsPairRegistry,
 } from './credential-aws-pairs.js'
 import type { SentinelRegistry } from './credential-sentinel.js'
 import type { CredentialsConfig } from './sandbox-config.js'
+import { isWholeValueMask } from './credential-entry.js'
 import { normalizePathForSandbox } from './sandbox-utils.js'
 
 /**
@@ -35,7 +36,7 @@ export function syncCredentialsOnUpdateConfig(
     if (v.mode === 'mask') {
       const hosts = v.injectHosts ?? allowedDomains
       envInjectByName.set(v.name, hosts)
-      if (v.extract === undefined && v.decode === undefined) {
+      if (isWholeValueMask(v)) {
         wholeValueEnvInjectByName.set(v.name, hosts)
       }
     }
@@ -72,18 +73,7 @@ export function syncCredentialsOnUpdateConfig(
   sentinelRegistry.updateInjectHosts(resolveInjectHosts)
 
   const explicitPairs = credentials.awsPairs ?? []
-  const explicitNames = new Set(
-    explicitPairs.flatMap(p => [
-      p.accessKeyIdVar,
-      p.secretAccessKeyVar,
-      ...(p.sessionTokenVar ? [p.sessionTokenVar] : []),
-    ]),
-  )
-  const conventionalAllowed = ![
-    AWS_ACCESS_KEY_ID_VAR,
-    AWS_SECRET_ACCESS_KEY_VAR,
-    AWS_SESSION_TOKEN_VAR,
-  ].some(n => explicitNames.has(n))
+  const conventionalAllowed = !isConventionalPairClaimed(explicitPairs)
 
   const releasedVars = awsPairRegistry.sync(entry => {
     const specActive = entry.explicit

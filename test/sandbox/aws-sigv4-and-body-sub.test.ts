@@ -24,6 +24,7 @@ import {
 import {
   AwsPairRegistry,
   createSigv4Planner,
+  isConventionalPairClaimed,
   registerAwsPairs,
 } from '../../src/sandbox/credential-aws-pairs.js'
 import {
@@ -121,6 +122,38 @@ describe('AWS SigV4 protocol unit tests', () => {
       signedHeaders: ['host', 'x-amz-date'],
       signature: signed.signature,
     })
+  })
+})
+
+describe('isConventionalPairClaimed', () => {
+  test('empty list does not claim the conventional trio', () => {
+    expect(isConventionalPairClaimed([])).toBe(false)
+  })
+
+  test('claiming any single conventional name suppresses the trio', () => {
+    expect(
+      isConventionalPairClaimed([
+        {
+          accessKeyIdVar: 'AWS_ACCESS_KEY_ID',
+          secretAccessKeyVar: 'MY_SECRET',
+        },
+      ]),
+    ).toBe(true)
+    expect(
+      isConventionalPairClaimed([
+        { accessKeyIdVar: 'MY_AKID', secretAccessKeyVar: 'MY_SECRET' },
+      ]),
+    ).toBe(false)
+    // Per-name, not per-pair: only the session token name claimed.
+    expect(
+      isConventionalPairClaimed([
+        {
+          accessKeyIdVar: 'MY_AKID',
+          secretAccessKeyVar: 'MY_SECRET',
+          sessionTokenVar: 'AWS_SESSION_TOKEN',
+        },
+      ]),
+    ).toBe(true)
   })
 })
 
