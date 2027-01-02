@@ -10,7 +10,7 @@ import {
   singleHeader,
   UNSIGNED_PAYLOAD,
 } from './aws-sigv4.js'
-import { isWholeValueMask } from './credential-mask-env.js'
+import { isWholeValueMask } from './credential-entry.js'
 import type {
   CredentialTarget,
   HostMatcher,
